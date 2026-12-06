@@ -1,106 +1,40 @@
-<div align="center">
+# OpenANImates для macOS — предварительная версия Apple Silicon
 
-# OpenANImates
+[English](README.md) · [Исходный OpenANImates](https://github.com/howdeploy/OpenANImates) · [Скачать выпуск](https://github.com/AstralVoid736/OpenANImates-macOS/releases/tag/v0.0.1-macos-preview.1)
 
-<h3>Универсальный open-source движок личного 3D AI-компаньона в духе Ani от Grok (2025), но с современным агентским харнесом</h3>
+Отдельный macOS-fork OpenANImates с прозрачным анимированным персонажем Alice Chan. Основан на исходном коммите `3d9475d40e8dac9f574f5fe17c898b5f8a362b4c`. Это **preview для Apple Silicon без notarization Apple**, а не официальный релиз авторов и не универсальная сборка для всех Mac.
 
-<p>
-<strong>Читать на других языках</strong><br>
-<a href="README.md">🇺🇸 English</a> ·
-<a href="README.ru.md">🇷🇺 Русский</a>
-</p>
+## Установка
 
-<p>
-<img alt="Rust" src="https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust&logoColor=white">
-<a href="https://huggingface.co/howdeploy/OpenANI-1"><img alt="OpenANI-1 Weights" src="https://img.shields.io/badge/Hugging%20Face-OpenANI--1-FFD21E?style=flat-square&logo=huggingface&logoColor=black"></a>
-<a href="https://github.com/howdeploy/OpenANImates/releases/tag/0.0.1"><img alt="Version" src="https://img.shields.io/badge/release-0.0.1--alpha-22D3EE?style=flat-square"></a>
-<a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-3FB950?style=flat-square"></a>
-</p>
+1. Скачайте **`OpenANImates-macOS-0.0.1-preview.1-arm64.zip`** и `SHA256SUMS.txt` из [Releases](https://github.com/AstralVoid736/OpenANImates-macOS/releases/tag/v0.0.1-macos-preview.1). Автоматический архив **Source code** не содержит готового приложения.
+2. Нужны macOS 15+, Apple Silicon и нативный **Python 3.12** с `venv`/`pip`. Если Python отсутствует, установите его отдельно: комплект не устанавливает Python/Homebrew/Rust глобально.
+3. Распакуйте архив, прочитайте `README-INSTALL.md` и откройте `Install.command`. Перед скачиванием закреплённых Python-зависимостей из PyPI будет запрос. Они размещаются только в пользовательской папке приложения; пароль администратора не нужен. Alice и веса OpenANI уже включены.
+4. Откройте **`~/Applications/OpenANImates macOS.app`**. Меню — правый клик по персонажу или **F10**; выход — штатный пункт закрытия в меню.
 
-<p>
-<a href="#возможности">Возможности</a> ·
-<a href="#быстрый-старт">Быстрый старт</a> ·
-<a href="#модель-движений-openani-1">OpenANI-1</a> ·
-<a href="#документация">Документация</a>
-</p>
+Проверка архива: `shasum -a 256 -c SHA256SUMS.txt` из папки с обоими скачанными файлами.
 
-</div>
+Приложение имеет **ad-hoc подпись**, но не подпись Developer ID и не notarization Apple. Локальная проверка подписи не доказывает разрешение Gatekeeper для скачанной копии. Если macOS блокирует доверенную копию, следуйте [инструкции Apple](https://support.apple.com/en-us/102445); вариант «Всё равно открыть», если он предложен системой, выбираете вы. **Не отключайте Gatekeeper.** Есть [инструкция сборки из исходников](README.md#build-from-source).
 
----
+Настройки, Python-окружение, журналы и кэш: `~/Library/Application Support/OpenANImates-macOS`. В подписанный `.app` эти данные не записываются. Установщик откажется перезаписывать существующее приложение. Автозапуск, глобальные клавиши и конфиги AeroSpace/Astral Switcher не устанавливаются.
 
-**OpenANImates** — локальный 3D AI-компаньон на Rust с прозрачным desktop-клиентом поверх окон, интерактивным CLI, Telegram-шлюзом и Android-клиентом. Подключай свои VRM/GLB-аватары и любые локальные или облачные LLM — компаньон двигается, говорит, помнит контекст и выполняет действия через изолированные MCP-инструменты.
+## Изменения для Mac
 
-<p align="center">
-  <img src="docs/assets/demo.webp" alt="OpenANImates Demo" width="800">
-</p>
+- Отключена системная тень NSWindow, которая оставляла запаздывающую обводку.
+- Используется нативное перетаскивание окна macOS вместо покадрового задания позиции.
+- Разрешение только внеэкранной 3D-сцены модели снижено до **75% по каждой оси на macOS**; интерфейс и логические координаты ввода сохранены. Мелкие детали модели могут выглядеть мягче.
+- Включена неизменённая Alice Chan Uniform 1.0.2 с авторством и CC BY-SA 4.0.
+- Добавлены отдельные установщик и запускатель с чистым профилем, локальными весами движения и без передачи унаследованных API-ключей дочерним процессам.
 
-## Возможности
+В preview настроены персонаж, анимация OpenANI на CPU и физика engine. **Чат с LLM, голос, Telegram и аккаунты не настроены.** OpenANI создаёт движение, а не ответы. Остальные возможности исходного движка не считаются проверенными только потому, что их код сохранён.
 
-- **Прозрачное 3D-окно поверх рабочего стола** — нативный click-through по силуэту на Linux (X11 и Wayland), Windows и macOS; режимы на рабочем столе, портретной карточки, PiP и полного экрана.
-- **Реалтайм-физика и интерактивность** — рендер VRM 0.x/1.0 и GLB/glTF 2.0 с toon/PBR-шейдингом, самозатенением, HDR bloom, физикой юбок/плащей/волос, интерактивными колготками, IK конечностей и танцами (VRMA / Unity).
-- **Нейросетевые движения OpenANI-1** — локальная генерация движений тела (30 fps) и 52 ARKit-блендшейпов лица от голоса, с учётом коллизий юбки и 3D-жестами (веса скачиваются автоматически с Hugging Face).
-- **Современный агентский харнесс** — подключаемый **DSH SDK**, OpenAI-совместимый **HTTP(S)** или **stdio** с встроенными **MCP-инструментами** (управление аватаром/жестами, запуск программ ПК, снимки экрана, общая личная Markdown-память).
-- **Голос, липсинк и разговор без кнопки** — потоковые STT/TTS (Silero, ESpeech или любой OpenAI-совместимый API), формантный липсинк и полнодуплексный режим с AEC3 + VAD.
-- **Единый агент в нескольких каналах** — одна личность и общая память между Desktop, CLI и Telegram (текст, голосовые и видеокружки с липсинком).
+## Проверки и ограничения
 
-## Быстрый старт
+Локальная адаптация проверялась на Apple M4 с macOS 15.6. Intel, другие версии macOS и второй физический Mac не проверены. Постоянное ускорение, снижение CPU/памяти, экономия батареи и полное устранение лагов физического перетаскивания не доказаны. Локальные замеры производительности и подробные ограничения — в [English README](README.md#status-and-limitations) и [заметках выпуска](macos/RELEASE-NOTES.md).
 
-### Требования
+Полный прогон библиотечных тестов release-снимка: **80 passed / 10 failed / 20 ignored** (exit 101); целевые проверки масштаба, нативного ввода и OpenANI — 11 passed и 2 ignored. Это не заявление об успешности всего upstream. Проверки упаковки и переносимого запуска указываются отдельно в заметках выпуска.
 
-- **Rust** (edition 2021)
-- Для сборки на Linux: заголовки X11/Wayland и ALSA (`libasound2-dev` / `alsa-lib`)
-- Опционально для локальной модели **OpenANI-1**: Python 3.10+ с `torch`, `numpy`, `scipy`, `safetensors`
+## Авторство и лицензии
 
-### Сборка и запуск
+Движок OpenANImates — исходные авторы проекта, [MIT](LICENSE). Код и веса OpenANI-1 — [Apache-2.0](models/openani-1/LICENSE) с [NOTICE](models/openani-1/NOTICE). Alice Chan — **edisonlee55**, [CC BY-SA 4.0](assets/characters/alice-chan/LICENSE.md), [источник и атрибуция](assets/characters/alice-chan/ADAPTATION.md). VRM не изменён. Условия модели не подменяют лицензию несвязанного кода приложения. Notices Rust-зависимостей включены в `THIRD_PARTY_LICENSES.txt`; зависимости Python устанавливаются отдельно со своими лицензиями.
 
-```bash
-git clone https://github.com/howdeploy/OpenANImates.git
-cd OpenANImates
-
-# Desktop 3D-компаньон
-cargo run --release --features desktop --bin openanimates-desktop
-
-# Интерактивный CLI
-cargo run --release -- --preset ani
-```
-
-При первом запуске **OpenANI-1** скрипт `models/openani-1/openani_producer.py` автоматически скачает `openani-1-body.safetensors` (~119 МБ) и `openani-1-face.safetensors` (~22 МБ) с [howdeploy/OpenANI-1](https://huggingface.co/howdeploy/OpenANI-1) (переопределяется через `OPENANI_HF_REPO`).
-
-## Модель движений OpenANI-1
-
-OpenANI-1 — 4-шаговая flow-matching модель (`36.59M` параметров) для реалтайм-анимации на GPU и CPU:
-
-| Компонент / Режим | Параметры | Задержка / кадр | Скорость | Пик VRAM |
-|---|---:|---:|---:|---:|
-| Body + AE (RTX 4060) | 30.96M | **2.00 мс** | **500.3 FPS** | 153.2 МБ |
-| Body + Face ARKit (RTX 4060) | 36.59M | **3.13 мс** | **320.0 FPS** | 153.2 МБ |
-| Body + AE (CPU) | 30.96M | **3.53 мс** | **283.3 FPS** | — |
-| Body + Face ARKit (CPU) | 36.59M | **5.29 мс** | **189.0 FPS** | — |
-
-- **Веса и полные бенчмарки:** [huggingface.co/howdeploy/OpenANI-1](https://huggingface.co/howdeploy/OpenANI-1) · [models/openani-1/README.md](models/openani-1/README.md)
-- **Протокол продюсера и диагностика:** [docs/openani.ru.md](docs/openani.ru.md)
-
-## Документация
-
-| Гайд | Что внутри |
-| --- | --- |
-| [**Десктоп, управление и рендер**](docs/desktop.ru.md) | Прозрачное click-through окно, управление, PBR/toon-материалы, тени, bloom, `inspect-model` и `bench-frame` |
-| [**Протокол OpenANI-1**](docs/openani.ru.md) | NDJSON stdio протокол, профили коллизий юбки, standing arms, `probe-openani` |
-| [**Харнесс агента, DSH SDK и память**](docs/harness-and-memory.ru.md) | DSH SDK / HTTP(S) / stdio, MCP-серверы аватара/лаунчера/памяти, общая личная память, сборка portable-бандла |
-| [**Аватары, гардероб и танцы**](docs/avatars-and-dances.ru.md) | Профили, пакеты аватаров, `extras.openanimates` (`skirt`, `stockings`, `hair`), каталоги танцев VRMA и Unity |
-| [**Голос, липсинк и дуплекс**](docs/voice.ru.md) | Silero / ESpeech / OpenAI STT и TTS, push-to-talk, формантный липсинк, разговор без кнопки (AEC3 + Earshot) |
-| [**Telegram-шлюз**](docs/telegram.ru.md) | Настройка `openanimates-telegram`, команды, голосовые и видеокружки 512×512 с липсинком |
-| [**Android-клиент (EN)**](android/README.md) | Сборка ARM64 и настройка мобильного клиента |
-
-### Архитектура и спецификации (EN)
-
-- [docs/behavior.md](docs/behavior.md) — автомат состояний и тайминги реакций
-- [docs/cleanroom_physics_spec.md](docs/cleanroom_physics_spec.md) — архитектура физики ткани, волос и коллайдеров
-- [docs/skirt_solver_spec.md](docs/skirt_solver_spec.md) — спецификация солвера юбки
-- [docs/parity.md](docs/parity.md) — кросс-платформенный паритет
-
-## Лицензия
-
-- Исходный код **OpenANImates**: [MIT License](LICENSE).
-- Веса и инференс-пакет **OpenANI-1**: [Apache License 2.0](models/openani-1/LICENSE) (см. [NOTICE](models/openani-1/NOTICE)).
-- Пользовательские аватары, пакеты танцев и сторонние зависимости сохраняют свои лицензии.
+[Исходный README на русском](README.upstream.ru.md) сохранён как документация оригинального проекта, а не перечень проверенных возможностей этой macOS-сборки.

@@ -1,0 +1,15 @@
+{
+  "project": "OpenANI-1",
+  "source": "https://huggingface.co/howdeploy/OpenANI-1",
+  "license": "Apache-2.0",
+  "files": {
+    "openani-1-body.safetensors": {
+      "sha256": "9a330733a98e15427b430688c38ff455b664f8596bc8fffde66400d9f8a0cb9d",
+      "bytes": 123896500
+    },
+    "openani-1-face.safetensors": {
+      "sha256": "39acb93f580b53bbc3a4aee5ab0da9f5581f546c28b16de183697d751866b43c",
+      "bytes": 22556632
+    }
+  }
+}

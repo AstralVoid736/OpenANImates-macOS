@@ -1,5 +1,7 @@
 name: Rust builds and tests
-on: [push, pull_request]
+# Retained upstream workflow; manual only for this macOS preview.
+on:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

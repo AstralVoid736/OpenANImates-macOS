@@ -1,4 +1,10 @@
 /target/
+/dist/
+/build/
+/.venv/
+/work/
+/runtime/
+.DS_Store
 /openanimates-telegram-state.json
 /openanimates-telegram-state.json.lock
 /models/openani-1/producer.log
