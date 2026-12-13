@@ -437,6 +437,7 @@ impl Grab {
         warmup: bool,
         limb: Option<Target>,
     ) {
+        debug_assert!(!state.on_ledge() || limb.is_none(), "a ledge pose owns all four limbs");
         let resumed = motion.is_none() && clip.is_none() && !act
             && self.sample_ms.zip(sample_ms).is_some_and(|(old, new)| new.saturating_sub(old) > 500);
         self.sample_ms = sample_ms;
@@ -497,7 +498,9 @@ impl Grab {
         }
         let duration = self.transition_ms.max(ACT_TRANSITION_MS);
         let age = state.now().saturating_sub(self.transition_at);
-        if age >= duration || self.transition_from.len() != local.len() {
+        if age >= duration || self.transition_from.len() != local.len()
+            || (state.on_ledge() && self.support_release.is_some())
+        {
             self.transition_from.clear();
             self.transition_weights.clear();
             self.releasing_arm = None;

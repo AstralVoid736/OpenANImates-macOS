@@ -292,7 +292,8 @@ impl Companion {
         (1.2 * (swing * (1. - swing)).powi(2), 0.24 * (depth - landed))
     }
     pub fn animated(&self) -> bool {
-        self.torso_hold > 0. || self.head_impact.angle != 0. || self.head_impact.speed != 0.
+        self.torso_hold > 0. || self.on_ledge()
+            || self.head_impact.angle != 0. || self.head_impact.speed != 0.
             || self.affection > 0. || self.hover_stroke.is_some()
             || self.step_from.is_some() || self.activity != Activity::Idle
             || self.effect.is_some()

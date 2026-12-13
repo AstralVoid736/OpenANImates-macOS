@@ -304,6 +304,11 @@ pub struct Companion {
     pub color: HairColor,
     spray_from: HairColor,
     pub pose: Pose,
+    /// Runtime-only seat state and normalized progress through the desktop sitting motion.
+    pub ledge_seated: bool,
+    pub ledge_seat_blend: f32,
+    #[cfg(feature = "ui")]
+    ledge_style: Option<ui::LedgeStyle>,
     pub model: String,
     pub harness: String,
     pub tuning: Tuning,
@@ -368,6 +373,10 @@ impl Default for Companion {
             color: HairColor::Default,
             spray_from: HairColor::Default,
             pose: Pose::Front,
+            ledge_seated: false,
+            ledge_seat_blend: 0.,
+            #[cfg(feature = "ui")]
+            ledge_style: None,
             model: "default".into(),
             harness: "http".into(),
             tuning: Tuning::default(),
@@ -693,6 +702,10 @@ impl Companion {
         Ok(())
     }
 
+    pub(crate) fn on_ledge(&self) -> bool {
+        self.ledge_seated || self.ledge_seat_blend > 0.
+    }
+
     pub fn advance(&mut self, ms: u64) {
         let before = self.reaction;
         self.now = self.now.saturating_add(ms);
@@ -703,8 +716,19 @@ impl Companion {
             (self.screen_focus - fade).max(0.)
         };
         let dt = ms as f32 * 0.001;
-        let held = self.contact.as_ref().is_some_and(|c| c.target == Target::Torso);
-        let blend = 1. - (-dt * if held { 10. } else { 7. }).exp();
+        let torso = self.contact.as_ref().is_some_and(|c| c.target == Target::Torso);
+        // A held preview needs to read before the pointer leaves the edge.
+        let seat_delta = match (self.ledge_seated, torso) {
+            (true, true) => dt / 0.24,
+            (false, true) => -dt / 0.18,
+            (true, false) => dt / 0.76,
+            (false, false) => -dt / 0.48,
+        };
+        #[cfg(feature = "ui")]
+        let seat_delta = if self.ledge_style.is_some_and(ui::LedgeStyle::lying) { seat_delta * 0.64 } else { seat_delta };
+        self.ledge_seat_blend = (self.ledge_seat_blend + seat_delta).clamp(0., 1.);
+        let held = torso && !self.ledge_seated;
+        let blend = 1. - (-dt * if self.on_ledge() { 20. } else if held { 10. } else { 7. }).exp();
         self.torso_hold += (f32::from(held as u8) - self.torso_hold) * blend;
         let lean = if held { self.torso_intent } else { 0. };
         self.torso_lean += (lean - self.torso_lean) * blend;
@@ -847,6 +871,9 @@ impl Companion {
             return Err("release the current contact first");
         }
         if !self.permits_target(target) {
+            if target.is_limb() {
+                return Err("limbs are fixed in a ledge pose");
+            }
             return Err("this outfit has no grabbable fabric");
         }
         if target == Target::Backside && !rear {
