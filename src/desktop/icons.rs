@@ -4,6 +4,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(in crate::ui) enum Icon {
     Check,
     Chevron,
@@ -163,63 +164,59 @@ impl Icon {
             ),
             Self::Heart => (
                 24.,
-                &[Path("M12 19.5s-6.5-4.3-8.1-8.1a4.6 4.6 0 0 1 8.1-3.6 4.6 4.6 0 0 1 8.1 3.6c-1.6 3.8-8.1 8.1-8.1 8.1Z")],
+                &[Path("M12 19.5c0 0-6.5-4.3-8.1-8.1a4.6 4.6 0 0 1 8.1-3.6 4.6 4.6 0 0 1 8.1 3.6c-1.6 3.8-8.1 8.1-8.1 8.1Z")],
             ),
         }
     }
 
     /// The strokes of the icon in a unit square: each a run of points, closed or not.
     fn strokes(self) -> &'static [(Vec<[f32; 2]>, bool)] {
-        static CACHE: OnceLock<Vec<Vec<(Vec<[f32; 2]>, bool)>>> = OnceLock::new();
-        const ALL: [Icon; 24] = [
-            Icon::Check, Icon::Chevron, Icon::Comment, Icon::Sliders, Icon::Close, Icon::Microphone, Icon::Send,
-            Icon::Plus, Icon::Shirt, Icon::Drop, Icon::Pose, Icon::Hem, Icon::Music, Icon::Stocking, Icon::Hammer,
-            Icon::Power, Icon::Dance, Icon::Book, Icon::Window, Icon::User, Icon::Palette, Icon::Sun, Icon::Moon,
-            Icon::Heart,
-        ];
-        let all = CACHE.get_or_init(|| {
-            ALL.iter()
-                .map(|icon| {
-                    let (side, parts) = icon.drawing();
-                    let mut strokes = Vec::new();
-                    for part in parts {
-                        match *part {
-                            Path(data) => strokes.extend(flatten(data)),
-                            Circle(x, y, r) => strokes.push((
-                                (0..32).map(|i| {
-                                    let a = i as f32 / 32. * std::f32::consts::TAU;
-                                    [x + r * a.cos(), y + r * a.sin()]
-                                }).collect(),
-                                true,
-                            )),
-                            Part::Rect { x, y, w, h, r } => {
-                                let path = format!(
-                                    "M{} {}h{}a{r} {r} 0 0 1 {r} {r}v{}a{r} {r} 0 0 1 -{r} {r}h-{}a{r} {r} 0 0 1 -{r} -{r}v-{}a{r} {r} 0 0 1 {r} -{r}Z",
-                                    x + r, y, w - 2. * r, h - 2. * r, w - 2. * r, h - 2. * r
-                                );
-                                strokes.extend(flatten(&path));
-                            }
-                        }
+        // Only flatten an icon when it is first drawn.
+        type Strokes = Vec<(Vec<[f32; 2]>, bool)>;
+        static CACHE: [OnceLock<Strokes>; 256] = [const { OnceLock::new() }; 256];
+        CACHE[self as usize].get_or_init(|| {
+            let (side, parts) = self.drawing();
+            let mut strokes = Vec::new();
+            for part in parts {
+                match *part {
+                    Path(data) => strokes.extend(flatten(data)),
+                    Circle(x, y, r) => strokes.push((
+                        (0..32).map(|i| {
+                            let a = i as f32 / 32. * std::f32::consts::TAU;
+                            [x + r * a.cos(), y + r * a.sin()]
+                        }).collect(),
+                        true,
+                    )),
+                    Part::Rect { x, y, w, h, r } => {
+                        let path = format!(
+                            "M{} {}h{}a{r} {r} 0 0 1 {r} {r}v{}a{r} {r} 0 0 1 -{r} {r}h-{}a{r} {r} 0 0 1 -{r} -{r}v-{}a{r} {r} 0 0 1 {r} -{r}Z",
+                            x + r, y, w - 2. * r, h - 2. * r, w - 2. * r, h - 2. * r
+                        );
+                        strokes.extend(flatten(&path));
                     }
-                    for (points, _) in &mut strokes {
-                        for p in points {
-                            *p = [p[0] / side, p[1] / side];
-                        }
-                    }
-                    strokes
-                })
-                .collect()
-        });
-        &all[ALL.iter().position(|icon| *icon == self).unwrap_or(0)]
+                }
+            }
+            for (points, _) in &mut strokes {
+                for p in points {
+                    *p = [p[0] / side, p[1] / side];
+                }
+            }
+            strokes
+        })
     }
 
     /// Draw the icon inside `rect`, turned by `turn` quarter turns clockwise.
     pub fn paint(self, painter: &egui::Painter, rect: Rect, color: Color32, turn: u8) {
         let side = rect.width().min(rect.height());
-        let origin = rect.center() - egui::vec2(side, side) * 0.5;
         let width = (side / 12.2).clamp(1.3, 1.75);
-        let stroke = Stroke::new(width, color);
-        let cap_r = width * 0.5;
+        self.paint_stroked(painter, rect, Stroke::new(width, color), turn);
+    }
+
+    pub fn paint_stroked(self, painter: &egui::Painter, rect: Rect, stroke: Stroke, turn: u8) {
+        let side = rect.width().min(rect.height());
+        let origin = rect.center() - egui::vec2(side, side) * 0.5;
+        let color = stroke.color;
+        let cap_r = stroke.width * 0.5;
         for (points, closed) in self.strokes() {
             let points: Vec<Pos2> = points
                 .iter()

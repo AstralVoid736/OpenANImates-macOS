@@ -99,6 +99,8 @@ pub(super) struct FrameCache {
     prev: Option<Prepared>,
 }
 impl FrameCache {
+    pub fn last_model(&self) -> Option<&Model> { self.prev.as_ref().map(|frame| &frame.model) }
+
     pub fn skirt_active(&self) -> bool { self.skirt.enabled() && self.skirt.active() }
     pub fn set_physics(&mut self, physics: crate::profile::PhysicsSettings) {
         if self.skirt.physics() != physics {

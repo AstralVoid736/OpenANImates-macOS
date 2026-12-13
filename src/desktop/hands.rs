@@ -73,6 +73,24 @@ pub(super) struct Hand {
     radius: f32,
 }
 impl Hand {
+    // Let the little and ring fingers close first, with the index still
+    // relaxed. Blend against the bind rotations so curl never accumulates.
+    pub(super) fn soft_grip(&self, rig: &Rig, local: &mut [Trs], weight: f32, curl: f32) {
+        for digit in &self.digits {
+            let (lead, angles) = match digit.name {
+                "Thumb" => (0.77, [0.15, 0.30, 0.18]),
+                "Index" => (0.74, [0.28, 0.45, 0.24]),
+                "Middle" => (0.95, [0.39, 0.61, 0.29]),
+                "Ring" => (1.10, [0.46, 0.74, 0.36]),
+                _ => (1.22, [0.52, 0.83, 0.42]),
+            };
+            for ((&i, &axis), angle) in digit.joints.iter().zip(&digit.axis).zip(angles) {
+                let target = rig.rest[i].r * Quat::from_axis_angle(axis, angle * curl);
+                local[i].r = local[i].r.slerp(target, (weight * lead).min(1.)).normalize();
+            }
+        }
+    }
+
     pub(super) fn grip_edge(&self, rig: &Rig, local: &mut [Trs], weight: f32) {
         for digit in &self.digits {
             let angles = if digit.name == "Thumb" { [0.29, 0.44, 0.26] } else { [0.70, 1.05, 0.48] };
@@ -127,7 +145,7 @@ impl Hand {
                     lower,
                     Quat::from_axis_angle(axis, (twist * 0.63).clamp(-1.05, 1.05)),
                 );
-                *world = rig.world(local);
+                rig.world_into(local, world);
             }
         }
         world_delta(
@@ -137,7 +155,7 @@ impl Hand {
             self.wrist,
             limit(target * rotation(world[self.wrist]).inverse(), 1.75),
         );
-        *world = rig.world(local);
+        rig.world_into(local, world);
         true
     }
 

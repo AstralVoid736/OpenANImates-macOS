@@ -55,7 +55,7 @@ pub struct Chat {
     dsh_workers: Vec<std::thread::JoinHandle<()>>,
     #[cfg(not(target_os = "android"))]
     dsh_daemon: Option<crate::dsh::Daemon>,
-    delivered_event: u64,
+    last_complaint: Option<(u64, u64)>,
     wardrobe_topic: Option<(u64, u64)>,
     #[cfg(all(feature = "desktop", target_os = "linux"))]
     desktop_screen: bool,
@@ -98,7 +98,7 @@ impl Default for Chat {
             dsh_workers: Vec::new(),
             #[cfg(not(target_os = "android"))]
             dsh_daemon: None,
-            delivered_event: 0,
+            last_complaint: None,
             wardrobe_topic: None,
             #[cfg(all(feature = "desktop", target_os = "linux"))]
             desktop_screen: false,
@@ -171,7 +171,6 @@ impl Chat {
     pub fn ask_for_avatar(&mut self,adapter:&str,model:&str,question:&str,context:String,state:&crate::Companion)->Result<(),String>{
         self.ask_context(adapter,model,question,Some(context),false,true,Some(state))
     }
-    #[cfg(not(target_os="android"))]
     #[cfg(not(target_os = "android"))]
     fn ensure_dsh_daemon(&mut self) -> Result<crate::dsh::DaemonHandle, String> {
         if self.dsh_daemon.is_none() {
@@ -204,6 +203,7 @@ impl Chat {
         );
     }
 
+    #[cfg(not(target_os="android"))]
     pub fn next_avatar_call(&self)->Option<crate::dsh::avatar::Call>{
         self.pending.as_ref()?.avatar.as_ref()?.queue.try_recv().ok()
     }
@@ -286,14 +286,31 @@ impl Chat {
             });
         Ok(true)
     }
+    fn pending_hammer(&self, state: &crate::Companion) -> Option<crate::HammerSeries> {
+        state.recent_hammer().filter(|s| self.last_complaint.is_none_or(|(seq, _)| s.seq > seq))
+    }
+
+    // Let rapid clicks reach the same prompt. The CLI has no repaint clock.
+    #[cfg(feature = "ui")]
+    pub(crate) fn hammer_delay(&self, state: &crate::Companion) -> Option<Duration> {
+        let s = self.pending_hammer(state)?;
+        let quiet = s.last.saturating_add(850).min(s.first.saturating_add(5_000));
+        let ready = self.last_complaint.map_or(quiet, |(_, at)| quiet.max(at.saturating_add(crate::HAMMER_WINDOW_MS)));
+        (ready > state.now()).then(|| Duration::from_millis(ready - state.now()))
+    }
+
     pub fn notify_events(&mut self, state: &crate::Companion) -> Result<bool, String> {
+        self.notify_ready_events(state, true)
+    }
+
+    pub(crate) fn notify_ready_events(&mut self, state: &crate::Companion, hammer_ready: bool) -> Result<bool, String> {
         if self.busy() {
             return Ok(false);
         }
-        let Some(e) = state
-            .events()
-            .iter()
-            .find(|e| e.seq > self.delivered_event && e.kind == "hammer_complaint")
+        // A busy model can reply late. Keep only the latest series, even if the
+        // original event has already left the short interaction history.
+        let Some(series) = self.pending_hammer(state).filter(|_| hammer_ready && self.last_complaint
+            .is_none_or(|(_, at)| state.now().saturating_sub(at) >= crate::HAMMER_WINDOW_MS))
         else {
             let Some((after, until)) = self.wardrobe_topic else {
                 return Ok(false);
@@ -328,13 +345,19 @@ impl Chat {
             return Ok(false);
         }
         let mut context = state.context();
+        if series.hits > 1 {
+            context.push_str(&format!(
+                "\nПользователь настойчиво стучал игрушечным молотком {} раз за {:.1} с. Это одна жалоба. Учти интенсивность серии в одной реакции.",
+                series.hits, (series.last - series.first) as f32 / 1000.
+            ));
+        }
         let message = if state.harness == "dsh" {
             context.push_str("\n[OpenANImates: hammer_complaint] Пользователь нажал игрушечным молотком и сигнализирует о проблеме. Сверь его последнюю просьбу с фактическим ответом или действием. Назови найденное расхождение и исправь ответ в пределах этой просьбы. Если причина по истории неясна, задай один конкретный вопрос.");
             "Жалоба на предыдущий ответ или действие."
         } else {
             "Ты получила удар игрушечным молотком. Коротко вырази недовольство."
         };
-        self.delivered_event = e.seq;
+        self.last_complaint = Some((series.seq, state.now()));
         self.ask_context(
             &state.harness,
             &state.model,

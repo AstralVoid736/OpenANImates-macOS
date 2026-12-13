@@ -125,6 +125,33 @@ impl Rig {
         Some(([thigh?, knee?, ankle?], toes))
     }
 
+    // Correct only penetration after retargeting. An airborne foot keeps
+    // its trajectory and the authored ankle turn survives the leg solve.
+    pub(super) fn clip_ground(&self,local:&mut [Trs],world:&mut Vec<Mat4>,weight:f32) {
+        if weight<=0.0001 {return;}
+        for side in 0..2 {
+            let (Some((chain,toe)),Some(rest))=(self.foot_chain(side),self.rest_ankles[side]) else {continue};
+            let ankle=chain[2];
+            let turn=super::hands::rotation(world[ankle]);
+            let delta=turn*super::hands::rotation(rest).inverse();
+            let down=delta*Vec3::NEG_Y;
+            let start=position(world[ankle]);
+            let heel=start+down*(position(rest).y-self.ground_y).max(0.);
+            let tip=toe.map_or(heel.y,|i|{
+                let clearance=if self.parents[i]==Some(ankle) {
+                    (rest.transform_point3(self.rest[i].t).y-self.ground_y).max(0.)
+                } else {0.};
+                position(world[i]).y-clearance
+            });
+            let lift=(self.ground_y-heel.y.min(tip)).clamp(0.,0.26)*weight;
+            if lift<=0.0005 {continue;}
+            let pole=delta*Vec3::Z;
+            self.solve_end_pole(local,world,chain,start+Vec3::Y*lift,pole,(lift/0.09).min(0.65));
+            world_delta(self,local,world,ankle,turn*super::hands::rotation(world[ankle]).inverse());
+            self.world_into(local,world);
+        }
+    }
+
     /// Ankle and toes of each foot in the space the model is drawn in, with the length of the leg.
     pub(super) fn foot_segments(&self, world: &[Mat4]) -> [Option<(Vec3, Vec3, f32)>; 2] {
         let normalize = |p: Vec3| (p - self.center) * self.scale;

@@ -220,6 +220,7 @@ impl Default for Tuning {
 #[derive(Clone, Debug)]
 struct Contact {
     target: Target,
+    toy_hit: bool,
     started: u64,
     last_motion: u64,
     direction: i32,
@@ -227,6 +228,17 @@ struct Contact {
     stroke_travel: f32,
     stroke_side: f32,
     tap_possible: bool,
+    deferred_back: bool,
+}
+
+const HAMMER_WINDOW_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, Debug)]
+struct HammerSeries {
+    seq: u64,
+    first: u64,
+    last: u64,
+    hits: u32,
 }
 
 /// An underdamped neck response. A second impact adds momentum at the current angle.
@@ -314,6 +326,7 @@ pub struct Companion {
     torso_lean: f32,
     torso_intent: f32,
     head_impact: HeadImpact,
+    hammer_series: Option<HammerSeries>,
     contact: Option<Contact>,
     events: std::collections::VecDeque<Event>,
     next_event: u64,
@@ -334,6 +347,9 @@ pub struct Companion {
     screen_focus: f32,
     dance_return: Option<u64>,
     back_tap: Option<u64>,
+    back_variant: u8,
+    back_side: f32,
+    back_sway: f32,
 }
 
 impl Default for Companion {
@@ -374,6 +390,7 @@ impl Default for Companion {
             torso_lean: 0.,
             torso_intent: 0.,
             head_impact: HeadImpact::default(),
+            hammer_series: None,
             contact: None,
             events: Default::default(),
             next_event: 0,
@@ -393,6 +410,9 @@ impl Default for Companion {
             screen_focus: 0.,
             dance_return: None,
             back_tap: None,
+            back_variant: 2,
+            back_side: 1.,
+            back_sway: 0.,
         }
     }
 }
@@ -441,8 +461,51 @@ impl Companion {
     pub fn back_recoil(&self) -> f32 {
         self.back_tap.map_or(0., |at| {
             let t = self.now.saturating_sub(at);
-            Self::ease(t, 75) * (1. - Self::ease(t.saturating_sub(100), 480))
+            let (rise,hold,fall)=match self.back_variant {
+                1=>(59,84,334),
+                2=>(91,138,442),
+                _=>(75,100,480),
+            };
+            Self::ease(t,rise)*(1.-Self::ease(t.saturating_sub(hold),fall))
         })
+    }
+    fn back_gesture(&self)->Option<&'static str> {
+        if self.back_tap.is_some() { return Some("slap"); }
+        self.contact.as_ref().filter(|c|c.deferred_back)
+            .map(|c|if c.tap_possible { "press" } else { "stroke" })
+    }
+
+    fn back_contact_side(&self)->Option<&'static str> {
+        self.back_gesture().map(|_|if self.back_side>0. { "left" } else { "right" })
+    }
+
+    fn back_impact(&mut self,side:f32) {
+        self.back_side=side.signum();
+        self.back_variant=(self.back_variant+1)%3;
+        self.back_tap=Some(self.now);
+        self.reaction=match self.back_variant {
+            1=>Reaction::Puzzled,
+            2=>Reaction::Irritated,
+            _=>Reaction::Embarrassed,
+        };
+        self.reaction_started=self.now;
+        self.reaction_until=Some(self.now.saturating_add(650));
+        self.log("back_slap".into());
+    }
+
+    // Both pointer paths send distances in metres. Advance only while the
+    // button is physically held, independently of the hand's approach time.
+    fn back_motion(&mut self,travel:f32,offset:f32)->bool {
+        let Some(c)=self.contact.as_mut().filter(|c|c.deferred_back) else { return false };
+        c.stroke_travel+=travel;
+        if travel>0.0004 { c.last_motion=self.now; }
+        c.stroke_side=(self.back_side*0.52+offset*5.).clamp(-1.,1.);
+        if !c.tap_possible || (self.now-c.started<235 && c.stroke_travel<0.021) { return false; }
+        c.tap_possible=false;
+        self.reaction=Reaction::Happy;
+        self.reaction_started=self.now;
+        self.log("back_stroke".into());
+        true
     }
     pub fn turn_to(&mut self, pose: Pose) {
         if !self.inspecting_screen && pose != self.pose {
@@ -553,6 +616,7 @@ impl Companion {
         self.reaction_until = None;
         self.effect = None;
         self.back_tap = None;
+        self.back_sway = 0.;
         self.dance_return = None;
         self.log(format!("avatar_changed {}", self.wardrobe.name));
     }
@@ -647,6 +711,10 @@ impl Companion {
         self.torso_intent *= (-9. * dt).exp();
         if !held && self.torso_hold < 0.001 { self.torso_hold = 0.; self.torso_lean = 0.; }
         self.head_impact.advance(dt);
+        let sway=self.contact.as_ref().filter(|c|c.deferred_back && !c.tap_possible)
+            .map_or(0.,|c|c.stroke_side*(0.78+0.22*((self.now-c.started) as f32*0.006).sin()));
+        self.back_sway+=(sway-self.back_sway)*(1.-(-10.*dt).exp());
+        if sway==0. && self.back_sway.abs()<0.001 { self.back_sway=0.; }
         let rubbing_contact = self.contact.as_ref().filter(|c| c.target == Target::Head && !self.hammer
             && c.stroke_travel >= 0.27 && self.now - c.started >= 120
             && self.now - c.last_motion < if self.reaction == Reaction::HeadStroke { 360 } else { 200 })
@@ -767,43 +835,70 @@ impl Companion {
     }
 
     pub fn press(&mut self, target: Target) -> Result<(), &'static str> {
+        self.press_visible(target,self.pose==Pose::Back)
+    }
+
+    fn press_visible(&mut self, target: Target, rear: bool) -> Result<(), &'static str> {
+        self.begin_contact(target,rear,None)
+    }
+
+    fn begin_contact(&mut self,target:Target,rear:bool,back_side:Option<f32>)->Result<(),&'static str> {
         if self.contact.is_some() {
             return Err("release the current contact first");
         }
         if !self.permits_target(target) {
             return Err("this outfit has no grabbable fabric");
         }
-        if target == Target::Backside && self.pose != Pose::Back {
+        if target == Target::Backside && !rear {
             return Err("requires the back pose");
         }
         if target==Target::Backside && self.back_tap.is_some() {
             return Err("already reacting");
         }
-        self.log(format!("contact_begin {target:?}"));
+        let toy_hit = target == Target::Head && self.hammer;
+        if !toy_hit {
+            self.log(format!("contact_begin {target:?}"));
+        }
         self.reaction_until = None;
         self.contact = Some(Contact {
             target,
+            toy_hit,
             started: self.now,
             last_motion: self.now,
             direction: 0,
             jerks: 0,
             stroke_travel: 0.,
             stroke_side: 0.,
-            tap_possible: !self.hammer && self.affection <= 0.05,
+            tap_possible: back_side.is_some() || (!self.hammer && self.affection <= 0.05),
+            deferred_back: target==Target::Backside && back_side.is_some(),
         });
         self.reaction = match target {
             Target::LeftHand | Target::RightHand => Reaction::LookAtHand,
             Target::LeftFoot | Target::RightFoot => Reaction::LookAtFoot,
             Target::Backside => {
-                self.back_tap = Some(self.now);
-                self.log("back_slap".into());
-                self.reaction_until = Some(self.now.saturating_add(650));
-                Reaction::Embarrassed
+                if let Some(side)=back_side {
+                    self.back_side=side.signum();
+                    Reaction::Neutral
+                } else {
+                    // Direct commands already specify an impact, unlike an LMB press.
+                    self.back_impact(1.);
+                    self.reaction
+                }
             }
-            Target::Head if self.hammer => {
-                self.head_impact.strike(12.);
+            Target::Head if toy_hit => {
+                self.head_impact.strike(6.);
                 self.effect = Some((Effect::Hammer, self.now, 650));
-                self.log("hammer_complaint".into());
+                if let Some(burst) = self.hammer_series.as_mut()
+                    .filter(|s| self.now.saturating_sub(s.first) < HAMMER_WINDOW_MS)
+                {
+                    burst.hits = burst.hits.saturating_add(1);
+                    burst.last = self.now;
+                } else {
+                    self.log("hammer_complaint".into());
+                    self.hammer_series = Some(HammerSeries {
+                        seq: self.next_event, first: self.now, last: self.now, hits: 1,
+                    });
+                }
                 Reaction::HammerComplaint
             }
             _ => Reaction::Neutral,
@@ -816,7 +911,7 @@ impl Companion {
         let before = self.reaction;
         let c = self.contact.as_mut().ok_or("no active contact")?;
         let distance = dx.unsigned_abs();
-        if dx == 0 || (c.target != Target::Head && distance < self.tuning.min_motion) {
+        if c.toy_hit || dx == 0 || (c.target != Target::Head && distance < self.tuning.min_motion) {
             return Ok(());
         }
         let elapsed = (self.now - c.last_motion).max(1);
@@ -900,7 +995,10 @@ impl Companion {
 
     pub fn release(&mut self) -> Result<(), &'static str> {
         let c = self.contact.take().ok_or("no active contact")?;
-        if c.target == Target::Head
+        if c.deferred_back {
+            if c.tap_possible { self.back_impact(self.back_side); }
+            else { self.reaction_until=Some(self.now.saturating_add(460)); }
+        } else if c.target == Target::Head
             && !self.hammer
             && c.tap_possible
             && c.stroke_travel == 0.
@@ -921,12 +1019,14 @@ impl Companion {
                 self.reaction = Reaction::Neutral;
             }
         }
-        self.log(format!(
-            "contact_end {:?} duration_ms={} reaction={:?}",
-            c.target,
-            self.now - c.started,
-            self.reaction
-        ));
+        if !c.toy_hit {
+            self.log(format!(
+                "contact_end {:?} duration_ms={} reaction={:?}",
+                c.target,
+                self.now - c.started,
+                self.reaction
+            ));
+        }
         if !c.target.is_limb() && c.target != Target::Backside {
             self.reaction_until = Some(self.now.saturating_add(650));
         }

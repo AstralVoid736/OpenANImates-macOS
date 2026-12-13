@@ -8,10 +8,17 @@ use std::time::Instant;
 #[cfg(feature = "packages")]
 #[path = "dance_unity.rs"]
 mod unity;
+#[cfg(feature="packages")]
+pub(super) use unity::UnityMap;
 #[path = "humanoid.rs"]
 pub mod humanoid;
 
 const MAX_MOTION: usize = 128 * 1024 * 1024;
+#[cfg(feature="packages")]
+pub(super) fn path_hash(name:&str)->u32 {
+    !name.bytes().fold(!0u32,|sum,byte|(0..8).fold(sum^u32::from(byte),|sum,_|
+        (sum>>1)^(0xedb8_8320 & 0u32.wrapping_sub(sum&1))))
+}
 pub const MAX_AUDIO: usize = 192 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -28,6 +35,9 @@ pub struct Entry {
     clip_id: Option<i64>,
     #[cfg(feature = "packages")]
     audio_id: Option<i64>,
+    #[cfg(feature="packages")]
+    #[serde(default)]
+    unity:UnityMap,
 }
 #[derive(Deserialize, Default)]
 pub struct Catalog {
@@ -157,6 +167,7 @@ impl Catalog {
                 found.insert(id.clone(), Entry {
                     id, title, aliases: Vec::new(),
                     motion, clip: 0, audio: None, clip_id: None, audio_id: None,
+                    unity:Default::default(),
                 });
             }
         }
@@ -177,7 +188,7 @@ impl Catalog {
         let path = self.dir.join(&e.motion);
         #[cfg(feature = "packages")]
         if crate::package_bundle::supported(&path) {
-            let (motion, audio) = unity::open(&path, e.clip_id, e.audio_id, e.audio.is_none())?;
+            let (motion, audio) = unity::open(&path, e.clip_id, e.audio_id, e.audio.is_none(),&e.unity)?;
             motion.validate()?;
             let audio = if let Some(override_path) = &e.audio {
                 Some(crate::voice::Wav::parse_limited(&read(&self.dir.join(override_path), MAX_AUDIO)?, MAX_AUDIO)?)
@@ -256,13 +267,34 @@ impl<T: Copy> Track<T> {
         )
     }
 }
+#[derive(Clone,Copy,Default,Deserialize,PartialEq)]
+#[serde(rename_all="snake_case")]
+pub(super) enum RootMotion { #[default] Local, InPlace, Locked }
+
+impl RootMotion {
+    pub fn filter(self,v:Vec3)->Vec3 {
+        match self {Self::Local=>v,Self::InPlace=>Vec3::Y*v.y,Self::Locked=>Vec3::ZERO}
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub struct Motion {
     version: u32,
     pub duration: f32,
     #[serde(default)]
     rotations: BTreeMap<String, Track<[f32; 4]>>,
+    #[serde(default)]
+    translations:BTreeMap<String,Track<[f32;3]>>,
+    #[serde(default)]
+    pub(super) root_motion:RootMotion,
+    #[serde(default)]
+    foot_ik:f32,
     hips: Option<Track<[f32; 3]>>,
+    // Imported root and hips have independent key times. Compose after sampling.
+    #[serde(skip)]
+    root_rotation:Option<Track<[f32;4]>>,
+    #[serde(skip)]
+    root_translation:Option<Track<[f32;3]>>,
     #[serde(default)]
     expressions: BTreeMap<String, Track<f32>>,
     look: Option<Track<[f32; 2]>>,
@@ -276,23 +308,39 @@ pub struct Sample {
     /// where the character stood when it began.
     pub human: Option<[humanoid::Pose; 2]>,
     pub rotations: BTreeMap<String, Quat>,
+    // A raw Transform path can resolve to the pelvis only once a model
+    // is bound. Preserve both deltas through blends with a different policy.
+    pub translations:BTreeMap<String,[Vec3;2]>,
+    pub(super) root_motion:RootMotion,
+    pub(super) root_turn:Quat,
+    pub(super) foot_ik:f32,
     pub hips: Vec3,
     pub expressions: BTreeMap<String, f32>,
     pub look: Vec2,
 }
 impl Motion {
+    pub(super) fn compatible(&self,rig:&Rig)->bool {
+        if self.human.is_some() && !rig.supports_humanoid() {return false;}
+        self.rotations.is_empty() && self.translations.is_empty()
+            || self.rotations.keys().chain(self.translations.keys()).any(|name|rig.motion_node(name).is_some())
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.version != 1
             || !self.duration.is_finite()
             || self.duration <= 0.
             || self.duration > 3600.
+            || !(0.0..=1.).contains(&self.foot_ik)
             || self.rotations.len() > 256
+            || self.translations.len()>256
             || self.expressions.len() > 256
         {
             return Err("Некорректная версия, число дорожек или длительность движения".into());
         }
         if self.rotations.is_empty()
+            && self.translations.is_empty()
             && self.hips.is_none()
+            && self.root_rotation.is_none() && self.root_translation.is_none()
             && self.expressions.is_empty()
             && self.look.is_none()
             && self.human.is_none()
@@ -310,13 +358,18 @@ impl Motion {
                 return Err("Некорректная дорожка движения".into());
             }
         }
-        for r in self.rotations.values() {
+        for r in self.rotations.values().chain(&self.root_rotation) {
             r.check(self.duration, |q| {
-                q.iter().all(|f| f.is_finite()) && Quat::from_array(q).length_squared() > 1e-8
+                let norm=Quat::from_array(q).length_squared();
+                norm.is_finite() && norm>1e-8
             })?;
         }
-        if let Some(h) = &self.hips {
+        for h in self.hips.iter().chain(&self.root_translation) {
             h.check(self.duration, |v| v.iter().all(|f| f.is_finite()))?;
+        }
+        for (bone,t) in &self.translations {
+            if bone=="hips" {return Err("Use hips for root displacement".into());}
+            t.check(self.duration,|v|Vec3::from(v).length_squared()<=4.)?;
         }
         for e in self.expressions.values() {
             e.check(self.duration, |v| (0.0..=1.).contains(&v))?;
@@ -327,7 +380,22 @@ impl Motion {
         Ok(())
     }
     pub fn sample(&self, time: f32) -> Sample {
+        let rotation=|t:&Track<[f32;4]>|Quat::from_array(t.sample(time,|a,b,w|
+            Quat::from_array(a).normalize().slerp(Quat::from_array(b).normalize(),w).to_array()
+        )).normalize();
+        let position=|t:&Track<[f32;3]>|Vec3::from(t.sample(time,|a,b,w|
+            Vec3::from(a).lerp(b.into(),w).to_array()));
+        let root_turn=if self.root_motion==RootMotion::Locked {Quat::IDENTITY}
+            else {self.root_rotation.as_ref().map_or(Quat::IDENTITY,rotation)};
+        let root=self.root_translation.as_ref().map_or(Vec3::ZERO,position);
         Sample {
+            root_motion:self.root_motion,
+            root_turn,
+            foot_ik:self.foot_ik,
+            translations:self.translations.iter().map(|(k,t)|{
+                let delta=position(t);
+                (k.clone(),[delta,self.root_motion.filter(root_turn*delta)])
+            }).collect(),
             human: self.human.as_ref().map(|(times, poses)| {
                 let j = times.partition_point(|v| *v <= time);
                 let now = match (j.checked_sub(1), poses.get(j)) {
@@ -337,28 +405,8 @@ impl Motion {
                 };
                 [now, poses[0]]
             }),
-            rotations: self
-                .rotations
-                .iter()
-                .map(|(k, t)| {
-                    (
-                        k.clone(),
-                        Quat::from_array(t.sample(time, |a, b, f| {
-                            Quat::from_array(a)
-                                .normalize()
-                                .slerp(Quat::from_array(b).normalize(), f)
-                                .to_array()
-                        }))
-                        .normalize(),
-                    )
-                })
-                .collect(),
-            hips: self.hips.as_ref().map_or(Vec3::ZERO, |h| {
-                h.sample(time, |a, b, f| {
-                    Vec3::from(a).lerp(Vec3::from(b), f).to_array()
-                })
-                .into()
-            }),
+            rotations:self.rotations.iter().map(|(k,t)|(k.clone(),rotation(t))).collect(),
+            hips:self.root_motion.filter(root+root_turn*self.hips.as_ref().map_or(Vec3::ZERO,position)),
             expressions: self
                 .expressions
                 .iter()
@@ -680,8 +728,15 @@ pub fn inspect_dance(args: &[String]) -> Result<String, String> {
     let p = m.sample(t);
     let mut result = serde_json::json!({"id":cat.dances[i].id,"duration":m.duration,"time":t,"ended":t>=m.duration,"audio_seconds":a.map(|w|w.samples.len()as f64/w.channels as f64/f64::from(w.rate)),"rotations":p.rotations.iter().map(|(k,v)|(k,v.to_array())).collect::<BTreeMap<_,_>>(),"hips":p.hips.to_array(),"look":p.look.to_array(),"expressions":p.expressions,
         "human":p.human.map(|[h,_]|serde_json::json!({"muscles":h.muscles.to_vec(),"root":h.root.to_array(),"turn":h.turn.to_array()}))});
+    result["translations"]=serde_json::json!(p.translations.iter().map(|(k,v)|(k,v[0].to_array())).collect::<BTreeMap<_,_>>());
+    result["root_turn"]=serde_json::json!(p.root_turn.to_array());
+    result["foot_ik"]=serde_json::json!(p.foot_ik);
     if let Some(path) = args.get(3) {
         let rig = Rig::open(Path::new(path))?;
+        let unmatched=m.rotations.keys().chain(m.translations.keys())
+            .filter(|bone|rig.motion_node(bone).is_none()).collect::<std::collections::BTreeSet<_>>();
+        result["unmapped_channels"]=serde_json::json!(unmatched);
+        result["compatible"]=serde_json::json!(m.compatible(&rig));
         let s = crate::Companion::default();
         let mut metrics = serde_json::Value::Null;
         let model = rig.evaluate(

@@ -444,7 +444,9 @@ def _active_masks_for_preset(
     is_bare: bool,
 ) -> Dict[str, List[MaskModInfo]]:
     """Choose which Body / Stockings Mask modifiers stay active for a given outfit preset."""
-    if author_state is None or not author_state.body_masks:
+    # Never infer a garment cutout from a token shared with a base skin,
+    # accessory or hairstyle. Explicit per-mesh overrides are applied later.
+    if is_bare or author_state is None or not author_state.body_masks:
         return {}
     preset_set = set(preset_meshes)
     out: Dict[str, List[MaskModInfo]] = {}
@@ -483,7 +485,7 @@ def _active_masks_for_preset(
             elif tokens:
                 if any(any(tok in m for m in other_low) for tok in tokens):
                     active.append(mk)
-            elif mk.default_active and not is_bare:
+            elif mk.default_active:
                 active.append(mk)
         if active:
             out[target_mesh] = active
@@ -509,7 +511,8 @@ def discover_outfits(
                 continue
             item = dict(entry)
             item["meshes"] = mnames
-            item["active_masks"] = _active_masks_for_preset(mnames, author_state, bool(item.get("censor")))
+            bare = item.get("id") == "bare" or bool(item.get("is_bare"))
+            item["active_masks"] = _active_masks_for_preset(mnames, author_state, bare)
             out.append(item)
         if out:
             return out

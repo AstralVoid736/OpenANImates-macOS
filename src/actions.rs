@@ -14,6 +14,7 @@ pub struct Event {
     pub seq: u64,
     pub ms: u64,
     pub kind: String,
+    pub side: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,8 +99,9 @@ pub(crate) fn other_action(phrase: &str) -> Option<Action> {
 impl Companion {
     pub(crate) fn log(&mut self, kind: String) {
         self.next_event = self.next_event.saturating_add(1);
-        const TOUCHES: [&str; 6] = [
+        const TOUCHES: [&str; 8] = [
             "contact_begin ", "contact_end ", "reaction ", "broke_free", "stocking_tear", "hammer",
+            "back_slap", "back_stroke",
         ];
         if TOUCHES.iter().any(|prefix| kind.starts_with(prefix))
             && (self.gestures.len() < 64 || self.gestures.contains_key(&kind))
@@ -113,6 +115,7 @@ impl Companion {
         self.events.push_back(Event {
             seq: self.next_event,
             ms: self.now,
+            side: if matches!(kind.as_str(),"back_slap"|"back_stroke") {self.back_contact_side()} else {None},
             kind,
         });
     }
@@ -155,6 +158,10 @@ impl Companion {
             .filter(|e| self.now - e.ms <= 15_000 && e.kind.starts_with("wear "))
             .count()
     }
+    pub(crate) fn recent_hammer(&self) -> Option<crate::HammerSeries> {
+        self.hammer_series.filter(|s| self.now.saturating_sub(s.last) < crate::HAMMER_WINDOW_MS)
+    }
+
     pub fn context(&self) -> String {
         let mut text=format!("Companion: outfit={}, hair={:?}, pose={:?}, activity={:?}, reaction={:?}. Wardrobe changes in 15s: {}.",
             self.outfit_id(),self.color,self.pose,self.activity,self.reaction,self.wardrobe_changes());
@@ -164,6 +171,12 @@ impl Companion {
             self.entry(self.outfit).map_or("", |v| &v.name),
             self.hairstyle
         ));
+        if let Some(s) = self.recent_hammer() {
+            text.push_str(&format!(
+                "\nToy hammer #{}: {} hits over {}ms, latest {}ms ago. One feedback signal, including all repeats.",
+                s.seq, s.hits, s.last - s.first, self.now - s.last
+            ));
+        }
         for e in self
             .events
             .iter()
@@ -286,7 +299,7 @@ impl Companion {
             || self.reaction_until.is_some()
             || self.turn_from.is_some() || self.avatar_swap_time.is_some() || self.inspecting_screen || self.screen_focus > 0.
             || self.dance_return.is_some()
-            || self.back_tap.is_some()
+            || self.back_tap.is_some() || self.back_sway!=0.
     }
 
     pub(crate) fn pet_joy(&self) -> f32 {

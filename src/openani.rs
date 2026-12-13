@@ -198,6 +198,7 @@ pub(crate) mod producer {
     pub fn context(s: &Companion, held: Option<Target>) -> Value {
         let target = held
             .or(s.contact.as_ref().map(|c| c.target))
+            .or(s.back_tap.map(|_|Target::Backside))
             .map(|t| match t {
                 Target::Head => "head",
                 Target::Torso => "torso",
@@ -211,7 +212,8 @@ pub(crate) mod producer {
                 Target::Hem(_) => "hem",
                 Target::Stocking { .. } => "stocking",
             });
-        json!({"pose":s.pose,"activity":format!("{:?}",s.activity()),"reaction":format!("{:?}",s.reaction()),"contact":target})
+        json!({"pose":s.pose,"activity":format!("{:?}",s.activity()),"reaction":format!("{:?}",s.reaction()),"contact":target,
+            "back_gesture":s.back_gesture(),"back_side":s.back_contact_side()})
     }
     #[derive(Clone)]
     pub enum Status {

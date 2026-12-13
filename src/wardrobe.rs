@@ -203,6 +203,13 @@ impl Companion {
     pub fn outfit_id(&self) -> &str {
         self.entry(self.outfit).map_or("", |v| v.id.as_str())
     }
+    // Censoring also applies to some clothed presets (e.g. pantyhose_only).
+    // Only use a body variant the package actually provides.
+    pub(crate) fn base_body(&self) -> Option<Outfit> {
+        self.wardrobe.outfits.iter().position(|o|
+            o.id=="bare" || (o.censor && o.id=="outfit_00"))
+            .and_then(|i|self.entry_at(i))
+    }
     pub fn select(&self, input: &str) -> Option<Outfit> {
         if self.legacy {
             if let Some(o) = Outfit::parse(input) {

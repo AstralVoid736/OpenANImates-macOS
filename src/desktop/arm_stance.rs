@@ -8,7 +8,7 @@ const STEP: f32 = 0.04;
 const DIAG: f32 = std::f32::consts::FRAC_1_SQRT_2;
 pub(in super::super) type Bands = [[f32; 8]; 18];
 const EMPTY: [f32; 8] = [10., -10., 10., -10., -10., -10., -10., -10.];
-const ARMS: [(&str, f32, [&str; 3]); 2] = [
+pub(super) const ARMS: [(&str, f32, [&str; 3]); 2] = [
     ("left", 1., ["leftUpperArm", "leftLowerArm", "leftHand"]),
     ("right", -1., ["rightUpperArm", "rightLowerArm", "rightHand"]),
 ];
