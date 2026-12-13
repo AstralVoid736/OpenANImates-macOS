@@ -1,13 +1,9 @@
 use crate::profile::LedgeSettings;
-use eframe::egui::{Pos2, Rect};
-#[cfg(target_os = "windows")]
-use eframe::egui::Vec2;
+use eframe::egui::{Pos2, Rect, Vec2};
 
 /// Maximum distance between the hip anchor and the edge on release.
-#[cfg(target_os = "windows")]
 const PROBE_RADIUS: f32 = 56.;
 /// Accept a drop on the visible title bar even when the held torso is above the anchor.
-#[cfg(target_os = "windows")]
 const POINTER_RADIUS: f32 = 32.;
 /// Horizontal margin inside the ledge edges so the character doesn't float off a corner.
 const EDGE_INSET: f32 = 24.;
@@ -21,6 +17,42 @@ pub(super) struct Surface {
     pub is_dock: bool,
     pub visible: bool,
     pub fullscreen: bool,
+}
+
+impl Surface {
+    fn available(&self, settings: LedgeSettings) -> bool {
+        let enabled = if self.is_dock { settings.snap_to_dock } else { settings.snap_to_windows };
+        #[cfg(target_os = "windows")]
+        if self.rect.width() < 80. || self.rect.height() < (if self.is_dock { 8. } else { 30. }) {
+            return false;
+        }
+        enabled && self.visible && !self.is_self && !self.fullscreen
+            && self.rect.width() >= EDGE_INSET * 2. && self.rect.height() > 0.
+    }
+
+    fn contact_x(&self, x: f32) -> f32 {
+        x.clamp(self.rect.left() + EDGE_INSET, self.rect.right() - EDGE_INSET)
+    }
+
+    // Even a window that cannot be selected (e.g. fullscreen) can cover a lower edge.
+    fn exposed_room(&self, x: f32, surfaces: &[Surface]) -> Option<Vec2> {
+        let y = self.rect.top();
+        let (mut left, mut right) = (self.rect.left(), self.rect.right());
+        for other in surfaces {
+            let r = other.rect;
+            if other.z <= self.z || other.is_self || !other.visible || y < r.top() || y >= r.bottom() {
+                continue;
+            }
+            if r.right() <= x {
+                left = left.max(r.right());
+            } else if r.left() > x {
+                right = right.min(r.left());
+            } else {
+                return None;
+            }
+        }
+        Some(Vec2::new(x - left, right - x))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +71,8 @@ pub(super) struct LedgeSnap {
     pub target_pos: Pos2,
     /// Anchor point on the ledge surface (used to keep the compositor dock visible).
     pub probe: Pos2,
+    /// Uncovered length of the edge to the left and right of the hip contact.
+    pub room: Vec2,
 }
 
 #[derive(Default)]
@@ -49,16 +83,10 @@ pub(super) struct LedgeTracker {
 #[derive(Clone, Debug)]
 struct ActiveLedge {
     surface_id: String,
-    posture: LedgePosture,
-    /// Horizontal offset from the surface left edge where the character rests.
     offset_x: f32,
 }
 
 impl LedgeTracker {
-    pub fn posture(&self) -> Option<LedgePosture> {
-        self.active.as_ref().map(|a| a.posture)
-    }
-
     pub fn active_id(&self) -> Option<&str> {
         self.active.as_ref().map(|a| a.surface_id.as_str())
     }
@@ -67,117 +95,44 @@ impl LedgeTracker {
         self.active = None;
     }
 
-    #[cfg(not(target_os = "windows"))]
-    pub fn update(
+    // Floating Shoji overlays also snap when their original foot line reaches an edge.
+    #[cfg(target_os = "linux")]
+    pub fn catch_at_feet(
         &mut self,
         settings: LedgeSettings,
-        window_rect: Rect,
-        dragging: bool,
-        foot_y_frac: f32,
+        window: Rect,
+        probe_offset: Vec2,
         surfaces: &[Surface],
     ) -> Option<LedgeSnap> {
-        if !settings.enabled || surfaces.is_empty() {
-            self.active = None;
-            return None;
-        }
-        let anchor_x = window_rect.center().x;
-        let contact_y = window_rect.top() + window_rect.height() * foot_y_frac.clamp(0.5, 1.0);
-        if dragging {
-            if let Some(current) = &self.active {
-                let kept = surfaces.iter().find(|s| s.id == current.surface_id && s.visible && !s.fullscreen);
-                let still_close = kept.is_some_and(|s| {
-                    let tol = if s.is_dock { 64. * 1.35 } else { 48. * 1.35 };
-                    (contact_y - s.rect.top()).abs() <= tol
-                        && anchor_x >= s.rect.left() - EDGE_INSET
-                        && anchor_x <= s.rect.right() + EDGE_INSET
-                });
-                if !still_close {
-                    self.active = None;
-                }
-            }
-            return None;
-        }
-        if let Some(current) = self.active.clone() {
-            if let Some(surface) = surfaces
-                .iter()
-                .find(|s| s.id == current.surface_id && s.visible && !s.fullscreen && !s.is_self)
-            {
-                let allowed = if surface.is_dock { settings.snap_to_dock } else { settings.snap_to_windows };
-                if allowed && surface.rect.width() >= EDGE_INSET * 2. {
-                    let x = surface.rect.left() + current.offset_x.clamp(EDGE_INSET, (surface.rect.width() - EDGE_INSET).max(EDGE_INSET));
-                    let probe = Pos2::new(x, surface.rect.top());
-                    return Some(LedgeSnap {
-                        surface_id: surface.id.clone(), posture: current.posture,
-                        target_pos: Pos2::new(x - window_rect.width() * 0.5, probe.y - window_rect.height() * foot_y_frac.clamp(0.5, 1.0)),
-                        probe,
-                    });
-                }
-            }
-            self.active = None;
-        }
+        let x = window.center().x;
+        let y = window.top() + window.height() * 0.84;
         let mut best: Option<(&Surface, f32)> = None;
         for surface in surfaces {
-            if surface.is_self || !surface.visible || surface.fullscreen {
-                continue;
-            }
-            if surface.is_dock && !settings.snap_to_dock {
-                continue;
-            }
-            if !surface.is_dock && !settings.snap_to_windows {
-                continue;
-            }
-            if surface.rect.width() < EDGE_INSET * 2. || surface.rect.height() <= 0. {
-                continue;
-            }
-            if anchor_x < surface.rect.left() + EDGE_INSET * 0.5
-                || anchor_x > surface.rect.right() - EDGE_INSET * 0.5
+            let rect = surface.rect;
+            let dy = (y - rect.top()).abs();
+            let tolerance = if surface.is_dock { 64. } else { 48. };
+            if !settings.enabled || !surface.available(settings)
+                || x < rect.left() + EDGE_INSET * 0.5 || x > rect.right() - EDGE_INSET * 0.5
+                || dy > tolerance
+                || surface.exposed_room(surface.contact_x(x), surfaces).is_none()
             {
                 continue;
             }
-            let tol = if surface.is_dock { 64. } else { 48. };
-            let dy = (contact_y - surface.rect.top()).abs();
-            if dy > tol {
-                continue;
-            }
-            // Prefer docks slightly over overlapping background windows, then higher z, then closer y.
             let score = dy - if surface.is_dock { 12. } else { 0. };
-            let replace = match best {
-                None => true,
-                Some((prev, prev_score)) => {
-                    if surface.z != prev.z && surface.is_dock == prev.is_dock {
-                        surface.z > prev.z
-                    } else {
-                        score < prev_score
-                    }
+            if best.is_none_or(|(prev, prev_score)| {
+                if surface.is_dock == prev.is_dock && surface.z != prev.z {
+                    surface.z > prev.z
+                } else {
+                    score < prev_score
                 }
-            };
-            if replace {
+            }) {
                 best = Some((surface, score));
             }
         }
-
         let (surface, _) = best?;
-        let posture = if surface.is_dock {
-            LedgePosture::Lounge
-        } else {
-            LedgePosture::Sit
-        };
-        let offset_x = (anchor_x - surface.rect.left())
-            .clamp(EDGE_INSET, (surface.rect.width() - EDGE_INSET).max(EDGE_INSET));
-        self.active = Some(ActiveLedge {
-            surface_id: surface.id.clone(),
-            posture,
-            offset_x,
-        });
-        let probe = Pos2::new(surface.rect.left() + offset_x, surface.rect.top());
-        Some(LedgeSnap {
-            surface_id: surface.id.clone(), posture,
-            target_pos: Pos2::new(probe.x - window_rect.width() * 0.5, probe.y - window_rect.height() * foot_y_frac.clamp(0.5, 1.0)),
-            probe,
-        })
+        self.snap(surface, x, probe_offset, surfaces)
     }
 
-    #[cfg(target_os = "windows")]
     pub fn update_at_probe(
         &mut self,
         settings: LedgeSettings,
@@ -187,58 +142,56 @@ impl LedgeTracker {
         release_cursor: Option<Pos2>,
         surfaces: &[Surface],
     ) -> Option<LedgeSnap> {
+        let previous = self.active.take();
         if !settings.enabled {
-            self.active = None;
             return None;
         }
 
-        let mut available = surfaces.iter().filter(|s| {
-            let enabled = if s.is_dock { settings.snap_to_dock } else { settings.snap_to_windows };
-            enabled && s.visible && !s.is_self && !s.fullscreen
-                && s.rect.width() >= EDGE_INSET * 2. && s.rect.height() > 0.
-        });
-        let anchor = origin + probe_offset;
-        let (surface, offset_x) = if dropped {
-            self.active = None;
-            let surface = release_cursor
-                .and_then(|cursor| closest_edge(available.clone(), cursor, POINTER_RADIUS))
-                .or_else(|| closest_edge(available, anchor, PROBE_RADIUS))?;
-            (surface, anchor.x - surface.rect.left())
+        let (surface, x) = if dropped {
+            let anchor = origin + probe_offset;
+            let closest = |point: Pos2, radius: f32| {
+                surfaces.iter().filter_map(|s| {
+                    let distance = (point.y - s.rect.top()).abs();
+                    if distance > radius || point.x < s.rect.left() || point.x >= s.rect.right()
+                        || !s.available(settings)
+                    {
+                        return None;
+                    }
+                    // Both the intended drop and the final inset hip contact must be exposed.
+                    let contact = s.contact_x(anchor.x);
+                    let room = s.exposed_room(contact, surfaces)?;
+                    let dx = point.x - contact;
+                    (dx >= -room.x && dx < room.y).then_some((s, distance))
+                }).min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| b.z.cmp(&a.z)))
+                    .map(|(surface, _)| surface)
+            };
+            let surface = release_cursor.and_then(|cursor| closest(cursor, POINTER_RADIUS))
+                .or_else(|| closest(anchor, PROBE_RADIUS))?;
+            (surface, anchor.x)
         } else {
-            let current = self.active.take()?;
-            let surface = available.find(|s| s.id == current.surface_id)?;
-            (surface, current.offset_x)
+            let current = previous?;
+            let surface = surfaces.iter().find(|s| s.id == current.surface_id && s.available(settings))?;
+            (surface, surface.rect.left() + current.offset_x)
         };
-        let posture = if surface.is_dock { LedgePosture::Lounge } else { LedgePosture::Sit };
-        let offset_x = offset_x.clamp(EDGE_INSET, surface.rect.width() - EDGE_INSET);
-        let probe = Pos2::new(surface.rect.left() + offset_x, surface.rect.top());
+        self.snap(surface, x, probe_offset, surfaces)
+    }
+
+    fn snap(&mut self, surface: &Surface, x: f32, probe_offset: Vec2, surfaces: &[Surface]) -> Option<LedgeSnap> {
+        let x = surface.contact_x(x);
+        let room = surface.exposed_room(x, surfaces)?;
+        let probe = Pos2::new(x, surface.rect.top());
         self.active = Some(ActiveLedge {
             surface_id: surface.id.clone(),
-            posture,
-            offset_x,
+            offset_x: x - surface.rect.left(),
         });
         Some(LedgeSnap {
             surface_id: surface.id.clone(),
-            posture,
+            posture: if surface.is_dock { LedgePosture::Lounge } else { LedgePosture::Sit },
             target_pos: probe - probe_offset,
             probe,
+            room,
         })
     }
-}
-
-#[cfg(target_os = "windows")]
-fn closest_edge<'a>(
-    surfaces: impl Iterator<Item = &'a Surface>,
-    point: Pos2,
-    radius: f32,
-) -> Option<&'a Surface> {
-    surfaces.filter_map(|surface| {
-        let rect = surface.rect;
-        let distance = (point.y - rect.top()).abs();
-        (distance <= radius && point.x >= rect.left() && point.x <= rect.right())
-            .then_some((surface, distance))
-    }).min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| b.z.cmp(&a.z)))
-        .map(|(surface, _)| surface)
 }
 
 #[cfg(all(test, target_os = "windows"))]

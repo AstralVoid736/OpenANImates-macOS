@@ -131,7 +131,7 @@ fn surface(hwnd: HWND, own_pid: u32, scale: f32, z: i64) -> Option<Surface> {
         point(bounds.left, bounds.top, scale),
         point(bounds.right, bounds.bottom, scale),
     );
-    if rect.width() < 80. || rect.height() < if is_dock { 8. } else { 30. } {
+    if !rect.is_positive() {
         return None;
     }
     Some(Surface {

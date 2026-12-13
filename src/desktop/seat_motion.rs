@@ -1,6 +1,6 @@
 //! Procedural sit and lift-off for a humanoid resting on a desktop edge.
-use super::{hands, Rig, Trs};
-use crate::{Companion, Effect, Target};
+use super::{hands, wardrobe, Rig, Trs};
+use crate::{Activity, Companion, Effect, Target};
 use glam::{Mat4, Quat, Vec3};
 
 const ARMS: [[&str; 4]; 2] = [
@@ -130,7 +130,8 @@ impl Rig {
             }
 
             let arms = ease(phase, 0.26 + delay, 0.89 + delay) * weight;
-            if arms <= 0. || hands_busy || reach == Some(hand) || contact == Some(hand) {
+            let lifting = matches!(state.activity(), Activity::Lift(zone) if wardrobe::lift_uses_hand(zone, sign));
+            if arms <= 0. || hands_busy || lifting || reach == Some(hand) || contact == Some(hand) {
                 continue;
             }
             let [upper_arm, elbow, wrist, middle] =
