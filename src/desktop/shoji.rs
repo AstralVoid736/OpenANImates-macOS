@@ -212,6 +212,8 @@ impl Bridge {
         state.move_supported
             && state.received.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
             && state.placement["available"] == true
+            && state.placement["fullscreen"] != true
+            && state.placement["maximized"] != true
     }
 
     /// Whether the window currently spans a full monitor output.
@@ -454,11 +456,11 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
                     (None, Some(_)) => true,
                     _ => false,
                 };
-                state.pointer = mate_pointer;
                 if pointer_moved && state.follow_cursor {
                     changed = true;
                 }
             }
+            state.pointer = mate_pointer;
             if pressed && !state.pressed {
                 state.pressed_at = Some(Instant::now());
             } else if !pressed && state.pressed {

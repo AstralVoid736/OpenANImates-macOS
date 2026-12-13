@@ -295,6 +295,8 @@ pub struct Companion {
     /// Runtime-only seat state and normalized progress through the desktop sitting motion.
     pub ledge_seated: bool,
     pub ledge_seat_blend: f32,
+    #[cfg(feature = "ui")]
+    ledge_style: Option<ui::LedgeStyle>,
     pub model: String,
     pub harness: String,
     pub tuning: Tuning,
@@ -357,6 +359,8 @@ impl Default for Companion {
             pose: Pose::Front,
             ledge_seated: false,
             ledge_seat_blend: 0.,
+            #[cfg(feature = "ui")]
+            ledge_style: None,
             model: "default".into(),
             harness: "http".into(),
             tuning: Tuning::default(),
@@ -645,6 +649,8 @@ impl Companion {
         };
         let dt = ms as f32 * 0.001;
         let seat_delta = if self.ledge_seated { dt / 0.76 } else { -dt / 0.48 };
+        #[cfg(feature = "ui")]
+        let seat_delta = if self.ledge_style.is_some_and(ui::LedgeStyle::lying) { seat_delta * 0.64 } else { seat_delta };
         self.ledge_seat_blend = (self.ledge_seat_blend + seat_delta).clamp(0., 1.);
         let held = self.contact.as_ref().is_some_and(|c| c.target == Target::Torso);
         let blend = 1. - (-dt * if held { 10. } else { 7. }).exp();

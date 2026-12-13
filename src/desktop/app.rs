@@ -14,6 +14,7 @@ mod bench;
 mod backdrop;
 #[path = "ledge.rs"]
 mod ledge;
+pub(crate) use ledge::LedgeStyle;
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 mod windows_surfaces;
 pub use articulation::{inspect_speech, SpeechPose, SpeechTrack};
@@ -5222,6 +5223,8 @@ impl eframe::App for App {
         #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
         let mut ledge_probe_local = None;
         #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+        let mut ledge_half_height = None;
+        #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
         let mut ledge_dropped = false;
         #[cfg(feature = "desktop")]
         let drag = ctx.input(|i| i.pointer.any_down());
@@ -5316,13 +5319,13 @@ impl eframe::App for App {
         // Over other windows she has the whole monitor to herself, so nothing crops her when she is
         // brought closer. Only with input passing through around her: otherwise the window would
         // take every click on the desktop.
-        #[cfg(all(feature = "desktop", not(target_os = "android")))]
-        #[cfg(target_os = "linux")]
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
         let placed = self.shoji.is_some(); // ShojiWM sizes the enlarged transparent overlay to the full output
-        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        #[cfg(all(feature = "desktop", not(any(target_os = "linux", target_os = "android"))))]
         let placed = false;
         // Keep transparent overlay strictly smaller than a single monitor on non-Shoji WMs so they
         // never lock/pin it to one output, allowing free multi-monitor dragging without clipping.
+        #[cfg(all(feature = "desktop", not(target_os = "android")))]
         if (self.window_mode == WindowMode::Transparent || self.overlay_framed()) && self.input_native.enabled() && !placed {
             let (asked, tries) = self.spanned.map_or((None, 0), |(at, tries)| (Some(at), tries));
             let due = asked.is_none_or(|at| at.elapsed() > Duration::from_millis(400));
@@ -5482,6 +5485,15 @@ impl eframe::App for App {
                 if self.window_mode == WindowMode::Framed {
                     backdrop::apply_view(&mut view, rect, &self.frame_settings);
                 } else {
+                    if self.state.ledge_style.is_some_and(LedgeStyle::lying)
+                        && self.state.ledge_seat_blend > 0.
+                        && self.playback.is_none() && self.performing.is_none()
+                        && self.state.activity() != Activity::Dance
+                    {
+                        let t = self.state.ledge_seat_blend;
+                        let fit = LedgeStyle::fit_scale(view.scale, rect.width());
+                        view.scale += (fit - view.scale) * t * t * (3. - 2. * t);
+                    }
                     view.center += self.stage_offset;
                 }
                 let pivot = match &self.mesh {
@@ -5723,6 +5735,7 @@ impl eframe::App for App {
                     #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
                     {
                         let projected = view.rot() * r.scaled(r.ledge_anchor());
+                        ledge_half_height = Some(LedgeStyle::fit_scale(view.scale, rect.width()));
                         let screen = view.center + egui::vec2(projected.x, -projected.y) * view.scale;
                         ledge_probe_local = Some(screen - ctx.screen_rect().min);
                     }
@@ -6005,7 +6018,11 @@ impl eframe::App for App {
                     #[cfg(not(feature = "desktop"))]
                     let native_window_drag = false;
 
-                    if native_window_drag && root_cursor.is_none() {
+                    // A compositor drag may consume the release. Shoji can track a torso drop in
+                    // global coordinates through the same bridge that supplies the window edges.
+                    let shoji_drop = torso && self.window_mode == WindowMode::Transparent
+                        && self.ledge_settings.enabled && shoji_cursor_pos.is_some() && self.ledges_available();
+                    if native_window_drag && root_cursor.is_none() && !shoji_drop {
                         // Let the compositor move the window, not per-frame local-pointer deltas.
                         // AppKit's performWindowDragWithEvent also avoids moving-coordinate feedback.
                         let drag_pos = pointer.or(global_pointer);
@@ -6023,7 +6040,7 @@ impl eframe::App for App {
                     #[cfg(all(feature = "desktop", target_os = "linux"))]
                     if !moved_window {
                         if let Some(bridge) = &self.shoji {
-                            // Fallback for XWayland / non-native Wayland where compositor IPC moves the window.
+                            // Global coordinates keep movement independent of the moving overlay.
                             if bridge.can_move() {
                                 if let (Some(win_rect), Some(gnow)) =
                                     (bridge.window_rect(), bridge.global_pointer_raw())
@@ -6359,7 +6376,11 @@ impl eframe::App for App {
                 }
                 let window = bridge.window_rect()?;
                 let screen = ctx.screen_rect();
+                if !screen.is_positive() {
+                    return None;
+                }
                 let scale = window.size() / screen.size();
+                ledge_half_height = ledge_half_height.map(|h| h * scale.x);
                 let offset = ledge_probe_local.map(|p| p * scale)
                     .unwrap_or_else(|| egui::vec2(window.width() * 0.5, window.height() * 0.84));
                 let surfaces = bridge.surfaces();
@@ -6436,8 +6457,11 @@ impl eframe::App for App {
         }
         #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
         {
-            let perched = snap.is_some();
-            if perched {
+            let perched = snap.is_some() && ledge_half_height.is_some();
+            if let Some(snap) = snap {
+                if let Some(height) = ledge_half_height.filter(|_| ledge_dropped || !self.state.ledge_seated) {
+                    self.state.ledge_style = Some(snap.choose_style(height, &self.state));
+                }
                 ctx.request_repaint_after(Duration::from_millis(100));
             } else {
                 self.ledge.clear();

@@ -63,6 +63,35 @@ pub(super) enum LedgePosture {
     Lounge,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LedgePose {
+    #[default]
+    Dangle,
+    CrossAnkles,
+    Brace,
+    Tuck,
+    Side,
+    Prone,
+    Recline,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LedgeStyle {
+    pub(super) pose: LedgePose,
+    pub(super) mirrored: bool,
+}
+
+impl LedgeStyle {
+    // View scale is half the normalized body height. Leave space for hair and pointed toes.
+    pub(super) fn fit_scale(scale: f32, width: f32) -> f32 {
+        scale.min(width * 0.43)
+    }
+
+    pub(crate) fn lying(self) -> bool {
+        matches!(self.pose, LedgePose::Side | LedgePose::Prone | LedgePose::Recline)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct LedgeSnap {
     pub surface_id: String,
@@ -73,6 +102,39 @@ pub(super) struct LedgeSnap {
     pub probe: Pos2,
     /// Uncovered length of the edge to the left and right of the hip contact.
     pub room: Vec2,
+}
+
+impl LedgeSnap {
+    pub fn choose_style(&self, half_height: f32, state: &crate::Companion) -> LedgeStyle {
+        use std::hash::{BuildHasher, RandomState};
+        use LedgePose::*;
+
+        // The pelvis stays at the drop point. Only stretch out on a continuous, exposed edge.
+        let wide = self.room.min_elem() >= half_height * 0.88
+            && self.room.max_elem() >= half_height;
+        let choices: &[LedgePose] = match (self.posture, wide) {
+            (LedgePosture::Sit, false) => &[Dangle, CrossAnkles, Brace, Tuck],
+            (LedgePosture::Sit, true) => &[Dangle, CrossAnkles, Brace, Tuck, Side, Prone, Recline],
+            (LedgePosture::Lounge, true) => &[Side, Prone, Recline],
+            // There is usually no screen below a taskbar for dangling shins.
+            (LedgePosture::Lounge, false) => &[Tuck],
+        };
+        let bits = RandomState::new().hash_one(state.now());
+        let previous = state.ledge_style.map(|old| old.pose);
+        let skip = choices.iter().position(|&p| Some(p) == previous).filter(|_| choices.len() > 1);
+        let index = bits as usize % (choices.len() - usize::from(skip.is_some()));
+        let pose = choices[index + usize::from(skip.is_some_and(|i| index >= i))];
+        let mirrored = match state.ledge_style {
+            Some(old) if old.pose == pose => !old.mirrored,
+            _ => bits >> 63 != 0,
+        };
+        let mut style = LedgeStyle { pose, mirrored };
+        if style.lying() && self.room.min_elem() < half_height {
+            // The longer leg side points away from the head, also when the avatar faces back.
+            style.mirrored = (self.room.x < self.room.y) ^ (state.turn_fraction() > 0.5);
+        }
+        style
+    }
 }
 
 #[derive(Default)]
