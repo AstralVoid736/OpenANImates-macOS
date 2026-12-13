@@ -47,6 +47,8 @@ The host checks skirt clearance for both rotation conventions before solving han
 
 Advertise `"motion_context": true` in `ready` to receive `state.motion_preset`. The bundled producer uses style 54 for `calm`, alternates between 18 and 41 every 24 seconds for `lively`, and uses 41 for `weight-shift`. An explicit `--style` pins the style. Preset gains and smoothing still apply.
 
+With `motion_context` enabled, `state.back_gesture` describes a touch (`press`, `stroke` or `slap`) and `state.back_side` gives the character's side (`left` or `right`). Both fields are null when there is no such touch.
+
 Two optional pose fields default to zero and false. A signed `support` in [−1, 1] contributes to planted weight transfer. Set `hem_contact` to true during intentional hem contact to suspend skirt clearance. General greeting and affection reactions cycle through supported variants. Explicit gesture commands keep the requested clip.
 
 A producer that advertises `"room_context": true` in `ready` receives `state.room = true` during game mode. The bundled producer returns a `room_idle` weight in [0, 1] that fades during speech and scheduled gestures. In pauses, the host relaxes low arms within the current clothing clearance and animates available expression channels. Planted weight shifts fade in after the last step. Their strength follows the idle preset and amplitude. Room navigation, turns, footsteps and drink service are controlled by the game.
