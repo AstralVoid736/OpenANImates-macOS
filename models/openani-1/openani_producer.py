@@ -713,6 +713,7 @@ def main():
         "version": 1,
         "garment_profile": True,
         "motion_context": True,
+        "room_context": True,
         "speech_audio": True,
         "face": body.face_flow is not None,
         "gestures": body.gestures,
@@ -861,6 +862,12 @@ def main():
                 limit = {"calm": 0., "lively": 0.32, "weight-shift": 0.45}[preset]
                 pose["support"] = limit * math.tanh(roll * 10.)
                 pose["hem_contact"] = hem
+            if state.get("room"):
+                # Absolute rotations stay in the rig's original basis. Only
+                # relax low arms between phrases and commanded gestures.
+                active = max(body.audio.speech_envelope(int(at)), body.gestures_tl.envelope(at))
+                pose["room_idle"] = round(1.0 - active, 4)
+            face_dict = {}
             if f_pair is not None:
                 f = (1.0 - part) * f_pair[0] + part * f_pair[1]
                 face_dict = {
@@ -868,7 +875,8 @@ def main():
                     for name, val in zip(ARKIT_52, f)
                     if val > 0.003
                 }
-                # In silence, add gentle periodic eye blinking while keeping the mouth completely closed.
+            if f_pair is not None or state.get("room"):
+                # Blink even on installations without the optional face weights.
                 blink = idle_blink(request["time_ms"] / 1000.0)
                 if blink > 0.003:
                     face_dict["eyeBlinkLeft"] = round(max(face_dict.get("eyeBlinkLeft", 0.0), blink), 4)

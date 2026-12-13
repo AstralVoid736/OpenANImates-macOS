@@ -3,7 +3,8 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use std::sync::OnceLock;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(in crate::ui) enum Icon {
     Check,
     Chevron,
@@ -29,6 +30,17 @@ pub(in crate::ui) enum Icon {
     Sun,
     Moon,
     Heart,
+    Armchair,
+    Bed,
+    Mug,
+    Slide,
+    Drawer,
+    Curtain,
+    Wardrobe,
+    Display,
+    Cursor,
+    Mouse,
+    GetUp,
 }
 
 enum Part {
@@ -165,17 +177,46 @@ impl Icon {
                 24.,
                 &[Path("M12 19.5s-6.5-4.3-8.1-8.1a4.6 4.6 0 0 1 8.1-3.6 4.6 4.6 0 0 1 8.1 3.6c-1.6 3.8-8.1 8.1-8.1 8.1Z")],
             ),
+            Self::Armchair => (24., &[
+                Path("M6 11V6a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v5M7 15v-3a2 2 0 0 0-4 0v4a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-4a2 2 0 0 0-4 0v3ZM6 19v2M18 19v2"),
+            ]),
+            Self::Bed => (24., &[
+                Path("M3 5v15M3 16h18v4M3 12h8V8h6a4 4 0 0 1 4 4v4M6 9h2"),
+            ]),
+            Self::Mug => (24., &[
+                Path("M4 9h13v7a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4ZM17 10h1a3 3 0 0 1 0 6h-1M8 6c2-1-2-2 0-3M13 6c2-1-2-2 0-3"),
+            ]),
+            Self::Slide => (24., &[Path("M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4")]),
+            Self::Drawer => (24., &[
+                Path("M3 10h18v9H3ZM3 10l3-6h12l3 6M10 14h4"),
+            ]),
+            Self::Curtain => (24., &[
+                Path("M2 4h20M4 4v16h5l-2-7c3-2 4-5 4-9M20 4v16h-5l2-7c-3-2-4-5-4-9M4 13h3M17 13h3"),
+            ]),
+            Self::Wardrobe => (24., &[
+                Part::Rect { x:4.,y:3.,w:16.,h:17.,r:1.5 },
+                Path("M12 3v17M9 10v3M15 10v3M6 20v1M18 20v1"),
+            ]),
+            Self::Display => (24., &[
+                Part::Rect { x:2.,y:4.,w:20.,h:13.,r:2. }, Path("M12 17v3M8 20h8"),
+            ]),
+            Self::Cursor => (24., &[Path("M5 3l15 10-7 1-3 7Z")]),
+            Self::Mouse => (24., &[
+                Part::Rect { x:5.5,y:2.,w:13.,h:20.,r:6.5 }, Path("M12 6v4"),
+            ]),
+            Self::GetUp => (24., &[Path("M5 19h14M12 15V4M7 9l5-5 5 5")]),
         }
     }
 
     /// The strokes of the icon in a unit square: each a run of points, closed or not.
     fn strokes(self) -> &'static [(Vec<[f32; 2]>, bool)] {
         static CACHE: OnceLock<Vec<Vec<(Vec<[f32; 2]>, bool)>>> = OnceLock::new();
-        const ALL: [Icon; 24] = [
+        const ALL: [Icon; 35] = [
             Icon::Check, Icon::Chevron, Icon::Comment, Icon::Sliders, Icon::Close, Icon::Microphone, Icon::Send,
             Icon::Plus, Icon::Shirt, Icon::Drop, Icon::Pose, Icon::Hem, Icon::Music, Icon::Stocking, Icon::Hammer,
             Icon::Power, Icon::Dance, Icon::Book, Icon::Window, Icon::User, Icon::Palette, Icon::Sun, Icon::Moon,
-            Icon::Heart,
+            Icon::Heart, Icon::Armchair, Icon::Bed, Icon::Mug, Icon::Slide, Icon::Drawer, Icon::Curtain,
+            Icon::Wardrobe, Icon::Display, Icon::Cursor, Icon::Mouse, Icon::GetUp,
         ];
         let all = CACHE.get_or_init(|| {
             ALL.iter()

@@ -11,9 +11,20 @@ default-run = "openanimates"
 default = ["chat"]
 chat = ["dep:reqwest", "dep:tokio", "dep:serde", "dep:serde_json","dep:tempfile","dep:getrandom","dep:dirs","dep:sha2","dep:cap-std","dep:cap-fs-ext","dep:libc","dep:gltf","dep:base64"]
 ui = ["dep:eframe", "dep:glam", "dep:gltf", "dep:base64", "dep:image", "dep:dirs","chat"]
-desktop = ["ui", "eframe/x11", "eframe/wayland", "dep:cpal", "dep:tempfile", "tokio/signal","duplex", "dep:raw-window-handle", "dep:x11rb", "dep:x11-dl", "dep:wayland-client", "dep:winit", "dep:windows-sys", "dep:objc2-app-kit", "packages"]
+desktop = ["ui", "eframe/x11", "eframe/wayland", "dep:cpal", "dep:symphonia", "dep:tempfile", "tokio/signal","duplex", "dep:raw-window-handle", "dep:x11rb", "dep:x11-dl", "dep:wayland-client", "dep:wayland-protocols-wlr", "dep:winit", "dep:windows-sys", "dep:objc2-app-kit", "packages"]
 duplex = ["chat","dep:sonora","dep:earshot"]
 packages = ["dep:unity-rs-core","dep:zip","dep:serde_json"]
+room-dev = ["desktop"]
+
+[profile.room-dev]
+inherits = "release"
+incremental = true
+opt-level = 1
+codegen-units = 128
+
+[profile.room-dev.package."*"]
+opt-level = 3
+codegen-units = 16
 
 [workspace]
 members = ["android"]
@@ -55,6 +66,7 @@ tokio = { version = "1", optional = true, features = ["rt", "io-util", "net", "t
 serde = { version = "1", optional = true, features = ["derive", "rc"] }
 serde_json = { version = "1", optional = true }
 cpal = { version = "0.16", optional = true }
+symphonia = { version = "=0.6.1", optional = true, default-features = false, features = ["aac", "isomp4", "mp3", "flac", "pcm", "wav", "ogg", "vorbis"] }
 tempfile = { version = "3", optional = true }
 dirs = { version="6", optional=true }
 raw-window-handle = { version="0.6", optional=true }
@@ -64,9 +76,13 @@ winit = {version="0.30",default-features=false,features=["x11","wayland"],option
 x11rb = { version="0.13", features=["shape"], optional=true }
 x11-dl = { version="2", optional=true }
 wayland-client = { version="0.31", features=["system"], optional=true }
+wayland-protocols-wlr = { version="0.3", features=["client"], optional=true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version="0.61", features=["Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_UI_Input_KeyboardAndMouse"], optional=true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version="0.3", default-features=false, features=["std","NSView","NSWindow"], optional=true }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

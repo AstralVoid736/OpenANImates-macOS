@@ -103,6 +103,9 @@ pub struct Pose {
     pub rotations: BTreeMap<String, [f32; 4]>,
     #[serde(default)]
     pub standing_arms: bool,
+    /// Blend back to room posture between speech and scheduled gestures.
+    #[serde(default)]
+    pub room_idle: Option<f32>,
     #[serde(default)]
     pub hem_contact: bool,
     #[serde(default)]
@@ -148,6 +151,9 @@ impl Pose {
             serde_json::from_slice(bytes).map_err(|e| format!("OpenANI-1: неверный кадр ({e})"))?;
         if pose.kind != "pose" || pose.time_ms != expected || pose.rotations.len() > 55 {
             return Err("OpenANI-1: неверный тип, время или число костей кадра".into());
+        }
+        if pose.room_idle.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
+            return Err("OpenANI-1: неверный вес позы покоя".into());
         }
         if !(-1.0..=1.0).contains(&pose.support) {
             return Err("OpenANI-1: неверный перенос веса".into());
@@ -448,6 +454,9 @@ pub(crate) mod producer {
                 }
                 let request = rx.borrow_and_update().clone();
                 if let Some((time, mut state)) = request {
+                    if ready["room_context"].as_bool()!=Some(true) {
+                        if let Some(fields)=state.as_object_mut() { fields.remove("room"); }
+                    }
                     if ready["motion_context"].as_bool() != Some(true) {
                         if let Some(fields) = state.as_object_mut() {
                             fields.remove("motion_preset");

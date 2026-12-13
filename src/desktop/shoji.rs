@@ -17,7 +17,6 @@ struct State {
     pressed: bool,
     pressed_at: Option<Instant>,
     release_tap: Option<bool>,
-    focus_input: bool,
     ptt_enabled: bool,
     lower: f32,
     received: Option<Instant>,
@@ -146,10 +145,6 @@ impl Bridge {
         let wheel = std::mem::take(&mut state.wheel);
         let release = state.release_tap.take();
         (position, wheel, ready && state.ptt_enabled && state.pressed, ready, release)
-    }
-
-    pub fn focus_input(&self) {
-        self.0.lock().unwrap().focus_input = true;
     }
 
     pub fn surfaces(&self) -> Vec<super::ledge::Surface> {
@@ -318,6 +313,16 @@ impl Bridge {
         fallback
     }
 
+    pub fn display_rects(&self) -> Vec<Rect> {
+        let state = self.0.lock().unwrap();
+        if !state.received.is_some_and(|at| at.elapsed()<Duration::from_secs(1)) { return Vec::new(); }
+        state.placement["outputs"].as_array().into_iter().flatten().filter_map(|out| {
+            let origin = Pos2::new(out["x"].as_f64()? as f32,out["y"].as_f64()? as f32);
+            let size = egui::vec2(out["width"].as_f64()? as f32,out["height"].as_f64()? as f32);
+            (size.min_elem()>0.).then(|| Rect::from_min_size(origin,size))
+        }).collect()
+    }
+
     pub fn window_rect(&self) -> Option<Rect> {
         let state = self.0.lock().unwrap();
         if !state.received.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
@@ -358,8 +363,8 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
     let mut sequence = 0;
     let mut acknowledged = None;
     let mut initialized = false;
-    // Always announce floating transparent mode so ShojiWM does not lock the window to a single
-    // full output; bridge.request_move can then drag the character freely across all monitors.
+    // Both the transparent stage and the apartment can fill an output. Only
+    // the apartment belongs in the native fullscreen stack below dialogs.
     let mut mateengine_supported = true;
     loop {
         let Some(shared) = state.upgrade() else { return Ok(()) };
@@ -368,6 +373,7 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
             let key = if state.ptt_enabled { "Alt_R" } else { "Super+Ctrl+Alt+Shift+F30" };
             let mode = match state.mode {
                 WindowMode::Transparent => "enlarged",
+                WindowMode::Game => "game",
                 WindowMode::Framed => "transparent",
             };
             let mut params = json!({"enabled":true,"key":key,"after":sequence,"mode":mode,"lower":state.lower});
@@ -384,10 +390,6 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
             if !state.shape.is_null() && state.shape["revision"].as_i64() != acknowledged {
                 parameters["shape"] = state.shape.clone();
             }
-        }
-        if std::mem::take(&mut shared.lock().unwrap().focus_input) {
-            serde_json::to_writer(&mut stream, &json!({"id":2,"method":"animates.focus","params":{"surface":"input"}}))?;
-            stream.write_all(b"\n")?;
         }
         if let Some([mx, my]) = shared.lock().unwrap().pending_move.take() {
             serde_json::to_writer(&mut stream, &json!({"id":3,"method":"animates.move","params":{"x":mx.round(),"y":my.round()}}))?;

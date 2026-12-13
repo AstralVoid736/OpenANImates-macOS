@@ -206,7 +206,10 @@ impl App {
         if let Some(Resource::Animated(rig)) = &mut self.mesh {
             rig.live_pose = next;
             let preset = self.saved.openani.idle_preset;
-            let gain = if rig.live_pose.is_some() && preset.uses_weight_shift() { 1. } else { 0. };
+            let gain = if rig.live_pose.is_none() { 0. }
+                else if preset.uses_weight_shift() { 1. }
+                else if rig.room_pose.is_none() { 0. }
+                else if preset==crate::openani::IdlePreset::Calm { 0.32 } else { 0.78 };
             let want_ws = gain * self.saved.openani.idle_amplitude.clamp(0.0, 1.5);
             let follow = 1. - (-5. * dt).exp();
             let support = rig.live_pose.as_ref().map_or(0., |p| p.support)
@@ -394,6 +397,7 @@ fn sample_context(
     let mut sample = context(state, held);
     sample["garment"] = json!(rig.garment(state));
     sample["standing_arms"] = json!(rig.standing);
+    if rig.room_pose.is_some() { sample["room"] = json!(true); }
     sample["idle"] = openani.idle_wire();
     sample["motion_preset"] = json!(openani.idle_preset);
     sample

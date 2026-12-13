@@ -767,13 +767,17 @@ impl Companion {
     }
 
     pub fn press(&mut self, target: Target) -> Result<(), &'static str> {
+        self.press_visible(target,self.pose==Pose::Back)
+    }
+
+    fn press_visible(&mut self, target: Target, rear: bool) -> Result<(), &'static str> {
         if self.contact.is_some() {
             return Err("release the current contact first");
         }
         if !self.permits_target(target) {
             return Err("this outfit has no grabbable fabric");
         }
-        if target == Target::Backside && self.pose != Pose::Back {
+        if target == Target::Backside && !rear {
             return Err("requires the back pose");
         }
         if target==Target::Backside && self.back_tap.is_some() {

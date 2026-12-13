@@ -1384,7 +1384,25 @@ const WALL_DISTANCE:f32=0.50;
 const WALL_CLEARANCE:f32=0.12;
 /// A quad over the view and the two planes the fragment stage shades, in view space.
 struct Catcher {start:i32,count:i32,wall:[f32;4],floor:[f32;4],unit:[f32;2],span:f32,metre:f32,contacts:[[f32;4];2]}
+pub(super) struct RoomView {
+    pub projection: Mat4,
+    pub world: Mat4,
+    pub desk_lamp: Mat4,
+    pub slope: [f32;2],
+    pub sources: [f32; 4],
+    pub strip: [f32; 4],
+    pub sash: f32,
+}
+pub(super) struct RoomAtlas {
+    pub depth: glow::Texture,
+    pub views: [Mat4;3],
+    pub enabled: [f32;3],
+}
+// Draw the room between the character's existing shadow and colour passes.
+// Both maps are valid for this frame, including on the first frame of a new rig.
+type RoomPass<'a> = dyn FnMut(Option<(glow::Texture,Mat4)>)->Option<RoomAtlas> + 'a;
 pub(super) struct Geometry {
+    pub room: Option<RoomView>,
     blush:f32,metre:f32,shadow_direction:Vec3,
     light: Light,
     shader_preset: crate::profile::ShaderPreset,
@@ -1402,18 +1420,44 @@ pub(super) struct Geometry {
 const FLOATS_PER_VERTEX:usize=24;
 impl Geometry{
     pub fn new(model:&Model,faces:&[Projected],assets:&Assets,view:View,rect:egui::Rect,lighting:crate::profile::LightingSettings)->Self{
+        Self::with_room(model,faces,assets,view,rect,lighting,None)
+    }
+    pub fn with_room(model:&Model,faces:&[Projected],assets:&Assets,view:View,rect:egui::Rect,
+                     lighting:crate::profile::LightingSettings,room:Option<RoomView>)->Self {
         let mut solid=Vec::with_capacity(faces.len());let mut blend=Vec::new();
         let rotation=view.rot();
-        let light=assets.light.unwrap_or_default().with_user(lighting);
+        let mut light=assets.light.unwrap_or_default().with_user(lighting);
         let has_light = assets.light.is_some()
             || lighting.custom
             || lighting.shader_preset != crate::profile::ShaderPreset::Model;
-        let self_shadow_scale = if lighting.custom { lighting.shadow_strength.clamp(0.0, 1.5) } else { 1.0 };
+        let mut self_shadow_scale = if lighting.custom { lighting.shadow_strength.clamp(0.0, 1.5) } else { 1.0 };
         let direction=Vec3::from(light.direction).normalize();
-        let light_direction=match light.space{LightSpace::View=>direction,LightSpace::World=>rotation*direction};
-        let shadow_direction = light.self_shadow.map_or(light_direction, |shadow| {
+        let mut light_direction=match light.space{LightSpace::View=>direction,LightSpace::World=>rotation*direction};
+        let mut shadow_direction = light.self_shadow.map_or(light_direction, |shadow| {
             Vec3::from(shadow.view_direction).normalize()
         });
+        if let Some(viewport)=&room {
+            // Evaluate the room key before fitting the shadow frustum. Both the
+            // face map and the depth map must follow it when the camera turns.
+            let [day,lamp,ceiling,curtain]=viewport.sources;
+            let gap=((1.15-1.159*(0.22+0.78*curtain))/0.89502).clamp(0.,1.);
+            let hips=model.ground.map_or(Vec3::ZERO,|g| g.0);
+            let centre=viewport.world.transform_point3(rotation*hips)+Vec3::Y*0.24;
+            let top=Vec3::new(0.,2.632,0.)-centre;
+            let desk=viewport.desk_lamp.w_axis.truncate()-centre;
+            let warm=ceiling/(1.+0.19*top.length_squared());
+            let cone=desk.normalize_or_zero().dot(viewport.desk_lamp.y_axis.truncate());
+            let amber=lamp*(0.14+0.86*((cone-0.54)/0.33).clamp(0.,1.))/(1.+4.7*desk.length_squared());
+            let window=gap*(0.13+day.clamp(0.,1.)*0.81);
+            let key=Vec3::new(-1.,viewport.slope[0],-viewport.slope[1]).normalize()*window
+                + top.normalize_or_zero()*warm + desk.normalize_or_zero()*amber
+                + Vec3::new(-0.015,0.055+0.21*viewport.strip[3],0.);
+            light_direction=viewport.world.inverse().transform_vector3(key).try_normalize().unwrap_or(Vec3::Y);
+            shadow_direction=light_direction;
+            self_shadow_scale*=(0.12+0.43*(warm+window+amber)).min(0.64);
+            // The desk lamp already contributes through the spatial room tint.
+            light.point=None;
+        }
         let light_rotation=Quat::from_rotation_arc(shadow_direction,Vec3::Z);
         let mut lo=Vec3::splat(f32::INFINITY);
         let mut hi=Vec3::splat(f32::NEG_INFINITY);
@@ -1425,7 +1469,7 @@ impl Geometry{
                 _ => model.faces[idx].vertices.map(|v| rotation * v),
             }
         };
-        let catcher_info = model.ground.filter(|_| has_light && model.metre > 0. && !model.hide_shadow).map(|(hips, floor)| {
+        let catcher_info = model.ground.filter(|_| room.is_none() && has_light && model.metre > 0. && !model.hide_shadow).map(|(hips, floor)| {
             let metre = model.metre;
             let mut away = rotation.inverse() * Vec3::NEG_Z;
             away.y = 0.;
@@ -1448,7 +1492,7 @@ impl Geometry{
             let rp=face_rotated(idx);
             for p in rp{
                 max_z=max_z.max(p.z.abs());
-                if has_light{
+                if has_light || room.is_some(){
                     let q=light_rotation*p;
                     lo=lo.min(q);hi=hi.max(q);
                 }
@@ -1568,7 +1612,7 @@ impl Geometry{
         }else{Mat4::IDENTITY};
         let head=rotation*model.head_axes.unwrap_or(Quat::IDENTITY);
         let point=light.point.map_or(Vec3::ZERO,|p|match light.space{LightSpace::World=>rotation*Vec3::from(p.position),LightSpace::View=>Vec3::from(p.position)});
-        Self{blush:model.blush,metre:model.metre,shadow_direction,light,shader_preset:lighting.shader_preset,has_light,self_shadow_scale,vertices,solid,blend,outline_scale:view.scale/250.,clip_scale:[rect.width()/(2.*view.scale),rect.height()/(2.*view.scale),-(max_z+0.01)],
+        Self{room,blush:model.blush,metre:model.metre,shadow_direction,light,shader_preset:lighting.shader_preset,has_light,self_shadow_scale,vertices,solid,blend,outline_scale:view.scale/250.,clip_scale:[rect.width()/(2.*view.scale),rect.height()/(2.*view.scale),-(max_z+0.01)],
             clip_offset:[(rect.center().x-view.center.x)/view.scale,(view.center.y-rect.center().y)/view.scale,0.],hair_dye_from:model.hair_dye_from,hair_dye:model.hair_dye,hair_dye_mix:model.hair_dye_mix,shadow_matrix,light_direction,head_light:head.inverse()*light_direction,point,nylon_masks:model.nylon_masks.clone(),catcher}
     }
 }
@@ -1576,12 +1620,16 @@ impl Geometry{
 struct Resident {owner:Arc<Assets>,textures:HashMap<usize,glow::Texture>}
 struct NylonTexture { texture:glow::Texture, source:Weak<super::nylon::Mask> }
 const SHADOW_SIZE:i32=1024;
-struct Shadow {fbo:glow::Framebuffer,depth:glow::Texture,size:[i32;2]}
+pub(super) struct Shadow {
+    pub(super) fbo:glow::Framebuffer,
+    pub(super) depth:glow::Texture,
+    size:[i32;2],
+}
 impl Shadow{
     unsafe fn new(gl:&glow::Context)->Result<Self,String>{Self::sized(gl,[SHADOW_SIZE;2])}
-    unsafe fn sized(gl:&glow::Context,size:[i32;2])->Result<Self,String>{
+    pub(super) unsafe fn sized(gl:&glow::Context,size:[i32;2])->Result<Self,String>{
         let fbo=gl.create_framebuffer()?;
-        let depth=gl.create_texture()?;
+        let depth=gl.create_texture().map_err(|e| { gl.delete_framebuffer(fbo); e })?;
         let previous=gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
         let previous_read=gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
         gl.bind_texture(glow::TEXTURE_2D,Some(depth));
@@ -1617,7 +1665,7 @@ pub(super) struct Renderer {
 }
 impl Renderer{
     pub unsafe fn new(gl:&glow::Context)->Result<Self,String>{
-        let header=if gl.version().is_embedded{"#version 300 es\nprecision highp float;\nprecision highp int;\n"}else{"#version 330 core\n"};
+        let header=if gl.version().is_embedded{"#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"}else{"#version 330 core\n"};
         let program=gl.create_program()?;
         for (kind,src) in [(glow::VERTEX_SHADER,include_str!("surface.vert")),(glow::FRAGMENT_SHADER,include_str!("surface.frag"))]{
             let shader=gl.create_shader(kind)?;gl.shader_source(shader,&format!("{header}{src}"));gl.compile_shader(shader);
@@ -1658,7 +1706,7 @@ impl Renderer{
         for (i,name) in ["baseMap","addMap","addMask","shadowMap","shadowMask","alphaMap","alphaMask","aoMap","specMap","specColorMap","normalMap","faceMap","faceMask","casterDepth","detailMap","cameraDepth"].into_iter().enumerate(){
             gl.uniform_1_i32(gl.get_uniform_location(program,name).as_ref(),i as i32);
         }
-        let locations=["cameraPass","casterBias","blush","rimDepth","metre","shadowDirection","shadowHSV","outlineStep","alphaMode","lighting","shadowColor","specColor","surface","outlineColor","emissive","outlineMix","addStyle","maskRange","addTint","alphaTint","capStyle","normalInfo","clipScale","clipOffset","lightDir","lightColor","ambient","sceneLight","shadowPass","shadowMatrix","pointPosition","pointRadiance","pointRange","scatterColor","skinShape","rimColor","rimBaseMix","rimMasked","faceParams","faceReplace","headLight","styleParams","styleShadow","hairDye","shadowTuning","specBaseMix","nylon","nylonMask","nylonOrigin","nylonScale","catcher","catcherStyle","wallPlane","floorPlane","catcherSpan","leftContact","rightContact","frameCorner"].into_iter().filter_map(|k|gl.get_uniform_location(program,k).map(|l|(k,l))).collect();
+        let locations=["roomProjection","roomWorld","deskLamp","roomSources","roomStrip","roomSash","roomSlope","roomMask","roomSun","roomPendant","roomTask","inRoom","cameraPass","casterBias","blush","rimDepth","metre","shadowDirection","shadowHSV","outlineStep","alphaMode","lighting","shadowColor","specColor","surface","outlineColor","emissive","outlineMix","addStyle","maskRange","addTint","alphaTint","capStyle","normalInfo","clipScale","clipOffset","lightDir","lightColor","ambient","sceneLight","shadowPass","shadowMatrix","pointPosition","pointRadiance","pointRange","scatterColor","skinShape","rimColor","rimBaseMix","rimMasked","faceParams","faceReplace","headLight","styleParams","styleShadow","hairDye","shadowTuning","specBaseMix","nylon","nylonMask","nylonOrigin","nylonScale","catcher","catcherStyle","wallPlane","floorPlane","catcherSpan","leftContact","rightContact","frameCorner"].into_iter().filter_map(|k|gl.get_uniform_location(program,k).map(|l|(k,l))).collect();
         gl.use_program(None);
         let shadow=Shadow::new(gl)?;
         let camera_depth=Shadow::new(gl)?;
@@ -1719,11 +1767,15 @@ impl Renderer{
     }
     pub fn callback(self:&Arc<Self>,rect:egui::Rect,corner_radius:f32,geo:Arc<Geometry>,assets:Arc<Assets>)->egui::PaintCallback{
         let this=self.clone();
-        egui::PaintCallback{rect,callback:Arc::new(eframe::egui_glow::CallbackFn::new(move|_,p| unsafe{this.draw(p.gl(),&geo,&assets,rect,corner_radius)}))}
+        egui::PaintCallback{rect,callback:Arc::new(eframe::egui_glow::CallbackFn::new(move|_,p| unsafe{this.draw(p.gl(),&geo,&assets,rect,corner_radius,None)}))}
     }
-    unsafe fn draw(&self,gl:&glow::Context,geo:&Arc<Geometry>,assets:&Arc<Assets>,rect:egui::Rect,corner_radius:f32){
+    pub(super) unsafe fn draw(&self,gl:&glow::Context,geo:&Arc<Geometry>,assets:&Arc<Assets>,
+                              rect:egui::Rect,corner_radius:f32,mut room_pass:Option<&mut RoomPass<'_>>){
         let resident=self.resident.lock().unwrap();
-        let Some(res)=resident.as_ref().filter(|r|Arc::ptr_eq(&r.owner,assets))else{return};
+        let Some(res)=resident.as_ref().filter(|r|Arc::ptr_eq(&r.owner,assets))else{
+            if let Some(draw)=room_pass { draw(None); }
+            return;
+        };
         let mut camera_depth=self.camera_depth.lock().unwrap();
         let mut mask_textures=self.nylon_textures.lock().unwrap();
         mask_textures.retain(|part,map| {
@@ -1757,7 +1809,21 @@ impl Renderer{
             *uploaded=Arc::downgrade(geo);
         }
         gl.use_program(Some(self.program));gl.enable(glow::DEPTH_TEST);gl.depth_func(glow::LEQUAL);
-        gl.depth_mask(true);gl.clear_depth_f32(1.0);gl.clear(glow::DEPTH_BUFFER_BIT);
+        gl.depth_mask(true);
+        gl.uniform_1_i32(self.locations.get("inRoom"), i32::from(geo.room.is_some()));
+        if let Some(room) = &geo.room {
+            gl.uniform_matrix_4_f32_slice(self.locations.get("roomProjection"), false, &room.projection.to_cols_array());
+            gl.uniform_matrix_4_f32_slice(self.locations.get("roomWorld"), false, &room.world.to_cols_array());
+            gl.uniform_matrix_4_f32_slice(self.locations.get("deskLamp"), false, &room.desk_lamp.to_cols_array());
+            gl.uniform_4_f32_slice(self.locations.get("roomSources"), &room.sources);
+            gl.uniform_4_f32_slice(self.locations.get("roomStrip"), &room.strip);
+            gl.uniform_1_f32(self.locations.get("roomSash"),room.sash);
+            gl.uniform_2_f32_slice(self.locations.get("roomSlope"),&room.slope);
+            gl.uniform_3_f32(self.locations.get("roomMask"),0.,0.,0.);
+        } else {
+            gl.clear_depth_f32(1.0);
+            gl.clear(glow::DEPTH_BUFFER_BIT);
+        }
         let light=geo.light;
         let style=light.style.unwrap_or_default();
         let additional=Vec3::from(style.additional_tint)*style.additional_gain;
@@ -1778,7 +1844,7 @@ impl Renderer{
         // this is the clearance the scene it comes from keeps.
         let row=|i:usize|Vec3::new(geo.shadow_matrix.x_axis[i],geo.shadow_matrix.y_axis[i],geo.shadow_matrix.z_axis[i]).length();
         gl.uniform_1_f32(self.locations.get("casterBias"),2.6*2.*row(2)/(row(0).max(1e-6)*SHADOW_SIZE as f32));
-        let update_shadow=geo.has_light&&changed;
+        let update_shadow=(geo.has_light || geo.room.is_some()) && changed;
         let mut viewport=[0;4];
         let scissor=gl.is_enabled(glow::SCISSOR_TEST);
         let framebuffer=if update_shadow{
@@ -1794,9 +1860,13 @@ impl Renderer{
         let plain=Toon::default();
         let skin_default=Skin::default();
         let mut post_frame=None;
+        let mut room_depth=None;
         for pass in 0..7 {
             let caster=pass<3;
             if caster && !update_shadow{continue;}
+            // The portrait rim depth uses an orthographic camera. It is
+            // unrelated to the perspective room and would paint a false rim.
+            if pass==2 && geo.room.is_some() { continue; }
             if pass==2 && update_shadow{
                 // As fine as the picture: a coarser depth shows on the rim as steps.
                 let size=[viewport[2].clamp(1,8192),viewport[3].clamp(1,8192)];
@@ -1812,15 +1882,33 @@ impl Renderer{
                 gl.clear(glow::DEPTH_BUFFER_BIT);
             }
             gl.uniform_1_i32(self.locations.get("cameraPass"),i32::from(pass==2));
-            gl.active_texture(glow::TEXTURE0+15);
-            gl.bind_sampler(15,None);
-            gl.bind_texture(glow::TEXTURE_2D,Some(if caster { self.white } else { camera_depth.depth }));
             if pass==3 && update_shadow{
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER,framebuffer);
                 gl.viewport(viewport[0],viewport[1],viewport[2],viewport[3]);
                 if scissor{gl.enable(glow::SCISSOR_TEST);}
                 gl.disable(glow::POLYGON_OFFSET_FILL);
             }
+            if pass==3 {
+                if let Some(draw)=room_pass.take() {
+                    let actor=geo.room.as_ref().map(|view| (self.shadow.depth,geo.shadow_matrix*view.world.inverse()));
+                    let atlas=draw(actor);
+                    gl.use_program(Some(self.program));
+                    gl.bind_vertex_array(Some(self.vao));
+                    gl.enable(glow::DEPTH_TEST);
+                    gl.depth_func(glow::LEQUAL);
+                    if let Some(atlas)=atlas {
+                        room_depth=Some(atlas.depth);
+                        gl.uniform_3_f32_slice(self.locations.get("roomMask"),&atlas.enabled);
+                        for (name,view) in ["roomSun","roomPendant","roomTask"].into_iter().zip(atlas.views) {
+                            gl.uniform_matrix_4_f32_slice(self.locations.get(name),false,&view.to_cols_array());
+                        }
+                    }
+                }
+            }
+            // Orthographic portrait rim lighting and the room never run together.
+            gl.active_texture(glow::TEXTURE0+15);
+            gl.bind_sampler(15,None);
+            gl.bind_texture(glow::TEXTURE_2D,Some(if caster {self.white} else {room_depth.unwrap_or(camera_depth.depth)}));
             if pass==3 {
                 // Under the character: her shadow on the floor and the wall behind her.
                 if let Some(catcher)=&geo.catcher {
@@ -1842,7 +1930,7 @@ impl Renderer{
                     gl.enable(glow::DEPTH_TEST);
                 }
             }
-            if pass==3 && light.style.is_some(){
+            if pass==3 && light.style.is_some() && geo.room.is_none(){
                 post_frame=self.post.as_ref().and_then(|p|p.begin(gl));
             }
             gl.uniform_1_i32(self.locations.get("shadowPass"),i32::from(caster));
@@ -1943,7 +2031,7 @@ impl Renderer{
                 gl.uniform_4_f32(u("skinShape"),skin.diffusion,params.map_or(skin.rim_intensity,|p|p.rim_intensity)*style.rim_gain,skin.rim_threshold,skin.rim_softness);
                 gl.uniform_1_f32(u("rimBaseMix"),params.map_or(skin.rim_base_mix,|p|p.rim_base_mix));
                 gl.uniform_1_f32(u("rimMasked"),bit(params.is_some_and(|p|p.rim_masked)&&t.additive_matcap.mask.is_some()));
-                gl.uniform_3_f32(u("rimDepth"),params.map_or(0.,|p|p.rim_width*3.2),params.map_or(0.,|p|p.rim_bias),params.map_or(0.,|p|p.rim_spread));
+                gl.uniform_3_f32(u("rimDepth"),if geo.room.is_some() { 0. } else { params.map_or(0.,|p|p.rim_width*3.2) },params.map_or(0.,|p|p.rim_bias),params.map_or(0.,|p|p.rim_spread));
                 gl.uniform_2_f32(u("shadowHSV"),params.map_or(1.,|p|p.shadow_strength),params.map_or(0.2,|p|p.saturation));
                 let face=&skin.face_shadow;
                 gl.uniform_4_f32(u("faceParams"),face.offset,face.threshold,face.softness,if face.texture.is_some(){face.strength}else{0.});
@@ -1956,6 +2044,10 @@ impl Renderer{
                 vec3("addTint",a.tint);vec3("alphaTint",c.tint);
                 gl.draw_arrays(glow::TRIANGLES,range.start,range.count);
             }
+        }
+        if room_depth.is_some() {
+            gl.active_texture(glow::TEXTURE0+15);
+            gl.bind_texture(glow::TEXTURE_2D,None);
         }
         for i in 0..16{gl.bind_sampler(i,None);}
         if let (Some(post),Some(frame))=(&self.post,post_frame){post.finish(gl,frame,style.bloom);}

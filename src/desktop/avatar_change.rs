@@ -55,6 +55,8 @@ pub(super) struct Change {
     covered_at: Option<f64>,
     bounds: Rect,
     wrist_y: Option<f32>,
+    #[cfg(feature = "desktop")]
+    room_size: Option<egui::Vec2>,
 }
 
 #[cfg(test)]
@@ -78,7 +80,10 @@ mod tests {
 
 impl Change {
     fn new(target: AvatarSelection) -> Self {
-        Self { target: Some(target), next: None, time: 0., covered_at: None, bounds: Rect::NOTHING, wrist_y: None }
+        Self { target: Some(target), next: None, time: 0., covered_at: None, bounds: Rect::NOTHING, wrist_y: None,
+            #[cfg(feature = "desktop")]
+            room_size: None,
+        }
     }
 
     pub(super) fn update_geometry(&mut self, model: &Model, view: View, faces: &[Projected]) {
@@ -105,6 +110,35 @@ impl Change {
     pub(super) fn paint(&mut self, painter: &egui::Painter, stage: Rect) {
         if !self.bounds.is_positive() { self.bounds = stage; }
         self.paint_panel(painter,stage,self.bounds,self.wrist_y);
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn paint_room(&mut self, painter: &egui::Painter, stage: Rect, model: &Model,
+                             vp: glam::Mat4, transform: glam::Mat4, feet: glam::Vec3) {
+        let project = |p: glam::Vec3| {
+            let clip = vp*p.extend(1.);
+            (clip.w>0.035).then(|| stage.center()+egui::vec2(clip.x*stage.width(),-clip.y*stage.height())*(0.5/clip.w))
+        };
+        // Lock the curtain's physical size to the outgoing character, even across a rig swap.
+        let size = *self.room_size.get_or_insert_with(|| {
+            let height = model.anchor(Target::Head).map(|p| transform.transform_point3(p).y+0.38)
+                .unwrap_or(1.95).max(1.65);
+            egui::vec2(height*0.68,height)
+        });
+        let center = feet+glam::Vec3::Y*(0.5*size.y);
+        let depth = (vp*center.extend(1.)).w;
+        if let Some(at) = project(center) {
+            let pixels = 0.5*stage.height()*vp.row(1).truncate().length()/depth;
+            let mut bounds = Rect::from_center_size(at,size*pixels);
+            if let Some(p) = project(feet) { bounds.extend_with(p); }
+            if let Some(p) = project(feet+glam::Vec3::Y*size.y) { bounds.extend_with(p); }
+            let wrists = model.anchor(Target::LeftHand).zip(model.anchor(Target::RightHand))
+                .and_then(|(l,r)| project(transform.transform_point3((l+r)*0.5))).map(|p| p.y);
+            self.paint_panel(painter,stage,bounds,wrists);
+        } else {
+            // A character behind the camera is already hidden. Never wait for the player to turn.
+            self.acknowledge_frame(painter.ctx());
+        }
     }
 
     fn paint_panel(&mut self, painter: &egui::Painter, stage: Rect, bounds: Rect, wrist_y: Option<f32>) {
@@ -161,7 +195,11 @@ impl App {
                 if let Some(target) = change.target.take() {
                     match self.select_avatar(ctx, target) {
                         Ok(()) => self.switching = None,
-                        Err(error) => self.notice = error,
+                        Err(error) => {
+                            #[cfg(feature = "desktop")]
+                            if self.window_mode == super::WindowMode::Game { self.game.notice(error.clone()); }
+                            self.notice = error;
+                        }
                     }
                 }
             }

@@ -260,13 +260,16 @@ impl Rig {
             let origin = shoulder - hip;
             let current_upper = (elbow - shoulder).normalize_or_zero();
             let rest_out = (current_upper.dot(out) * upper_len * 0.55).clamp(0., 0.28 * length);
-            let min_dx = (0.16 * length).max(rest_out);
+            let min_dx = if self.room_pose.is_some() {
+                0.075 * length
+            } else { (0.16 * length).max(rest_out) };
             let rest_y = (origin.dot(up) - length * 0.94).max(-length * 0.45);
             let rest_x = origin.dot(out) + min_dx;
             let z = origin.dot(front) + length * 0.08;
             let palm = self.hands.iter().find(|h| h.side == side).map_or(length * 0.16, |h| h.length / self.scale);
             let margin = 0.012 + 0.30 * palm;
-            let clear_x = rest_x.max(edge(bands, sign, z, rest_y - 1.9 * palm, rest_y, margin));
+            let span = if self.room_pose.is_some() { 1.25 } else { 1.9 };
+            let clear_x = rest_x.max(edge(bands, sign, z, rest_y - span * palm, rest_y, margin));
             let lateral_dx = (clear_x - origin.dot(out)).clamp(min_dx, 0.72 * length);
             let desired_upper = (out * lateral_dx - up * (length * 0.92) + front * (0.04 * length)).normalize();
             if current_upper.length_squared() > 0.5 {
@@ -290,6 +293,41 @@ impl Rig {
                         *world = self.world(local);
                     }
                 }
+            }
+        }
+    }
+
+    // The local producer uses absolute rotations, including its own shoulder
+    // clearance. Remove only excess abduction of low arms. Rotating at the
+    // shoulder keeps the live elbow bend, wrist roll and finger pose intact.
+    pub(super) fn relax_room_arms(&self, local: &mut [Trs], world: &mut Vec<Mat4>,
+                                 bands: &Bands, idle: f32) {
+        let (Some(body),Some(&root)) = (self.body(world),self.bones.get("hips")) else { return };
+        let hip = world[root].w_axis.truncate();
+        for (side,sign,names) in ARMS {
+            let [Some(a),Some(b),Some(c)] = names.map(|n| self.bones.get(n).copied()) else { continue };
+            let [arm,elbow,wrist] = [a,b,c].map(|i| world[i].w_axis.truncate());
+            let out=body.side*sign;
+            let length=arm.distance(elbow)+elbow.distance(wrist);
+            let low=((arm-wrist).dot(body.up)/length.max(0.01)-0.58)/0.28;
+            let low=low.clamp(0.,1.);
+            if low<=0. || (wrist-arm).dot(out)<=0. { continue; }
+            let palm=self.hands.iter().find(|h| h.side==side).map_or(length*0.15,|h| h.length/self.scale);
+            let depth=(wrist-hip).dot(body.front);
+            let y=(wrist-hip).dot(body.up);
+            let clearance=edge(bands,sign,depth,y-1.22*palm,y+0.15*palm,0.011+0.24*palm);
+            let outside=(arm-hip).dot(out);
+            let min_side=(outside+0.068*length).max(body.width*0.52+0.48*palm);
+            let target=clearance.max(min_side);
+            let ray=wrist-arm;
+            let current=ray.dot(out);
+            let down=(-ray.dot(body.up)).max(0.01);
+            let correction=(current.atan2(down)-(target-outside).atan2(down)).clamp(0.,0.46);
+            if correction>1e-4 {
+                let axis=out.cross(-body.up).normalize_or_zero();
+                let delta=glam::Quat::from_axis_angle(axis,correction*idle*low*low*(3.-2.*low));
+                super::hands::world_delta(self,local,world,a,delta);
+                self.world_into(local,world);
             }
         }
     }

@@ -1,0 +1,25 @@
+{
+  "hour": null,
+  "daylight": 1.0,
+  "lamp_strength": 1.0,
+  "fov_degrees": 65.89,
+  "mouse_sensitivity": 0.0026,
+  "walk_mps": 1.95,
+  "sprint_mps": 3.6,
+  "reach_m": 1.85,
+  "agent_mps": 0.79,
+  "agent_stride_m": 0.86,
+  "agent_pause_seconds": 3.5,
+  "wheel": {
+    "scale": 1.0,
+    "accent": [255, 195, 100],
+    "open_ms": 200,
+    "slide_ms": 180
+  },
+  "gesture": {
+    "sip_tilt_degrees": 52.71,
+    "mug_lift_m": 0.065,
+    "bed_pitch_degrees": -53.86,
+    "chair_pitch_degrees": -9.17
+  }
+}

@@ -65,17 +65,21 @@ impl Rig {
         if feet.iter().any(Option::is_none) {
             return;
         }
+        // In the room settle over one foot and linger there, then unload it.
         // Generated pelvis roll can lead the change without unpinning the feet.
-        let raw = (time_sec * 0.62).sin();
+        let room = self.room_pose.is_some();
+        let raw = if room {
+            (1.55*(time_sec*0.91+0.52*(time_sec*0.537).sin()).sin()).tanh()
+        } else { (time_sec*0.62).sin() };
         let sway = (raw.signum() * raw.abs().powf(0.9) * amount + support).clamp(-1., 1.);
-        let lateral = sway * 0.015;
-        let drop = sway.abs() * 0.005;
+        let lateral = sway * if room { 0.054*body.length } else { 0.015/self.scale };
+        let drop = sway.abs() * if room { 0.014*body.length } else { 0.005/self.scale };
         let left_axis = body.up.cross(body.front).try_normalize().unwrap_or(Vec3::X);
         let parent = self.parents[hips].map_or(self.basis, |i| world[i]);
-        let shift = (left_axis * lateral - body.up * drop) / self.scale;
+        let shift = left_axis*lateral-body.up*drop;
         local[hips].t += parent.inverse().transform_vector3(shift);
         // Subtle pelvic counter-roll and spine compensation.
-        let roll = (sway * 0.7_f32).to_radians();
+        let roll = (sway * if room { 2.26_f32 } else { 0.7 }).to_radians();
         *world = self.world(local);
         world_delta(self, local, world, hips, Quat::from_axis_angle(body.front, roll));
         if let Some(&spine) = self.bones.get("spine") {
@@ -120,6 +124,212 @@ impl Rig {
             *world = self.world(local);
         }
     }
+    // One cycle covers exactly two steps. While a sole bears weight its
+    // target retreats by the same metres the room root advances.
+    pub(super) fn walk_cycle(&self, local: &mut [Trs], world: &mut Vec<Mat4>, motion: super::RoomMotion) {
+        let (Some(body),Some(&hips)) = (self.body(world),self.bones.get("hips")) else { return };
+        let [Some(a),Some(b)] = self.rest_ankles else { return };
+        let w = motion.weight;
+        let phase = motion.phase*std::f32::consts::TAU;
+        let reach = phase.cos();
+        let support = phase.sin();
+        let length = body.length.clamp(0.35,1.3);
+        let forward = Vec3::Z;
+        let side = Vec3::X;
+        let stride = motion.stride;
+        // Leave the supporting knee just short of extension at heel strike.
+        let drop = 0.013 + (stride*0.25).powi(2)/(2.*length)*reach*reach;
+        let centre = self.middle() + side*(0.03*length*support) - Vec3::Y*drop;
+        let parent = self.parents[hips].map_or(self.basis,|i| world[i]);
+        local[hips].t += parent.inverse().transform_vector3((centre-position(world[hips]))*w);
+        let twist = Quat::from_rotation_y(-0.078*reach*w)*Quat::from_rotation_z(-0.038*support*w);
+        world_delta(self,local,world,hips,twist);
+        self.world_into(local,world);
+        if let Some(&spine) = self.bones.get("spine") {
+            let counter = Quat::from_rotation_y(0.146*reach*w)*Quat::from_rotation_x(0.047*w)
+                * Quat::from_rotation_z(0.061*support*w);
+            world_delta(self,local,world,spine,counter);
+            self.world_into(local,world);
+        }
+        for (i,rest) in [a,b].into_iter().enumerate() {
+            let Some((chain,_)) = self.foot_chain(i) else { continue };
+            let sign = if i==0 { 1. } else { -1. };
+            let t = (motion.phase+i as f32*0.5).fract();
+            let swing = ((t-0.54)/0.46).clamp(0.,1.);
+            let offset = if t<=0.54 { stride*(0.27-t) } else { stride*0.54*(smooth(swing)-0.5) };
+            let lift = (swing*std::f32::consts::PI).sin().max(0.);
+            let mut landing = position(rest);
+            landing.x = self.middle().x+sign*(length*0.104);
+            landing.z += offset;
+            landing.y += length*0.101*lift*(1.22-0.47*swing);
+            let current = world[chain[2]];
+            let goal = position(current).lerp(landing,w);
+            self.solve_leg_end(local,world,chain,goal,forward+side*sign*0.065);
+            let toe = Quat::from_rotation_x(0.38*lift*(1.-swing*1.63));
+            let orient = super::hands::rotation(current).slerp(toe*super::hands::rotation(rest),w);
+            let delta = orient * super::hands::rotation(world[chain[2]]).inverse();
+            world_delta(self,local,world,chain[2],delta);
+            if let Some(&upper) = self.bones.get(ARMS[i][0]) {
+                let counter = Quat::from_rotation_x((0.23*reach+0.042*support)*sign*w);
+                world_delta(self,local,world,upper,counter);
+            }
+            self.world_into(local,world);
+        }
+    }
+
+    // Cancel root yaw on the planted side, then turn that foot in the air.
+    pub(super) fn turn_step(&self, local: &mut [Trs], world: &mut Vec<Mat4>, angle: f32, t: f32) {
+        let Some(&hips)=self.bones.get("hips") else { return };
+        let lean = -(t*std::f32::consts::TAU).sin()*angle.signum();
+        let amount = smooth(t.min(1.-t)*8.);
+        let parent = self.parents[hips].map_or(self.basis,|i| world[i]);
+        let offset = Vec3::X*0.024*lean-Vec3::Y*(0.012+0.009*lean.abs());
+        local[hips].t += parent.inverse().transform_vector3((self.middle()+offset-position(world[hips]))*amount);
+        self.world_into(local,world);
+        if let Some(&spine)=self.bones.get("spine") {
+            let lead = Quat::from_rotation_y(0.102*angle*amount)*Quat::from_rotation_z(-0.027*lean);
+            world_delta(self,local,world,spine,lead);
+            self.world_into(local,world);
+        }
+        for i in 0..2 {
+            let (Some((chain,_)),Some(rest))=(self.foot_chain(i),self.rest_ankles[i]) else { continue };
+            let first = (i==0)==(angle>0.);
+            let u = ((t-if first { 0.035 } else { 0.535 })/0.43).clamp(0.,1.);
+            let lift = (u*std::f32::consts::PI).sin().max(0.);
+            let yaw = Quat::from_rotation_y(angle*(smooth(u)-smooth(t)));
+            let start = world[chain[2]];
+            let target = self.middle()+yaw*(position(rest)-self.middle())+Vec3::Y*(0.046*lift);
+            self.solve_leg_end(local,world,chain,position(start).lerp(target,amount),yaw*Vec3::Z);
+            let orient = super::hands::rotation(start).slerp(yaw*super::hands::rotation(rest),amount);
+            let delta = orient*super::hands::rotation(world[chain[2]]).inverse();
+            world_delta(self,local,world,chain[2],delta);
+            self.world_into(local,world);
+        }
+    }
+
+    // Sit at the foot of the bed, lift both legs, then recline. The render
+    // transform rotates the whole body about the pelvis during the last phase.
+    pub(super) fn bed_pose(&self, local: &mut [Trs], world: &mut Vec<Mat4>, t: f32, free_hands: bool) {
+        let sit = smooth(t/0.33);
+        let lean = smooth((t-0.43)/0.57);
+        let tilt = 1.49*lean;
+        if let Some(&hips) = self.bones.get("hips") {
+            let parent = self.parents[hips].map_or(self.basis,|i| world[i]);
+            local[hips].t += parent.inverse().transform_vector3((self.middle()-position(world[hips]))*sit);
+            self.world_into(local,world);
+        }
+        for i in 0..2 {
+            let sign = if i==0 { 1. } else { -1. };
+            let lift = smooth((t-0.23-i as f32*0.044)/0.28);
+            let Some((chain,_)) = self.foot_chain(i) else { continue };
+            let [hip,knee,ankle] = chain.map(|n| position(world[n]));
+            let thigh = -1.04*sit-0.73*lift+0.16*lean+tilt;
+            let shin = 0.09*sit-1.50*lift-0.10*lean+tilt;
+            let point = |angle| Quat::from_rotation_x(angle)*-Vec3::Y;
+            let bend = hip+(knee-hip).lerp(point(thigh)*hip.distance(knee),sit);
+            let end = bend+(ankle-knee).lerp(point(shin)*knee.distance(ankle),sit);
+            let before = super::hands::rotation(world[chain[2]]);
+            self.align_chain(local,world,chain,bend,end);
+            let toes = Quat::from_rotation_y(sign*0.146*lift)*Quat::from_rotation_x(tilt-1.29*lift);
+            let target = before.slerp(toes*self.rest_rotations[chain[2]],sit);
+            let rotation = target*super::hands::rotation(world[chain[2]]).inverse();
+            world_delta(self,local,world,chain[2],rotation);
+            self.world_into(local,world);
+            if !free_hands { continue; }
+            let [Some(a),Some(b),Some(c)] = ARMS[i].map(|name| self.bones.get(name).copied()) else { continue };
+            let [arm,elbow,wrist] = [a,b,c].map(|n| position(world[n]));
+            let upper = Vec3::new(0.126*sign,-1.,0.105).normalize();
+            let lower = Vec3::new(-0.44*sign,-0.79,0.44+0.29*lean).normalize();
+            let mid = arm+(elbow-arm).lerp(upper*elbow.distance(arm),sit);
+            let hand = mid+(wrist-elbow).lerp(lower*wrist.distance(elbow),sit);
+            self.align_chain(local,world,[a,b,c],mid,hand);
+        }
+        if let Some(&neck) = self.bones.get("neck").or_else(|| self.bones.get("head")) {
+            let rotation = Quat::from_rotation_y(0.55*lean)*Quat::from_rotation_x(0.088*lean);
+            world_delta(self,local,world,neck,rotation);
+            self.world_into(local,world);
+        }
+    }
+
+    // The room rotates the root about the pelvis. Work in the avatar's own
+    // axes here so the chain lengths and bind rotations survive retargeting.
+    pub(super) fn carry_pose(&self, local: &mut [Trs], world: &mut Vec<Mat4>,
+                            kind: super::CarryKind, amount: f32) {
+        let Some(&hips)=self.bones.get("hips") else { return };
+        let cradle = kind==super::CarryKind::Cradle;
+        let f=smooth(amount/0.82);
+        let gather=smooth((amount-0.045)/0.70);
+        // Ease out any gait or idle lean before folding the legs. Retain a
+        // little of the live head movement while the player carries her.
+        for (bone,weight) in [("hips",1.),("spine",0.9),("chest",0.85),("upperChest",0.85),
+                              ("neck",0.73),("head",0.64)] {
+            if let Some(&n)=self.bones.get(bone) {
+                local[n].r=local[n].r.slerp(self.rest[n].r,f*weight);
+            }
+        }
+        self.world_into(local,world);
+        let parent=self.parents[hips].map_or(self.basis,|i| world[i]);
+        local[hips].t+=parent.inverse().transform_vector3((self.middle()-position(world[hips]))*f);
+        self.world_into(local,world);
+        for (bone,pitch,yaw) in [
+            ("spine",if cradle { 0.13 } else { 0.33 },0.),
+            ("chest",if cradle { 0.08 } else { 0.20 },if cradle { -0.10 } else { 0.09 }),
+            ("neck",if cradle { 0.065 } else { -0.14 },if cradle { -0.31 } else { 0.18 }),
+            ("head",if cradle { 0.09 } else { -0.08 },if cradle { -0.20 } else { 0.11 }),
+        ] {
+            if let Some(&n)=self.bones.get(bone) {
+                world_delta(self,local,world,n,
+                    Quat::from_rotation_y(yaw*gather)*Quat::from_rotation_x(pitch*gather));
+                self.world_into(local,world);
+            }
+        }
+        let aim = |local: &mut [Trs], world: &mut Vec<Mat4>, chain: [usize;3],
+                   upper:Vec3, lower:Vec3, weight:f32| {
+            let [root,mid,tip]=chain.map(|n| position(world[n]));
+            let segment = |v: Vec3, goal: Vec3| {
+                let Some(dir)=v.try_normalize() else { return v; };
+                let swing=Quat::from_rotation_arc(dir,goal.normalize());
+                Quat::IDENTITY.slerp(swing,weight)*v
+            };
+            let bend=root+segment(mid-root,upper);
+            let end=bend+segment(tip-mid,lower);
+            self.align_chain(local,world,chain,bend,end);
+        };
+        for (i,arm) in ARMS.into_iter().enumerate() {
+            let sign=if i==0 { 1. } else { -1. };
+            if let Some((leg,_))=self.foot_chain(i) {
+                let thigh = if cradle { -0.85+0.047*sign } else { -1.24+0.036*sign };
+                let shin = if cradle { 1.02+0.07*sign } else { -0.81+0.048*sign };
+                let dir = |a| Quat::from_rotation_x(a)*-Vec3::Y;
+                aim(local,world,leg,dir(thigh)-Vec3::X*sign*0.061,dir(shin),gather);
+                let before=super::hands::rotation(world[leg[2]]);
+                let ankle=Quat::from_rotation_x(shin+0.20)*Quat::from_rotation_y(sign*0.10)
+                    *self.rest_rotations[leg[2]];
+                world_delta(self,local,world,leg[2],before.slerp(ankle,gather)*before.inverse());
+                self.world_into(local,world);
+            }
+            let [Some(a),Some(b),Some(c)]=arm.map(|name| self.bones.get(name).copied()) else { continue };
+            let (upper,lower) = if cradle && i==1 {
+                // Keep the near elbow alongside the ribs, forearm across the waist.
+                (Vec3::new(-0.06,-0.97,0.22), Vec3::new(0.78,0.27,0.59))
+            } else if cradle {
+                (Vec3::new(0.12,-0.94,0.32), Vec3::new(-0.68,-0.56,0.43))
+            } else {
+                (Vec3::new(0.14*sign,0.12,0.94), Vec3::new(-0.27*sign,0.49,0.78))
+            };
+            aim(local,world,[a,b,c],upper,lower,f);
+        }
+    }
+
+    pub(super) fn carry_points(&self,world:&[Mat4],kind:super::CarryKind)->Option<[Vec3;2]> {
+        let bone=|name:&str| self.bones.get(name).map(|&i| self.scaled(position(world[i])));
+        let left=bone("leftUpperLeg")?.lerp(bone("leftLowerLeg")?,0.73);
+        let right=bone("rightUpperLeg")?.lerp(bone("rightLowerLeg")?,0.73);
+        if kind==super::CarryKind::Shoulder { return Some([left,right]); }
+        let back=bone("chest").or_else(|| bone("spine")).or_else(|| bone("head"))?;
+        Some([right.lerp(left,0.32),bone("hips")?.lerp(back,0.90)])
+    }
+
     fn foot_chain(&self, side: usize) -> Option<([usize; 3], Option<usize>)> {
         let [thigh, knee, ankle, toes] = LEGS[side].map(|bone| self.bones.get(bone).copied());
         Some(([thigh?, knee?, ankle?], toes))

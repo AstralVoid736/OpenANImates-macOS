@@ -8,7 +8,7 @@ pub(super) struct Body {
     pub front: Vec3,
     pub side: Vec3,
     pub length: f32,
-    width: f32,
+    pub(super) width: f32,
 }
 
 #[cfg(test)]

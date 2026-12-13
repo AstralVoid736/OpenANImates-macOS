@@ -66,6 +66,8 @@ cargo run --release -- --preset ani
 
 При первом запуске **OpenANI-1** скрипт `models/openani-1/openani_producer.py` автоматически скачает `openani-1-body.safetensors` (~119 МБ) и `openani-1-face.safetensors` (~22 МБ) с [howdeploy/OpenANI-1](https://huggingface.co/howdeploy/OpenANI-1) (переопределяется через `OPENANI_HF_REPO`).
 
+Для работы над игровой комнатой есть [сборка room-dev с горячим обновлением](docs/room-dev.ru.md). В ней можно менять сцену, свет, материалы и сценарии взаимодействий во время игры.
+
 ## Модель движений OpenANI-1
 
 OpenANI-1 — 4-шаговая flow-matching модель (`36.59M` параметров) для реалтайм-анимации на GPU и CPU:

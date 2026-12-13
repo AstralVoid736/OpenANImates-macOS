@@ -298,7 +298,7 @@ fn visible_face<'a, 'b>(
 ) -> Option<&'a Projected> {
     nearest_face(faces,model,coverage,p,glam::Vec3::Z).map(|(face,_)|face)
 }
-fn nearest_face<'a,'b>(
+pub(super) fn nearest_face<'a,'b>(
     faces:&'a [Projected],model:&Model,coverage:impl Fn(usize)->Option<&'b Coverage>,
     p:Pos2, eye:glam::Vec3,
 )->Option<(&'a Projected,f32)> {

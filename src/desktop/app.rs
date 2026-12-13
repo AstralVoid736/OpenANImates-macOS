@@ -8,6 +8,8 @@ pub use live::probe_openani;
 #[cfg(feature = "desktop")]
 #[path = "audio.rs"]
 mod audio;
+#[cfg(feature = "desktop")]
+mod game;
 #[path = "bench.rs"]
 mod bench;
 #[path = "backdrop.rs"]
@@ -144,6 +146,9 @@ const ITEMS: &[&[&str]] = &[
     &["Остановить танец", "Начать танец"],
     &["Восстановить"],
     &["Взять молоток", "Убрать молоток"],
+    #[cfg(feature = "desktop")]
+    &["На рабочем столе", "Портретный режим", "Игровой режим"],
+    #[cfg(not(feature = "desktop"))]
     &["На рабочем столе", "Портретный режим"],
 ];
 const COLORS: [HairColor; 6] = [
@@ -229,9 +234,11 @@ const MENU_IDLE_HIDE: f64 = 5.0;
 const MENU_ROW: f32 = if cfg!(target_os = "android") { 44. } else { 34. };
 /// The closest and the farthest she can be brought.
 const ZOOM: (f32, f32) = (0.35, 2.5);
-const WINDOW_MODES: [(WindowMode, &str); 2] = [
+const WINDOW_MODES: &[(WindowMode, &str)] = &[
     (WindowMode::Transparent, "На рабочем столе"),
     (WindowMode::Framed, "Портретный режим"),
+    #[cfg(feature = "desktop")]
+    (WindowMode::Game, "Игровой режим"),
 ];
 const FRAME_CORNERS: [(FrameCorner, &str); 4] = [
     (FrameCorner::TopRight, "Верхний правый"),
@@ -703,6 +710,8 @@ impl AvatarFiles {
 }
 
 struct App {
+    #[cfg(feature = "desktop")]
+    game: game::Room,
     gpu: Option<(std::sync::Arc<eframe::glow::Context>,std::sync::Arc<surface_gl::Renderer>)>,
     #[cfg(not(target_os = "android"))]
     account_panel: Option<crate::dsh::account::Panel>,
@@ -866,6 +875,8 @@ impl Default for App {
     fn default() -> Self {
         Self {
             gpu:None,
+            #[cfg(feature = "desktop")]
+            game: Default::default(),
             #[cfg(not(target_os = "android"))]
             account_panel: None,
             #[cfg(all(feature="desktop",not(target_os="android")))]
@@ -1382,7 +1393,22 @@ impl App {
             "openani_gestures": crate::dsh::avatar::OPENANI_GESTURES,
             "placement": placement,
         });
-        call.process_in(&current,Some(scene),|next,_,live|{
+        #[cfg(feature="desktop")]
+        let scene = {
+            let mut scene=scene;
+            if self.window_mode==WindowMode::Game { scene["mug"]=self.game.mug_state(); }
+            scene
+        };
+        call.process_in(&current,Some(scene),|next,op,live|{
+            #[cfg(feature="desktop")]
+            if let crate::dsh::avatar::OwnerAction::Serve { tea }=op {
+                if self.window_mode!=WindowMode::Game || !live() { return Err("Игровой ход завершён".into()); }
+                self.game.request_drink(tea)?;
+                ctx.request_repaint();
+                return Ok(());
+            }
+            #[cfg(not(feature="desktop"))]
+            let _=op;
             let path=self.saved.selected_asset(&next).map(Path::to_owned);
             self.load_asset_if(ctx,path.as_deref(),false,live)?;
             self.state=next;
@@ -1436,6 +1462,8 @@ impl App {
             r.warmup = Some((start_t, 1.0));
             r.live_blend = 0.0;
         }
+        #[cfg(feature = "desktop")]
+        if self.window_mode == WindowMode::Game { self.end_room_touch(); }
         self.mesh = next;
         self.window_press=None;
         self.frame = Default::default();
@@ -1946,6 +1974,16 @@ impl App {
         if cfg!(target_os = "android") || mode == self.window_mode {
             return;
         }
+        #[cfg(feature = "desktop")]
+        if self.window_mode == WindowMode::Game {
+            self.end_room_touch();
+            self.game.leave(ctx);
+            if let Some(Resource::Animated(r)) = &mut self.mesh {
+                r.room_pose = None;
+                r.look = None;
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
         self.window_mode = mode;
         self.spanned = None;
         self.ledge.clear();
@@ -1954,8 +1992,23 @@ impl App {
             bridge.set_seat(None, None);
         }
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        let level = match mode {
+            #[cfg(feature = "desktop")]
+            WindowMode::Game => egui::WindowLevel::Normal,
+            _ => egui::WindowLevel::AlwaysOnTop,
+        };
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
         match mode {
+            #[cfg(feature = "desktop")]
+            WindowMode::Game => {
+                self.end_contact();
+                self.breast_grab = None;
+                self.window_press = None;
+                ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(false));
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
             WindowMode::Transparent => {
                 #[cfg(all(feature = "desktop", target_os = "linux"))]
                 if self.shoji.is_some() {
@@ -1980,6 +2033,176 @@ impl App {
                 }
                 self.position_framed_window(ctx);
             }
+        }
+    }
+
+    fn interaction_reach(&mut self, ms: u64, clip: Option<(usize,f32)>, sample: Option<&dance::Sample>) -> Option<(Target,Vec3)> {
+        let mut reach = self.contact.filter(|(target, _)| !self.nylon_contact && *target != Target::Torso);
+        if let Some(Release { target, start, at, carry }) = self.releasing {
+            let since_release = self.state.now().saturating_sub(at) as f32;
+            let foot = self.state.foot_grip.as_mut().filter(|grip| grip.target == target);
+            let duration = if foot.is_some() { 1000. / 4.5 } else if target.is_limb() { 420. } else { 280. };
+            let elapsed = since_release / duration;
+            if let Some(foot) = foot.filter(|_| reach.is_none()) {
+                foot.engage = (foot.engage - ms as f32 * 0.0045).max(0.);
+                if foot.engage > 0. {
+                    reach = Some((target, start));
+                } else {
+                    self.state.foot_grip = None;
+                    self.releasing = None;
+                }
+            } else if reach.is_some() || elapsed >= 1. {
+                self.releasing = None;
+            } else {
+                let rest = match &self.mesh {
+                    Some(Resource::Animated(r)) => {
+                        r.rest_anchor(clip, &self.state, sample, target)
+                    }
+                    _ => None,
+                };
+                if let Some(rest) = rest {
+                    let blend = elapsed * elapsed * elapsed * (elapsed * (elapsed * 6. - 15.) + 10.);
+                    let momentum = carry * (3. * elapsed * (1. - elapsed).powi(2));
+                    reach = Some((target, start.lerp(rest, blend) + momentum));
+                } else {
+                    self.releasing = None;
+                }
+            }
+        }
+        if self.contact.is_some() {
+            if let Some(grip) = &mut self.state.foot_grip {
+                grip.engage = (grip.engage + ms as f32 * 0.009).min(1.);
+            }
+        }
+        reach
+    }
+
+    fn hover_pet(&mut self, primary_down: bool, clear: bool, hand_held: bool, pointer: Option<Pos2>, head_circle: Option<(Pos2,f32)>) {
+        if primary_down && clear && !self.state.hammer && (hand_held || self.contact.is_none()) {
+            let now = self.state.now();
+            if let (Some(p), Some((center, radius))) = (pointer, head_circle) {
+                let offset = (p - center) / radius;
+                let in_zone = if hand_held {
+                    offset.x.abs() <= 1.38 && (-1.60..=0.22).contains(&offset.y)
+                } else {
+                    offset.x.abs() <= 1.28 && (-1.55..=0.16).contains(&offset.y)
+                };
+                if in_zone {
+                    match self.hover_stroke {
+                        Some((last, mut travel, last_ms)) => {
+                            let motion = (p - last) / radius;
+                            if now.saturating_sub(last_ms) > 520 {
+                                travel = 0.;
+                            }
+                            let step = motion.length();
+                            if step >= 0.025 {
+                                // Smoothly accumulate horizontal and curved crown sweeps while LMB is held.
+                                let weight = if motion.x.abs() >= motion.y.abs() * 0.45 { 1.0 } else { 0.55 };
+                                travel += step * weight;
+                                self.hover_stroke = Some((p, travel, now));
+                                if hand_held || travel >= 0.24 {
+                                    self.state.stroke_head(travel, offset.x.clamp(-1., 1.));
+                                }
+                            }
+                        }
+                        None => {
+                            self.hover_stroke = Some((p, 0., now));
+                        }
+                    }
+                } else if let Some((_, _, last_ms)) = self.hover_stroke {
+                    if now.saturating_sub(last_ms) > 350 {
+                        self.hover_stroke = None;
+                        self.state.stop_head_stroke();
+                    }
+                } else if self.state.reaction() == crate::Reaction::HeadStroke {
+                    self.state.stop_head_stroke();
+                }
+            } else if let Some((_, _, last_ms)) = self.hover_stroke {
+                if now.saturating_sub(last_ms) > 350 {
+                    self.hover_stroke = None;
+                    self.state.stop_head_stroke();
+                }
+            } else if self.state.reaction() == crate::Reaction::HeadStroke {
+                self.state.stop_head_stroke();
+            }
+        } else if self.hover_stroke.take().is_some() {
+            if !self.contact.is_some_and(|(t, _)| t == Target::Head) {
+                self.state.stop_head_stroke();
+            }
+        }
+    }
+
+    fn handle_grab_events(&mut self) {
+        for event in self.frame.grab_events().collect::<Vec<_>>() {
+            use crate::Reaction;
+            use rig::grab::{Event, Mood};
+            #[cfg(feature="desktop")]
+            if matches!(&event,Event::Mood(Mood::Puzzled)) {
+                self.game.puzzled_voice(self.speech.active());
+            }
+            match event {
+                Event::Move | Event::Tug => self.state.hand_moved(),
+                Event::Mood(mood) => self.state.hand_mood(match mood {
+                    Mood::Attentive | Mood::Wary | Mood::Startled => Reaction::LookAtHand,
+                    Mood::Angry => Reaction::Irritated,
+                    Mood::Playful => Reaction::Happy,
+                    Mood::Puzzled => Reaction::Puzzled,
+                    Mood::Relaxing => continue,
+                }),
+                Event::BreakFree => {
+                    self.state.hand_broke_free();
+                    self.contact = None;
+                }
+                Event::Press | Event::Click | Event::Swing | Event::Release => {}
+            }
+        }
+    }
+
+    fn head_motion(&mut self, view: View, p: Pos2, head_circle: Option<(Pos2,f32)>, origin: Option<Pos2>) {
+        let now = self.state.now();
+        let mut left_head = false;
+        if let Some((center, radius)) = head_circle {
+            let offset = (p - center) / radius;
+            if offset.x.abs() > 1.35 || !(-1.55..=0.28).contains(&offset.y) {
+                left_head = true;
+            }
+        }
+        if let Some(c) = self.state.contact.as_mut() {
+            if origin.is_some_and(|start| start.distance(p) > 8.) {
+                c.tap_possible = false;
+            }
+            if left_head {
+                self.stroke_sample = None;
+                c.stroke_travel = 0.;
+            } else {
+                if self.stroke_sample.is_none() {
+                    if let Some((center, radius)) = head_circle {
+                        let offset = (p - center) / radius;
+                        if offset.x.abs() <= 1.28 && (-1.48..=0.22).contains(&offset.y) {
+                            self.stroke_sample = Some(p);
+                        }
+                    }
+                }
+                if let Some(last) = self.stroke_sample {
+                    let (center, radius) = head_circle.unwrap_or((last, 0.13 * view.scale));
+                    let offset = (p - center) / radius;
+                    let motion = (p - last) / radius;
+                    if motion.x.abs() >= 0.05 && motion.x.abs() > motion.y.abs() {
+                        if now - c.last_motion > 450 { c.stroke_travel = 0.; }
+                        c.stroke_travel += motion.x.abs();
+                        c.stroke_side = offset.x.clamp(-1., 1.);
+                        c.last_motion = now;
+                        c.tap_possible = false;
+                        self.stroke_sample = Some(p);
+                    } else if motion.y.abs() > 0.15 {
+                        c.tap_possible = false;
+                        self.stroke_sample = Some(p);
+                    }
+                }
+            }
+        }
+        if left_head {
+            self.state.stop_head_stroke();
         }
     }
 
@@ -2125,11 +2348,7 @@ impl App {
             5 => Action::Repair,
             6 => Action::Hammer(row == 0),
             7 => {
-                let mode = if row == 0 {
-                    WindowMode::Transparent
-                } else {
-                    WindowMode::Framed
-                };
+                let Some(&(mode, _)) = WINDOW_MODES.get(row) else { return };
                 self.set_window_mode(ctx, mode);
                 self.menu = None;
                 return;
@@ -2570,7 +2789,7 @@ impl App {
                 }
                 5 => None,
                 6 if self.state.hammer => Some(0),
-                7 => Some(usize::from(self.window_mode == WindowMode::Framed)),
+                7 => WINDOW_MODES.iter().position(|&(mode, _)| mode == self.window_mode),
                 _ => None,
             };
             let sub_min_x = screen.left() + margin;
@@ -2961,7 +3180,7 @@ impl App {
                                             theme::card(ui, |ui| {
                                                 if !cfg!(target_os = "android") {
                                                     let mut mode = this.window_mode;
-                                                    theme::choices(ui, "Режим окна", &mut mode, &WINDOW_MODES);
+                                                    theme::choices(ui, "Режим окна", &mut mode, WINDOW_MODES);
                                                     this.set_window_mode(ctx, mode);
                                                     theme::rule(ui);
                                                 }
@@ -5121,6 +5340,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(feature = "desktop")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.window_mode == WindowMode::Game && self.menu.is_some() {
+            let visible = self.visible_screen(ctx);
+            self.game.menu_input(input, visible);
+        }
+    }
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         // Every window of the app is cleared with this, the fullscreen input layer too: a card's
         // own backdrop is painted by its panel instead, or it would black out the whole screen.
@@ -5231,7 +5457,18 @@ impl eframe::App for App {
             && (global_ptt || (!bridge_ready && self.input_native.global_ptt(ctx)));
         #[cfg(feature = "desktop")]
         let release_tap = if self.global_ptt { release_tap } else { Some(false) };
-        if !self.chatting && !self.settings && self.contact.is_none() {
+        #[cfg(feature = "desktop")]
+        let in_room = self.window_mode == WindowMode::Game;
+        #[cfg(not(feature = "desktop"))]
+        let in_room = false;
+        #[cfg(feature="desktop")]
+        if !in_room {
+            let contact=self.contact.map(|c|c.0).or_else(||self.breast_grab.map(|c|c.0));
+            let (down,travel)=ctx.input(|i|(i.pointer.primary_down(),i.pointer.delta().length()));
+            self.game.desktop_touch_audio(&self.speech.reference,
+                contact.filter(|_| down && !self.state.hammer),travel);
+        }
+        if !in_room && !self.chatting && !self.settings && self.contact.is_none() {
             if let Some(position) = bridge_menu {
                 if !self.ui_rects.iter().any(|r| r.contains(position)) {
                     self.open_menu(position);
@@ -5250,7 +5487,7 @@ impl eframe::App for App {
         // Keep transparent overlay strictly smaller than a single monitor on non-Shoji WMs so they
         // never lock/pin it to one output, allowing free multi-monitor dragging without clipping.
         // Only framed-overlay backdrop spans the full monitor.
-        if (self.window_mode == WindowMode::Transparent || self.overlay_framed()) && self.input_native.enabled() && !placed {
+        if (self.window_mode == WindowMode::Transparent || (self.window_mode == WindowMode::Framed && self.overlay_framed())) && self.input_native.enabled() && !placed {
             let (asked, tries) = self.spanned.map_or((None, 0), |(at, tries)| (Some(at), tries));
             let due = asked.is_none_or(|at| at.elapsed() > Duration::from_millis(400));
             if let Some(size) = ctx.input(|i| i.viewport().monitor_size).filter(|_| due && tries < 12) {
@@ -5279,6 +5516,76 @@ impl eframe::App for App {
             .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 let screen_rect = ui.max_rect();
+                #[cfg(feature = "desktop")]
+                if self.window_mode == WindowMode::Game {
+                    let screen_rect = self.visible_screen(ctx).intersect(screen_rect);
+                    body = std::sync::Arc::from([screen_rect]);
+                    let sample = self.playback.as_ref().map(|p| p.motion.sample(p.elapsed()));
+                    let fallback;
+                    let mut surface = None;
+                    let dt = (ms as f32 * 0.001).min(0.06);
+                    self.room_touch_input(ctx,screen_rect,blocked || bridge_menu.is_some(),ms);
+                    let clip = (self.state.activity() == Activity::Dance
+                        && self.playback.is_none() && self.requested.is_none())
+                        .then_some((self.selected_clip,
+                            self.state.now().saturating_sub(self.clip_started) as f32 / 1000.));
+                    let reach = self.interaction_reach(ms,clip,sample.as_ref());
+                    let ready = self.state.activity()==Activity::Idle
+                        && !self.game.holding() && reach.is_none() && !self.frame.grab_active()
+                        && self.avatar_change.is_none() && self.switching.is_none()
+                        && self.playback.is_none() && self.performing.is_none()
+                        && rig::task_anim::frame().is_none()
+                        && matches!(&self.mesh, Some(Resource::Animated(r)) if r.act.is_none()
+                            && r.knock_time.is_none() && r.warmup.is_none());
+                    let free = ready && !blocked && self.state.turn_fraction()<0.001
+                        && self.state.back_recoil()<=0. && ctx.input(|i| i.focused);
+                    let can_lift = ready && matches!(&self.mesh, Some(Resource::Animated(r)) if r.can_carry());
+                    let room_pose = self.game.advance_resident(dt,free,can_lift,self.state.turn_yaw());
+                    let view = self.game.avatar_view(screen_rect, self.state.turn_yaw());
+                    let model: &Model = match &mut self.mesh {
+                        Some(Resource::Animated(r)) => {
+                            r.speech = self.speech.pose(Instant::now());
+                            r.room_pose = Some(room_pose);
+                            r.look = (self.avatar_change.is_none() && self.state.activity()==Activity::Idle)
+                                .then(|| r.room_look(self.game.look_at_player()));
+                            r.dance_index = self.playback.as_ref().map(|p| p.index);
+                            r.hide_shadow = true;
+                            let prepared = self.frame.prepare_nylon(r, &self.state, clip, reach, sample.as_ref(),
+                                view, None, Some(&mut self.nylon)).0;
+                            if let (Some((_, renderer)), Some(assets)) = (&self.gpu, &r.fragments) {
+                                surface = Some((renderer, assets, prepared, view, self.lighting));
+                            }
+                            &prepared.model
+                        }
+                        Some(Resource::Static(m)) => m,
+                        None => {
+                            fallback = Model::mannequin(&self.state, reach);
+                            &fallback
+                        }
+                    };
+                    #[cfg(target_os = "linux")]
+                    let (outputs,window) = self.shoji.as_ref().filter(|_| self.game.needs_layout())
+                        .map(|s| (s.display_rects(),s.window_rect())).unwrap_or_default();
+                    #[cfg(not(target_os = "linux"))]
+                    let (outputs,window) = (Vec::new(),None);
+                    self.game.follow_fabric(self.nylon.grip());
+                    if let Some(at) = self.game.show(ui, screen_rect, model, surface, self.state.turn_yaw(),
+                        blocked, self.menu.is_some(), (bridge_menu,bridge_wheel),
+                        dt, &self.speech.reference, _frame, self.avatar_change.as_mut(),&outputs,window) {
+                        self.open_menu(at);
+                    }
+                    if self.game.slap_landed() && self.state.press_visible(Target::Backside,true).is_ok() {
+                        let _=self.state.release();
+                    }
+                    self.handle_grab_events();
+                    self.state.nylon_torn = self.nylon.damaged();
+                    if self.nylon.ruptured {
+                        self.state.log("stocking_tear".into());
+                        self.game.torn_sound();
+                        self.end_room_touch();
+                    }
+                    return;
+                }
                 let rect = if self.window_mode == WindowMode::Framed && self.overlay_framed() {
                     backdrop::card_rect(screen_rect, &self.frame_settings)
                 } else {
@@ -5568,43 +5875,7 @@ impl eframe::App for App {
                         *point = view.world(p);
                     }
                 }
-                let mut reach = self.contact.filter(|(target, _)| !self.nylon_contact && *target != Target::Torso);
-                if let Some(Release { target, start, at, carry }) = self.releasing {
-                    let since_release = self.state.now().saturating_sub(at) as f32;
-                    let foot = self.state.foot_grip.as_mut().filter(|grip| grip.target == target);
-                    let duration = if foot.is_some() { 1000. / 4.5 } else if target.is_limb() { 420. } else { 280. };
-                    let elapsed = since_release / duration;
-                    if let Some(foot) = foot.filter(|_| reach.is_none()) {
-                        foot.engage = (foot.engage - ms as f32 * 0.0045).max(0.);
-                        if foot.engage > 0. {
-                            reach = Some((target, start));
-                        } else {
-                            self.state.foot_grip = None;
-                            self.releasing = None;
-                        }
-                    } else if reach.is_some() || elapsed >= 1. {
-                        self.releasing = None;
-                    } else {
-                        let rest = match &self.mesh {
-                            Some(Resource::Animated(r)) => {
-                                r.rest_anchor(clip, &self.state, sample.as_ref(), target)
-                            }
-                            _ => None,
-                        };
-                        if let Some(rest) = rest {
-                            let blend = elapsed * elapsed * elapsed * (elapsed * (elapsed * 6. - 15.) + 10.);
-                            let momentum = carry * (3. * elapsed * (1. - elapsed).powi(2));
-                            reach = Some((target, start.lerp(rest, blend) + momentum));
-                        } else {
-                            self.releasing = None;
-                        }
-                    }
-                }
-                if self.contact.is_some() {
-                    if let Some(grip) = &mut self.state.foot_grip {
-                        grip.engage = (grip.engage + ms as f32 * 0.009).min(1.);
-                    }
-                }
+                let reach = self.interaction_reach(ms,clip,sample.as_ref());
                 let nylon_pointer = pointer.filter(|_| clear && self.nylon_contact
                     && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released()));
                 self.nylon.input(nylon_pointer.map(|p| view.world(p)), ms);
@@ -5770,6 +6041,8 @@ impl eframe::App for App {
                 }
                 if self.nylon.ruptured {
                     self.state.log("stocking_tear".into());
+                    #[cfg(feature="desktop")]
+                    self.game.contact_sound(&self.speech.reference,"NylonTear");
                     let _ = self.state.release();
                     self.end_contact();
                 }
@@ -5822,12 +6095,16 @@ impl eframe::App for App {
                                 && self.state.press(Target::Torso).is_ok() => {
                                 self.window_press = Some((p, true));
                                 self.contact = Some((Target::Torso, Vec3::ZERO));
+                                #[cfg(feature="desktop")]
+                                self.game.desktop_press(&self.speech.reference,Target::Torso);
                                 self.releasing = None;
                             }
                             (Some(p), Some(Some(target @ Target::Breast { .. })))
                                 if !self.state.hammer && self.state.permits_target(target) =>
                             {
                                 self.breast_grab = Some((target, p));
+                                #[cfg(feature="desktop")]
+                                self.game.desktop_press(&self.speech.reference,target);
                                 self.releasing = None;
                                 ctx.request_repaint();
                             }
@@ -5835,6 +6112,8 @@ impl eframe::App for App {
                             (_, Some(Some(Target::Backside))) => {
                                 if !self.state.hammer && self.state.turn_fraction()>0.75
                                     && self.state.press(Target::Backside).is_ok() {
+                                    #[cfg(feature="desktop")]
+                                    self.game.desktop_press(&self.speech.reference,Target::Backside);
                                     let _=self.state.release();
                                     ctx.request_repaint();
                                 }
@@ -5862,6 +6141,10 @@ impl eframe::App for App {
                                     self.nylon.release();
                                 }
                                 if pressed {
+                                    #[cfg(feature="desktop")]
+                                    if !self.state.hammer {
+                                        self.game.desktop_press(&self.speech.reference,part);
+                                    }
                                     self.stroke_sample = press.filter(|_| part == Target::Head && !self.state.hammer)
                                         .filter(|p| head_circle.is_none_or(|(center, radius)| {
                                             let offset = (*p - center) / radius;
@@ -6024,77 +6307,8 @@ impl eframe::App for App {
                 // Allow head petting only while holding LMB (dragging her hand over her head
                 // or sweeping across her crown with LMB held).
                 let hand_held = self.contact.is_some_and(|(t, _)| matches!(t, Target::LeftHand | Target::RightHand));
-                if primary_down && clear && !self.state.hammer && (hand_held || self.contact.is_none()) {
-                    let now = self.state.now();
-                    if let (Some(p), Some((center, radius))) = (pointer, head_circle) {
-                        let offset = (p - center) / radius;
-                        let in_zone = if hand_held {
-                            offset.x.abs() <= 1.38 && (-1.60..=0.22).contains(&offset.y)
-                        } else {
-                            offset.x.abs() <= 1.28 && (-1.55..=0.16).contains(&offset.y)
-                        };
-                        if in_zone {
-                            match self.hover_stroke {
-                                Some((last, mut travel, last_ms)) => {
-                                    let motion = (p - last) / radius;
-                                    if now.saturating_sub(last_ms) > 520 {
-                                        travel = 0.;
-                                    }
-                                    let step = motion.length();
-                                    if step >= 0.025 {
-                                        // Smoothly accumulate horizontal and curved crown sweeps while LMB is held.
-                                        let weight = if motion.x.abs() >= motion.y.abs() * 0.45 { 1.0 } else { 0.55 };
-                                        travel += step * weight;
-                                        self.hover_stroke = Some((p, travel, now));
-                                        if hand_held || travel >= 0.24 {
-                                            self.state.stroke_head(travel, offset.x.clamp(-1., 1.));
-                                        }
-                                    }
-                                }
-                                None => {
-                                    self.hover_stroke = Some((p, 0., now));
-                                }
-                            }
-                        } else if let Some((_, _, last_ms)) = self.hover_stroke {
-                            if now.saturating_sub(last_ms) > 350 {
-                                self.hover_stroke = None;
-                                self.state.stop_head_stroke();
-                            }
-                        } else if self.state.reaction() == crate::Reaction::HeadStroke {
-                            self.state.stop_head_stroke();
-                        }
-                    } else if let Some((_, _, last_ms)) = self.hover_stroke {
-                        if now.saturating_sub(last_ms) > 350 {
-                            self.hover_stroke = None;
-                            self.state.stop_head_stroke();
-                        }
-                    } else if self.state.reaction() == crate::Reaction::HeadStroke {
-                        self.state.stop_head_stroke();
-                    }
-                } else if self.hover_stroke.take().is_some() {
-                    if !self.contact.is_some_and(|(t, _)| t == Target::Head) {
-                        self.state.stop_head_stroke();
-                    }
-                }
-                for event in self.frame.grab_events().collect::<Vec<_>>() {
-                    use crate::Reaction;
-                    use rig::grab::{Event, Mood};
-                    match event {
-                        Event::Move | Event::Tug => self.state.hand_moved(),
-                        Event::Mood(mood) => self.state.hand_mood(match mood {
-                            Mood::Attentive | Mood::Wary | Mood::Startled => Reaction::LookAtHand,
-                            Mood::Angry => Reaction::Irritated,
-                            Mood::Playful => Reaction::Happy,
-                            Mood::Puzzled => Reaction::Puzzled,
-                            Mood::Relaxing => continue,
-                        }),
-                        Event::BreakFree => {
-                            self.state.hand_broke_free();
-                            self.contact = None;
-                        }
-                        Event::Press | Event::Click | Event::Swing | Event::Release => {}
-                    }
-                }
+                self.hover_pet(primary_down,clear,hand_held,pointer,head_circle);
+                self.handle_grab_events();
                 if self.contact.is_some_and(|(t, _)| t == Target::Head) && pointer.is_none() {
                     self.stroke_sample = None;
                     self.state.stop_head_stroke();
@@ -6113,51 +6327,7 @@ impl eframe::App for App {
                             }
                         });
                         if target == Target::Head {
-                            let now = self.state.now();
-                            let mut left_head = false;
-                            if let Some((center, radius)) = head_circle {
-                                let offset = (p - center) / radius;
-                                if offset.x.abs() > 1.35 || !(-1.55..=0.28).contains(&offset.y) {
-                                    left_head = true;
-                                }
-                            }
-                            if let Some(c) = self.state.contact.as_mut() {
-                                if ctx.input(|i| i.pointer.press_origin()).is_some_and(|start| start.distance(p) > 8.) {
-                                    c.tap_possible = false;
-                                }
-                                if left_head {
-                                    self.stroke_sample = None;
-                                    c.stroke_travel = 0.;
-                                } else {
-                                    if self.stroke_sample.is_none() {
-                                        if let Some((center, radius)) = head_circle {
-                                            let offset = (p - center) / radius;
-                                            if offset.x.abs() <= 1.28 && (-1.48..=0.22).contains(&offset.y) {
-                                                self.stroke_sample = Some(p);
-                                            }
-                                        }
-                                    }
-                                    if let Some(last) = self.stroke_sample {
-                                        let (center, radius) = head_circle.unwrap_or((last, 0.13 * view.scale));
-                                        let offset = (p - center) / radius;
-                                        let motion = (p - last) / radius;
-                                        if motion.x.abs() >= 0.05 && motion.x.abs() > motion.y.abs() {
-                                            if now - c.last_motion > 450 { c.stroke_travel = 0.; }
-                                            c.stroke_travel += motion.x.abs();
-                                            c.stroke_side = offset.x.clamp(-1., 1.);
-                                            c.last_motion = now;
-                                            c.tap_possible = false;
-                                            self.stroke_sample = Some(p);
-                                        } else if motion.y.abs() > 0.15 {
-                                            c.tap_possible = false;
-                                            self.stroke_sample = Some(p);
-                                        }
-                                    }
-                                }
-                            }
-                            if left_head {
-                                self.state.stop_head_stroke();
-                            }
+                            self.head_motion(view,p,head_circle,ctx.input(|i| i.pointer.press_origin()));
                         } else if delta != 0 {
                             let _ = self.state.move_by(delta);
                         }
@@ -6210,6 +6380,10 @@ impl eframe::App for App {
                     self.torso_drag_last = None;
                     self.drag_win_origin = None;
                     self.wayland_drag_started = None;
+                    #[cfg(feature="desktop")]
+                    if !self.nylon.ruptured && matches!(self.contact,Some((Target::Hem(_) | Target::Stocking{..},_))) {
+                        self.game.release_cloth(&self.speech.reference);
+                    }
                     let _ = self.state.release();
                     if held_hand || self.contact.is_some_and(|(t, _)| t == Target::Torso) {
                         // These holds ease back in the rig.
@@ -6235,6 +6409,8 @@ impl eframe::App for App {
                 && self.saved.launch_avatar.is_none()))
         .then(|| self.state.clone());
         self.menu_ui(ctx);
+        #[cfg(feature = "desktop")]
+        if in_room && self.menu.is_some() { self.game.paint_pointer(ctx); }
         self.settings_ui(ctx);
         self.chat_ui(ctx, global_ptt, release_tap);
         #[cfg(all(feature = "desktop", target_os = "linux"))]
@@ -6270,7 +6446,7 @@ impl eframe::App for App {
             }
             let l = self.knock_lowering.clamp(0., 1.);
             let knock_lower = l * l * (3. - 2. * l);
-            let solid_input = drag
+            let solid_input = self.window_mode == WindowMode::Game || drag
                 || self.contact.is_some()
                 || self.window_press.is_some()
                 || self.breast_grab.is_some()
@@ -6286,6 +6462,10 @@ impl eframe::App for App {
             );
         }
         #[cfg(feature = "desktop")]
+        let pc_input = in_room && self.game.passthrough() && self.menu.is_none() && !self.settings && !self.chatting;
+        #[cfg(feature = "desktop")]
+        if pc_input { body = std::sync::Arc::from([game::Room::return_button(ctx.screen_rect())]); }
+        #[cfg(feature = "desktop")]
         if let Err(e) = self
             .input_native
             .update(
@@ -6293,12 +6473,13 @@ impl eframe::App for App {
                 _frame,
                 &body,
                 &self.ui_rects,
-                drag
+                !pc_input && (drag
                     || self.contact.is_some()
                     || self.window_press.is_some()
                     || self.breast_grab.is_some()
                     || self.menu.is_some()
-                    || (self.window_mode != WindowMode::Transparent && !self.overlay_framed()),
+                    || (self.window_mode != WindowMode::Transparent && !self.overlay_framed())
+                    || self.window_mode == WindowMode::Game),
             )
         {
             self.notice = format!("Сквозной ввод недоступен: {e}");
@@ -6337,7 +6518,9 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(feature = "desktop")]
+        if let Some(gl) = _gl { self.game.destroy(gl); }
         self.end_performance();
         if let Some((gl,renderer))=self.gpu.take(){unsafe{renderer.destroy(&gl);}}
         #[cfg(not(target_os = "android"))]

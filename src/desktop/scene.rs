@@ -27,6 +27,8 @@ pub struct Model {
     /// Model units per metre, and the pelvis with the height of the floor under it.
     pub(super) metre: f32,
     pub(super) ground: Option<(Vec3, f32)>,
+    /// Two support points on the animated skeleton in the same units as the mesh.
+    pub(super) carry_points: Option<[Vec3;2]>,
     pub(super) feet: [Option<(Vec3, Vec3, f32)>; 2],
     pub(super) soles: [Option<f32>; 2],
     pub(super) nylon_faces: std::collections::HashMap<usize, super::nylon::Face>,
@@ -986,6 +988,7 @@ pub struct View {
     pub scale: f32,
     yaw: f32,
     pitch: f32,
+    pub(super) body_rotation: Quat,
 }
 
 impl View {
@@ -1128,6 +1131,7 @@ impl View {
             scale: (rect.height() * 0.42).min(rect.width() * 0.94) * zoom,
             yaw: if pose == Pose::Back { PI + 0.08 } else { 0.08 },
             pitch: 0.14,
+            body_rotation: Quat::IDENTITY,
         }
     }
 
@@ -1153,7 +1157,8 @@ impl View {
         self.yaw += delta;
     }
     pub(super) fn rot(&self) -> Quat {
-        Quat::from_rotation_x(self.pitch) * Quat::from_rotation_y(self.yaw)
+        let facing = Quat::from_rotation_x(self.pitch) * Quat::from_rotation_y(self.yaw);
+        facing*self.body_rotation
     }
     pub fn world(&self, p: Pos2) -> Vec3 {
         self.rot().inverse()

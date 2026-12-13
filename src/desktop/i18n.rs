@@ -134,6 +134,7 @@ fn lookup_exact(ru: &str) -> Option<&'static str> {
         "Убрать молоток" => "Put Away Hammer",
         "На рабочем столе" => "On Desktop",
         "Портретный режим" => "Portrait Mode",
+        "Игровой режим" => "Game Mode",
         "Верхний правый" => "Top Right",
         "Верхний левый" => "Top Left",
         "Нижний правый" => "Bottom Right",

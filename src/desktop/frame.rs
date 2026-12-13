@@ -99,6 +99,9 @@ pub(super) struct FrameCache {
     prev: Option<Prepared>,
 }
 impl FrameCache {
+    #[cfg(feature = "desktop")]
+    pub fn last_model(&self) -> Option<&Model> { self.prev.as_ref().map(|frame| &frame.model) }
+
     pub fn skirt_active(&self) -> bool { self.skirt.enabled() && self.skirt.active() }
     pub fn set_physics(&mut self, physics: crate::profile::PhysicsSettings) {
         if self.skirt.physics() != physics {
@@ -217,6 +220,7 @@ impl FrameCache {
                 || reach.is_some()
                 || sample.is_some()
                 || rig.live_pose.is_some()
+                || rig.room_pose.is_some()
                 || rig.warmup.is_some()
                 || nylon.as_deref().is_some_and(super::nylon::Simulator::active)
                 || self.skirt.active()

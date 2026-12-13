@@ -112,6 +112,22 @@ pub struct Clip {
     duration: f32,
     tracks: Vec<Track>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CarryKind { Shoulder, Cradle }
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct RoomMotion {
+    pub carry: Option<(CarryKind,f32)>,
+    pub serving: Option<(Vec3,f32)>,
+    pub idle: f32,
+    pub rear: bool,
+    pub phase: f32,
+    pub stride: f32,
+    pub weight: f32,
+    pub bed: f32,
+    pub pivot: Option<(f32,f32)>,
+}
+
 pub struct Rig {
     pub(super) fragments:Option<Arc<super::surface_gl::Assets>>,
     pub(super) live_pose:Option<Arc<crate::openani::Pose>>,
@@ -120,6 +136,8 @@ pub struct Rig {
     /// Smooth blend weight (0..1) for the procedural standing weight-shift layer.
     pub(super) live_weight_shift: f32,
     pub(super) live_support: f32,
+    pub(super) room_pose: Option<RoomMotion>,
+    rest_ankles: [Option<Mat4>;2],
     /// Welcome mini-dance with spin followed by calm neutral
     /// idle sway `(elapsed_sec, weight)`, fading smoothly into OpenANI-1 live motion when ready.
     pub(super) warmup: Option<(f32, f32)>,
@@ -3150,6 +3168,8 @@ impl Rig {
             live_blend: 1.0,
             live_weight_shift: 0.0,
             live_support: 0.0,
+            room_pose: None,
+            rest_ankles: [None;2],
             warmup: None,
             to_tpose: Default::default(),
             rest_rotations:vec![],
@@ -3233,6 +3253,7 @@ impl Rig {
         // Normalize screen scale against anatomical head-to-feet height so models without tall
         // animal ears/headgear (e.g. Ryuko) don't launch 15–17% larger than models with ears (Miyabi).
         let neutral_pre = rig.world(&rig.rest);
+        rig.rest_ankles = ["leftFoot","rightFoot"].map(|name| rig.bones.get(name).map(|&i| neutral_pre[i]));
         let anatomical = rig
             .bones
             .get("head")
@@ -5438,6 +5459,19 @@ impl Rig {
         skirt.begin(state.now());
         self.evaluate_inner(clip, state, reach, motion, None, false, Some(nylon), Some(skirt), Some(grab))
     }
+    #[cfg(feature = "desktop")]
+    pub(super) fn can_carry(&self) -> bool {
+        self.bones.contains_key("hips") && self.rest_ankles.iter().all(Option::is_some)
+            && ["leftUpperArm","rightUpperArm","leftHand","rightHand"].iter()
+                .all(|&name| self.bones.contains_key(name))
+    }
+
+    pub(super) fn room_look(&self, (point,weight): (Vec3,f32)) -> (Vec3,f32) {
+        let mut origin = self.middle();
+        origin.y = self.ground_y;
+        (self.scaled(origin+point),weight)
+    }
+
     /// The middle of her body at rest, in the rig's own space.
     pub(super) fn middle(&self) -> Vec3 {
         self.rest_hips
@@ -5783,7 +5817,8 @@ impl Rig {
                 && state.back_stance() <= 0.01 && !turn.active() && turn.attention == 0.
         });
         let mut world = self.world(&local);
-        let garment = (self.bound && (self.standing || live.is_some())
+        let room_live = self.room_pose.is_some() && live.is_some();
+        let garment = ((self.bound && (self.standing || live.is_some()) || room_live)
             && motion.is_none() && clip.is_none())
             .then(|| self.garment(state));
         let body_mix = live_mix * (1. - turn.turning);
@@ -5811,6 +5846,7 @@ impl Rig {
             world = self.world(&local);
             if (self.live_weight_shift > 1e-4 || self.live_support.abs() > 1e-4)
                 && state.activity() == Activity::Idle
+                && self.room_pose.is_none_or(|r| r.idle>0.001 && r.carry.is_none() && r.bed==0.)
                 && !turn.active()
                 && reach.is_none()
                 && state.contact.is_none() && state.avatar_swap_time.is_none()
@@ -5818,8 +5854,9 @@ impl Rig {
                 && warmup_active.is_none()
                 && task_frame.is_none()
             {
-                let ws = self.live_weight_shift * body_mix;
-                self.weight_shift(&mut local, &mut world, state.now() as f32 * 0.001, ws, self.live_support * body_mix);
+                let standing = self.room_pose.map_or(1.,|r| r.idle);
+                let ws = self.live_weight_shift * body_mix * standing;
+                self.weight_shift(&mut local, &mut world, state.now() as f32 * 0.001, ws, self.live_support * body_mix * standing);
             }
             if !pose.face.is_empty() && live_mix > 1e-3 {
                 let gaze_override = self
@@ -5856,6 +5893,36 @@ impl Rig {
                         || matches!(k.as_str(), "aa" | "ih" | "ou" | "ee" | "oh"))
             })
         });
+        // Keep generated gestures and phonemes in charge. The silent layer
+        // uses expression shapes only, so it can never invent lip sync.
+        let quiet_room = self.room_pose.filter(|r| r.carry.is_none())
+            .filter(|_| state.activity()==Activity::Idle && !turn.active()
+                && state.contact.is_none() && reach.is_none() && state.avatar_swap_time.is_none()
+                && warmup_active.is_none() && task_frame.is_none() && !grab.as_deref().is_some_and(|g| g.active()))
+            .map_or(0.,|_| live.map_or(0.,|p| body_mix*p.room_idle.unwrap_or(1.)));
+        if quiet_room>0.001 && state.reaction()==Reaction::Neutral
+            && self.speech==super::SpeechPose::default() && !live_mouth
+        {
+            let time = state.now() as f32 * 0.001;
+            let pulse = |period:f32, offset:f32, span:f32| {
+                let t = (time+offset).rem_euclid(period)/span;
+                let x = (1.-(2.*t-1.).abs()).clamp(0.,1.);
+                x*x*(3.-2.*x)
+            };
+            let strength = quiet_room * (self.live_weight_shift*1.12).clamp(0.,1.);
+            let warmth = (0.32*pulse(10.73,0.6,3.8)+0.15*pulse(16.16,7.2,3.2))*strength;
+            let interest = 0.21*pulse(12.37,7.3,1.93)*strength;
+            let relax = 0.16*pulse(8.31,5.6,2.4)*strength;
+            for (name,value) in [("happy",warmth),("surprised",interest),("relaxed",relax),
+                ("mouthSmileLeft",warmth),("mouthSmileRight",warmth*0.91),
+                ("browOuterUpLeft",interest),("browOuterUpRight",interest*0.75),
+                ("eyeSquintLeft",relax),("eyeSquintRight",relax)] {
+                if value>0.002 {
+                    let channel=vrm_channels.entry(name.to_owned()).or_default();
+                    *channel=(*channel).max(value);
+                }
+            }
+        }
         let mut speech_mouth_open = 0f32;
         if motion.is_none() {
             if clip.is_none() && !live_mouth && self.speech != super::SpeechPose::default() {
@@ -5960,6 +6027,9 @@ impl Rig {
                 && !live.is_some_and(|pose| pose.hem_contact)) {
                 if let Some(simulation) = skirt.as_deref().filter(|_| live.is_some() && !turn.active()) {
                     self.include_skirt_motion(&mut bands, &world, state, simulation);
+                }
+                if quiet_room>0.001 {
+                    self.relax_room_arms(&mut local,&mut world,&bands,quiet_room);
                 }
                 self.clear_arms(&mut local, &mut world, &bands);
             }
@@ -6461,6 +6531,45 @@ impl Rig {
         }
         if let Some(time) = state.avatar_swap_time {
             self.curtain_pose(&mut local, &mut world, time);
+        } else if let Some(pose) = self.room_pose {
+            if let Some((kind,amount)) = pose.carry {
+                if pose.bed>0. {
+                    // Both poses start from the same live skeleton. Blend joint
+                    // rotations, never the positions of two skinned meshes.
+                    if amount>0. {
+                        let mut held=local.clone();
+                        self.carry_pose(&mut held,&mut world,kind,1.);
+                        self.world_into(&local,&mut world);
+                        self.bed_pose(&mut local,&mut world,1.,true);
+                        for (dst,src) in local.iter_mut().zip(held) {
+                            dst.r=dst.r.slerp(src.r,amount).normalize();
+                            dst.t=dst.t.lerp(src.t,amount);
+                        }
+                        self.world_into(&local,&mut world);
+                    } else {
+                        self.bed_pose(&mut local,&mut world,1.,true);
+                    }
+                } else {
+                    self.carry_pose(&mut local,&mut world,kind,amount);
+                }
+            } else if pose.bed>0. {
+                self.bed_pose(&mut local,&mut world,pose.bed,state.contact.is_none());
+            } else if let Some((angle,t))=pose.pivot {
+                self.turn_step(&mut local,&mut world,angle,t);
+            } else if pose.weight>0.001 {
+                self.walk_cycle(&mut local,&mut world,pose);
+            }
+            if let (Some((goal,weight)),[Some(a),Some(b),Some(c)])=(pose.serving,
+                ["rightUpperArm","rightLowerArm","rightHand"].map(|name| self.bones.get(name).copied())) {
+                let mut origin=self.middle();
+                origin.y=self.ground_y;
+                let wrist=world[c].w_axis.truncate().lerp(origin+goal,weight);
+                self.solve_end(&mut local,&mut world,[a,b,c],wrist,Vec3::new(-0.74,-0.72,-0.2));
+                if let Some(hand)=self.hands.iter().find(|h| h.side=="right") {
+                    hand.grip_edge(self,&mut local,0.87*weight);
+                    self.world_into(&local,&mut world);
+                }
+            }
         }
         if !self.correctives.is_empty() || !self.twists.is_empty() {
             // The limbs wind along their length first; the corrective bones then shape the joints.
@@ -6515,6 +6624,9 @@ impl Rig {
         }
         let mut model = Model::default();
         model.feet = self.foot_segments(&world);
+        if let Some((kind,_))=self.room_pose.and_then(|r| r.carry) {
+            model.carry_points=self.carry_points(&world,kind);
+        }
         model.launch_window = launch_window;
         model.notebook = notebook.and_then(|n| n.attach(self, &world));
         model.metre = self.scale;
@@ -6640,8 +6752,8 @@ impl Rig {
             let half_d = (0.48 * span).max(0.75 * shoulder_half);
             Some((hips_p, bottom_y, neck_y, span, half_w, half_d))
         });
-        let seat = state.pose == crate::Pose::Back
-            && state.turn_fraction() > 0.75
+        let seat = self.room_pose.map_or(state.pose == crate::Pose::Back
+            && state.turn_fraction() > 0.75, |p| p.rear && p.carry.is_none())
             && motion.is_none()
             && clip.is_none()
             && state.activity() != Activity::Dance;

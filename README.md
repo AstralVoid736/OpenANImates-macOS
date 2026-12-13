@@ -66,6 +66,9 @@ cargo run --release -- --preset ani
 
 On first launch of **OpenANI-1**, `models/openani-1/openani_producer.py` automatically downloads `openani-1-body.safetensors` (~119 MB) and `openani-1-face.safetensors` (~22 MB) from [howdeploy/OpenANI-1](https://huggingface.co/howdeploy/OpenANI-1) (override with `OPENANI_HF_REPO`).
 
+For the experimental first-person apartment, see [Game Room development](docs/room-dev.md).
+The `room-dev` profile reloads the scene, shaders and interaction scripts while you play.
+
 ## OpenANI-1 Motion Model
 
 OpenANI-1 is a 4-step latent flow-matching model (`36.59M` total params) running locally in real time on both GPU and CPU:

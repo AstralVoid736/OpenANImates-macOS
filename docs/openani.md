@@ -49,6 +49,8 @@ Advertise `"motion_context": true` in `ready` to receive `state.motion_preset`. 
 
 Two optional pose fields default to zero and false. A signed `support` in [−1, 1] contributes to planted weight transfer. Set `hem_contact` to true during intentional hem contact to suspend skirt clearance. General greeting and affection reactions cycle through supported variants. Explicit gesture commands keep the requested clip.
 
+A producer that advertises `"room_context": true` in `ready` receives `state.room = true` during game mode. The bundled producer returns a `room_idle` weight in [0, 1] that fades during speech and scheduled gestures. In pauses, the host relaxes low arms within the current clothing clearance and animates available expression channels. Planted weight shifts fade in after the last step. Their strength follows the idle preset and amplitude. Room navigation, turns, footsteps and drink service are controlled by the game.
+
 ### Timing & Lifecycle
 
 The host holds one in-flight request and the latest pending sample. Startup allows 60 seconds and each sample allows 2 seconds. The desktop accepts replies up to 500 ms old, holds the last displayed base during a delay, and blends into the resumed stream. On stop it sends `{"type":"stop"}`, closes stdin, and reaps the process. Producers should exit promptly on stop or EOF.

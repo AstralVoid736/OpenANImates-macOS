@@ -24,7 +24,10 @@ pub enum WindowMode {
     #[serde(alias = "enlarged", alias = "holographic")]
     Transparent,
     #[serde(alias = "pip", alias = "background")]
+    #[cfg_attr(not(feature = "desktop"), serde(alias = "game"))]
     Framed,
+    #[cfg(feature = "desktop")]
+    Game,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

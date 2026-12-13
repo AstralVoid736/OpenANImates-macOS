@@ -90,10 +90,11 @@ pub(crate) fn parse_gesture(raw: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn schemas() -> Value {
+    let actions=["outfit","hair","pose","reaction","gesture", #[cfg(feature="desktop")] "serve"];
     json!({"tools":[
-        {"name":"avatar_state","description":"Read the active 3D companion character/model identity (name, aliases, loaded model/package, current outfit, hair, pose), available OpenANI-1 3D gestures, and on Desktop also window mode, zoom, current touch/contact target, reaction, and recent touch events with allowed reactions.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"name":"avatar_apply","description":"Set the outfit, hair color, base pose, perform a 3D body gesture via OpenANI-1 (action='gesture', value: heart, heart-cheek, heart-send, wave, wave-both, wave-high, wave-left, hem), or show an emotion/reaction (love, happy, hearts, wave, embarrassed, shy, angry, confused, frustrated, sad). Optional sequence links a reaction to a recent touch event; omit sequence to express an emotion or gesture freely in conversation. Use a stable request_id for retries.","inputSchema":{"type":"object","properties":{
-            "action":{"type":"string","enum":["outfit","hair","pose","reaction","gesture"]},"value":{"type":"string","minLength":1,"maxLength":128},"request_id":{"type":"string","minLength":1,"maxLength":64},
+        {"name":"avatar_state","description":"Read the active 3D companion character/model identity (name, aliases, loaded model/package, current outfit, hair, pose), available OpenANI-1 3D gestures, and on Desktop also window mode, zoom, current touch/contact target, reaction, recent touch events with allowed reactions, and scene.mug in game mode.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"avatar_apply","description":"Set the outfit, hair color, base pose, perform a 3D body gesture via OpenANI-1 (action='gesture', value: heart, heart-cheek, heart-send, wave, wave-both, wave-high, wave-left, hem), or show an emotion/reaction (love, happy, hearts, wave, embarrassed, shy, angry, confused, frustrated, sad). Optional sequence links a reaction to a recent touch event; omit sequence to express an emotion or gesture freely in conversation. In game mode, use action='serve' and value='tea' or 'coffee' from scene.mug.available to start a refill. A successful order is pending until the companion reaches the cup. Use a stable request_id for retries.","inputSchema":{"type":"object","properties":{
+            "action":{"type":"string","enum":actions},"value":{"type":"string","minLength":1,"maxLength":128},"request_id":{"type":"string","minLength":1,"maxLength":64},
             "sequence":{"type":"integer","minimum":1}},
             "required":["action","value","request_id"],"additionalProperties":false}}
     ]})
@@ -318,6 +319,12 @@ pub struct Call {
     generation: u64,
     receipts: Receipts,
 }
+pub(crate) enum OwnerAction {
+    Avatar(Action),
+    #[cfg(feature="desktop")]
+    Serve { tea:bool },
+}
+
 impl Call {
     pub(crate) fn requested_gesture(&self) -> Option<(&'static str, bool)> {
         let op = self.op.as_ref()?;
@@ -334,14 +341,18 @@ impl Call {
         current: &Companion,
         commit: impl FnOnce(Companion, Action, &dyn Fn() -> bool) -> Result<(), String>,
     ) {
-        self.process_in(current, None, commit);
+        self.process_in(current, None, |next,op,live| match op {
+            OwnerAction::Avatar(action) => commit(next,action,live),
+            #[cfg(feature="desktop")]
+            OwnerAction::Serve { .. } => Err("Доступно только в игровой комнате".into()),
+        });
     }
 
     pub(crate) fn process_in(
         self,
         current: &Companion,
         desktop: Option<Value>,
-        commit: impl FnOnce(Companion, Action, &dyn Fn() -> bool) -> Result<(), String>,
+        commit: impl FnOnce(Companion, OwnerAction, &dyn Fn() -> bool) -> Result<(), String>,
     ) {
         let result = (|| {
             let live =
@@ -364,6 +375,25 @@ impl Call {
                     return Err("request_id уже использован для другого действия".into());
                 }
                 return Ok(receipt.clone());
+            }
+            #[cfg(feature="desktop")]
+            if op.action=="serve" {
+                let tea=match op.value.as_str() {
+                    "tea"=>true, "coffee"=>false,
+                    _=>return Err("Доступны tea и coffee".into()),
+                };
+                let mut state=view(current,desktop.as_ref());
+                if !state["scene"]["mug"].is_object() {
+                    return Err("Напитки доступны в игровом режиме".into());
+                }
+                // Queue on the owner thread under the same cancellation and retry
+                // rules as pose changes. The room advances the liquid over time.
+                commit(current.clone(),OwnerAction::Serve { tea },&live)?;
+                state["scene"]["mug"]["order"]=json!(op.value);
+                state["scene"]["mug"]["available"]=json!([]);
+                let receipt=json!({"request_id":op.request_id,"changed":true,"state":state});
+                receipts.insert(op.request_id.clone(), (op,receipt.clone()));
+                return Ok(receipt);
             }
             let (changed, action) = match op.sequence {
                 Some(sequence) if desktop.is_some() => {
@@ -389,7 +419,7 @@ impl Call {
             let receipt =
                 json!({"request_id":op.request_id,"changed":changed,"state":view(&next, desktop.as_ref())});
             if changed {
-                commit(next, action, &live)
+                commit(next, OwnerAction::Avatar(action), &live)
                     .map_err(|_| "Хост не смог применить действие или загрузить ресурс")?;
             }
             receipts.insert(op.request_id.clone(), (op, receipt.clone()));

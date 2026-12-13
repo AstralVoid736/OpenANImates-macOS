@@ -579,6 +579,20 @@ impl Mesh {
         out
     }
 
+    // Sample the exact child triangle under the original barycentric grip,
+    // including points between the original mesh's three corner vertices.
+    fn grip_point(&self, face:usize, at:Vec3, points:&[Vec3]) -> Vec3 {
+        let start=face*self.fine_per_face;
+        for child in &self.fine[start..start+self.fine_per_face] {
+            let map=Mat3::from_cols(child.bary[0],child.bary[1],child.bary[2]);
+            let weights=map.inverse()*at;
+            if weights.min_element()>=-0.0001 {
+                return blend(child.ids.map(|i| points[i]),weights);
+            }
+        }
+        blend(self.coarse[face].map(|i| points[i]),at)
+    }
+
     fn skin(&self, vertex: usize, palette: &[Mat4], from_rest: Mat3) -> Mat3 {
         let (joints, weights) = self.weights[vertex];
         let mut matrix = Mat3::ZERO;
@@ -1065,6 +1079,7 @@ struct Patch {
     face: usize,
     bary: Vec3,
     pointer_start: Vec3,
+    grip: Vec3,
     stress: f32,
     release_age: f32,
     broken: bool,
@@ -1109,6 +1124,7 @@ impl Patch {
             face,
             bary,
             pointer_start: pointer,
+            grip: world,
             stress: 0.,
             release_age: 0.,
             broken: false,
@@ -1380,6 +1396,7 @@ impl Patch {
         for (&i,inverse) in self.active.iter().zip(inverses) {
             self.displaced[i]=inverse*(points[i]-posed[i]);
         }
+        self.grip=mesh.grip_point(self.face,self.bary,&points);
         let extension=self.pull.length()/mesh.scale;
         let threshold=match self.mode {
             Mode::Snag=>0.047,
@@ -1564,6 +1581,9 @@ impl Simulator {
     }
     pub(super) fn release(&mut self) {
         self.pointer = None;
+    }
+    pub(super) fn grip(&self) -> Option<(Vec3,f32)> {
+        self.patch.as_ref().map(|p| (p.grip,p.stress))
     }
     pub fn damage(&mut self, part: usize, mesh: &Mesh, face: usize) {
         let ids = mesh.coarse[face];

@@ -6,6 +6,7 @@ in vec4 specCoords;
 in vec2 normalUV;
 in vec2 damageUV;
 in vec3 cameraPosition;
+in vec3 roomTint;
 in vec4 lightClip;
 in vec3 cameraUVZ;
 in vec2 frameNDC;
@@ -233,7 +234,7 @@ void main(){
     vec3 light=normalize(lightDir);
     if(nylon && !sceneLight) {
         vec3 lit=albedo*(max(ambient,vec3(0.35))+0.55*lightColor*abs(dot(n,light)));
-        pixel=vec4(lit*coverage,coverage);
+        pixel=vec4(lit*roomTint*coverage,coverage);
         return;
     }
     vec2 cap=vec2(0.5+0.5*n.x,0.5-0.5*n.y), maskUV=maskAndAO.xy;
@@ -346,5 +347,5 @@ void main(){
         lit+=baseAlbedo*(sceneLight?min(lightColor,vec3(2.)):vec3(1.))*scatterColor*spread*clamp(skinShape.x,0.,1.)*(1.-bright);
     }
     coverage*=cornerMask;
-    pixel=vec4(lit*coverage,coverage);
+    pixel=vec4(lit*roomTint*coverage,coverage);
 }
