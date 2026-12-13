@@ -1383,7 +1383,7 @@ const WALL_DISTANCE:f32=0.50;
 /// The wall keeps this clearance from the furthest point of the body, metres.
 const WALL_CLEARANCE:f32=0.12;
 /// A quad over the view and the two planes the fragment stage shades, in view space.
-struct Catcher {start:i32,count:i32,wall:[f32;4],floor:[f32;4],unit:[f32;2],span:f32,metre:f32}
+struct Catcher {start:i32,count:i32,wall:[f32;4],floor:[f32;4],unit:[f32;2],span:f32,metre:f32,contacts:[[f32;4];2]}
 pub(super) struct Geometry {
     blush:f32,metre:f32,shadow_direction:Vec3,
     light: Light,
@@ -1399,7 +1399,7 @@ pub(super) struct Geometry {
     nylon_masks:HashMap<usize,Arc<super::nylon::Mask>>,
     catcher:Option<Catcher>,
 }
-const FLOATS_PER_VERTEX:usize=22;
+const FLOATS_PER_VERTEX:usize=24;
 impl Geometry{
     pub fn new(model:&Model,faces:&[Projected],assets:&Assets,view:View,rect:egui::Rect,lighting:crate::profile::LightingSettings)->Self{
         let mut solid=Vec::with_capacity(faces.len());let mut blend=Vec::new();
@@ -1492,7 +1492,6 @@ impl Geometry{
                 let color=f.color.to_srgba_unmultiplied().map(|v|v as f32*(1./255.));
                 let nface=if has_nylon_faces{model.nylon_faces.get(&idx)}else{None};
                 let mat_info=assets.materials.get(m);
-                let is_nylon_mat=mat_info.is_some_and(|mat|mat.nylon);
                 let bias=if tag.is_some_and(|f|f.skin){SKIN_DEPTH_BIAS}else{0.};
                 let rp=face_rotated(idx);
                 for k in 0..3 {
@@ -1501,11 +1500,7 @@ impl Geometry{
                     let base_uv=surface.map_or([0.;2],|s|[s.uv[k].x,s.uv[k].y]);
                     let mut uv5=[[0f32;2];5];
                     for i in 0..5 {
-                        let uv = if i == 0 && nface.is_some() {
-                            nface.unwrap().mask_uv[k]
-                        } else if i == 0 && is_nylon_mat {
-                            Vec2::from(base_uv)
-                        } else if let (Some(t), Some(mat)) = (tag, mat_info) {
+                        let uv = if let (Some(t), Some(mat)) = (tag, mat_info) {
                             let channel = &mat.uv[i];
                             let get = |id| channel.get(id).copied().unwrap_or(Vec2::ZERO);
                             if let Some(blend) = t.blend {
@@ -1519,6 +1514,9 @@ impl Geometry{
                         };
                         uv5[i]=uv.to_array();
                     }
+                    // Mirrored legs can share colour UVs. Their damage chart
+                    // must not replace the authored toon, AO or normal UVs.
+                    let tear_uv=nface.map_or([0.;2],|f| f.mask_uv[k].to_array());
                     let n_arr=normal.to_array();
                     vertices.extend_from_slice(&[
                         (points[k].x-left)*inv_w-1.,
@@ -1532,6 +1530,7 @@ impl Geometry{
                         uv5[2][0],uv5[2][1],
                         uv5[3][0],uv5[3][1],
                         uv5[4][0],uv5[4][1],
+                        tear_uv[0],tear_uv[1],
                     ]);
                 }
             }
@@ -1551,7 +1550,16 @@ impl Geometry{
             } else {
                 plane(away, under + away * wall_distance)
             };
-            Catcher{start,count:6,wall,floor:plane(Vec3::Y,under),unit:[1./span.x,1./span.y],span:span.z,metre}
+            let contacts = [0, 1].map(|i| {
+                let (Some((ankle, toes, leg)), Some(sole)) = (model.feet[i], model.soles[i]) else {
+                    return [0.; 4];
+                };
+                let mut center = ankle.lerp(toes, 0.65);
+                center.y = under.y;
+                let loaded = (1. - (sole - under.y).abs() / (0.04 * leg)).clamp(0., 1.);
+                (rotation * center).extend(0.20 * leg * loaded).to_array()
+            });
+            Catcher{start,count:6,wall,floor:plane(Vec3::Y,under),unit:[1./span.x,1./span.y],span:span.z,metre,contacts}
         });
         let shadow_matrix=if lo.is_finite(){
             let span=(hi-lo)+Vec3::splat(0.04);
@@ -1621,7 +1629,7 @@ impl Renderer{
         let vao=gl.create_vertex_array()?;let buffer=gl.create_buffer()?;
         gl.bind_vertex_array(Some(vao));gl.bind_buffer(glow::ARRAY_BUFFER,Some(buffer));
         let mut offset=0;
-        for (index,size) in [3,3,4,2,4,4,2].into_iter().enumerate(){
+        for (index,size) in [3,3,4,2,4,4,2,2].into_iter().enumerate(){
             gl.enable_vertex_attrib_array(index as u32);gl.vertex_attrib_pointer_f32(index as u32,size,glow::FLOAT,false,(FLOATS_PER_VERTEX*4) as i32,offset);offset+=size*4;
         }
         gl.bind_vertex_array(None);
@@ -1650,7 +1658,7 @@ impl Renderer{
         for (i,name) in ["baseMap","addMap","addMask","shadowMap","shadowMask","alphaMap","alphaMask","aoMap","specMap","specColorMap","normalMap","faceMap","faceMask","casterDepth","detailMap","cameraDepth"].into_iter().enumerate(){
             gl.uniform_1_i32(gl.get_uniform_location(program,name).as_ref(),i as i32);
         }
-        let locations=["cameraPass","casterBias","blush","rimDepth","metre","shadowDirection","shadowHSV","outlineStep","alphaMode","lighting","shadowColor","specColor","surface","outlineColor","emissive","outlineMix","addStyle","maskRange","addTint","alphaTint","capStyle","normalInfo","clipScale","clipOffset","lightDir","lightColor","ambient","sceneLight","shadowPass","shadowMatrix","pointPosition","pointRadiance","pointRange","scatterColor","skinShape","rimColor","rimBaseMix","rimMasked","faceParams","faceReplace","headLight","styleParams","styleShadow","hairDye","shadowTuning","specBaseMix","nylon","nylonMask","nylonOrigin","nylonScale","catcher","catcherStyle","wallPlane","floorPlane","catcherSpan","frameCorner"].into_iter().filter_map(|k|gl.get_uniform_location(program,k).map(|l|(k,l))).collect();
+        let locations=["cameraPass","casterBias","blush","rimDepth","metre","shadowDirection","shadowHSV","outlineStep","alphaMode","lighting","shadowColor","specColor","surface","outlineColor","emissive","outlineMix","addStyle","maskRange","addTint","alphaTint","capStyle","normalInfo","clipScale","clipOffset","lightDir","lightColor","ambient","sceneLight","shadowPass","shadowMatrix","pointPosition","pointRadiance","pointRange","scatterColor","skinShape","rimColor","rimBaseMix","rimMasked","faceParams","faceReplace","headLight","styleParams","styleShadow","hairDye","shadowTuning","specBaseMix","nylon","nylonMask","nylonOrigin","nylonScale","catcher","catcherStyle","wallPlane","floorPlane","catcherSpan","leftContact","rightContact","frameCorner"].into_iter().filter_map(|k|gl.get_uniform_location(program,k).map(|l|(k,l))).collect();
         gl.use_program(None);
         let shadow=Shadow::new(gl)?;
         let camera_depth=Shadow::new(gl)?;
@@ -1821,6 +1829,8 @@ impl Renderer{
                     gl.uniform_4_f32(self.locations.get("catcherStyle"),BACKDROP_SHADE,catcher.metre,catcher.unit[0],catcher.unit[1]);
                     gl.uniform_4_f32_slice(self.locations.get("wallPlane"),&catcher.wall);
                     gl.uniform_4_f32_slice(self.locations.get("floorPlane"),&catcher.floor);
+                    gl.uniform_4_f32_slice(self.locations.get("leftContact"), &catcher.contacts[0]);
+                    gl.uniform_4_f32_slice(self.locations.get("rightContact"), &catcher.contacts[1]);
                     gl.uniform_1_f32(self.locations.get("catcherSpan"),catcher.span);
                     gl.uniform_2_f32(self.locations.get("outlineStep"),0.,0.);
                     gl.active_texture(glow::TEXTURE0+13);

@@ -88,6 +88,13 @@ struct Primitive {
     texture: Option<usize>,
     uv: Vec<Pos2>,
 }
+impl Primitive {
+    fn joint_weights(&self, vi: usize) -> impl Iterator<Item = (u16, f32)> + '_ {
+        std::iter::once(&self.influences[vi])
+            .chain(self.extra_influences.get(vi))
+            .flat_map(|&(j, w)| j.into_iter().zip(w))
+    }
+}
 enum Values {
     Translation(Vec<Vec3>),
     Rotation(Vec<Quat>),
@@ -112,6 +119,7 @@ pub struct Rig {
     pub(super) live_blend: f32,
     /// Smooth blend weight (0..1) for the procedural standing weight-shift layer.
     pub(super) live_weight_shift: f32,
+    pub(super) live_support: f32,
     /// Welcome mini-dance with spin followed by calm neutral
     /// idle sway `(elapsed_sec, weight)`, fading smoothly into OpenANI-1 live motion when ready.
     pub(super) warmup: Option<(f32, f32)>,
@@ -183,6 +191,7 @@ pub struct Rig {
     /// What her eyes follow when nothing holds her attention: a point of the view's space and how
     /// much of her gaze it has, 0..1.
     pub(super) look: Option<(Vec3, f32)>,
+    pub(super) launch_left: Option<bool>,
     /// Live MustardUI body/breast sliders synchronized across Body and all clothing meshes.
     body_sliders: Vec<BodySlider>,
     body_slider_values: std::collections::HashMap<String, f32>,
@@ -2108,8 +2117,11 @@ impl Rig {
                     }
                     let extra_j: Option<Vec<[u16; 4]>> = r.read_joints(1).map(|i| i.into_u16().collect());
                     let extra_w: Option<Vec<[f32; 4]>> = r.read_weights(1).map(|i| i.into_f32().collect());
-                    let has_extra = extra_j.as_ref().is_some_and(|v| v.len() == positions.len())
-                        && extra_w.as_ref().is_some_and(|v| v.len() == positions.len());
+                    let has_extra = match (&extra_j, &extra_w) {
+                        (None, None) => false,
+                        (Some(j), Some(w)) if j.len() == positions.len() && w.len() == positions.len() => true,
+                        _ => return Err("JOINTS_1 и WEIGHTS_1 должны покрывать все вершины".into()),
+                    };
                     let n_joints = skins[s].joints.len();
                     for (vi, (mut j, mut w)) in joints.zip(weights).enumerate() {
                         if w.iter().any(|a| !a.is_finite() || *a < 0.)
@@ -2126,6 +2138,7 @@ impl Rig {
                                 return Err("Некорректные веса или joint (set 1)".into());
                             }
                             let sum = w.iter().sum::<f32>() + w1.iter().sum::<f32>();
+                            if !sum.is_finite() { return Err("Переполнение суммы весов".into()); }
                             if sum <= 0. {
                                 j = [0; 4];
                                 w = [1., 0., 0., 0.];
@@ -2138,6 +2151,7 @@ impl Rig {
                             extra_influences.push((j1, w1));
                         } else {
                             let sum = w.iter().sum::<f32>();
+                            if !sum.is_finite() { return Err("Переполнение суммы весов".into()); }
                             if sum <= 0. {
                                 j = [0; 4];
                                 w = [1., 0., 0., 0.];
@@ -2375,6 +2389,8 @@ impl Rig {
                         gltf::Semantic::Positions,
                         gltf::Semantic::Joints(0),
                         gltf::Semantic::Weights(0),
+                        gltf::Semantic::Joints(1),
+                        gltf::Semantic::Weights(1),
                     ]
                     .map(|s| p.get(&s).map(|a| a.index())),
                     p.morph_targets()
@@ -3118,7 +3134,7 @@ impl Rig {
                     })
                     .collect();
                 if !leg_slots.is_empty()
-                    && part.influences.iter().any(|(j, w)| {
+                    && part.influences.iter().chain(&part.extra_influences).any(|(j, w)| {
                         j.iter()
                             .zip(w)
                             .any(|(slot, &wt)| wt > 0.2 && leg_slots.contains(slot))
@@ -3133,6 +3149,7 @@ impl Rig {
             live_pose:None,
             live_blend: 1.0,
             live_weight_shift: 0.0,
+            live_support: 0.0,
             warmup: None,
             to_tpose: Default::default(),
             rest_rotations:vec![],
@@ -3190,6 +3207,7 @@ impl Rig {
             hide_shadow: false,
             dance_index: None,
             look: None,
+            launch_left: None,
             body_sliders,
             body_slider_values,
         };
@@ -3232,7 +3250,7 @@ impl Rig {
             rig.bones.get(toe).or_else(|| rig.bones.get(foot))
                 .map_or(Vec3::ZERO, |&i| rig.scaled(neutral_pre[i].w_axis.truncate()) * 0.45)
         });
-        rig.ground_y = if lo.y.abs() >= 0.005 { lo.y } else { 0. };
+        rig.ground_y = model.soles.into_iter().flatten().reduce(f32::min).unwrap_or(lo.y);
         rig.humanoid = rig.as_humanoid();
         if let Some(a)=rig.fragments.as_mut().and_then(Arc::get_mut){
             a.normalize_light(rig.basis,rig.center,rig.scale);
@@ -3269,8 +3287,8 @@ impl Rig {
                 let Some(s) = part.skin else { return false };
                 let skin = &rig.skins[s];
                 let mut hits = 0;
-                for &(j, w) in &part.influences {
-                    if j.into_iter().zip(w).any(|(slot, wt)| {
+                for vi in 0..part.influences.len() {
+                    if part.joint_weights(vi).any(|(slot, wt)| {
                         wt > 0.
                             && skin.joints.get(slot as usize).is_some_and(|&joint| {
                                 Some(joint) == proximal || targets.contains(&joint)
@@ -3380,7 +3398,7 @@ impl Rig {
             for part in &rig.parts {
                 if let Some(s) = part.skin {
                     let skin = &rig.skins[s];
-                    for &(joints, weights) in &part.influences {
+                    for &(joints, weights) in part.influences.iter().chain(&part.extra_influences) {
                         for (slot, wt) in joints.into_iter().zip(weights) {
                             if wt > 1e-4 {
                                 if let Some(&joint) = skin.joints.get(slot as usize) {
@@ -3510,8 +3528,7 @@ impl Rig {
                 let Some(s) = part.skin else { continue };
                 let skin = &rig.skins[s];
                 for vi in 0..part.positions.len() {
-                    let (j, w) = part.influences[vi];
-                    for (slot, wt) in j.into_iter().zip(w) {
+                    for (slot, wt) in part.joint_weights(vi) {
                         if wt > 0.15 {
                             if let Some(&joint) = skin.joints.get(slot as usize) {
                                 if !humanoid.contains(&joint) {
@@ -3747,13 +3764,12 @@ impl Rig {
                                     })
                                     .collect();
                                 for vi in 0..part.positions.len() {
-                                    let (j, w) = part.influences[vi];
-                                    let bw: f32 = j.iter().zip(w).filter(|(sl, _)| body_slots.contains(sl)).map(|(_, wt)| wt).sum();
+                                    let bw: f32 = part.joint_weights(vi).filter(|(sl, _)| body_slots.contains(sl)).map(|(_, wt)| wt).sum();
                                     if bw <= 0.30 {
                                         continue;
                                     }
                                     if !skirt_slots.is_empty() {
-                                        let sw: f32 = j.iter().zip(w).filter(|(sl, _)| skirt_slots.contains(sl)).map(|(_, wt)| wt).sum();
+                                        let sw: f32 = part.joint_weights(vi).filter(|(sl, _)| skirt_slots.contains(sl)).map(|(_, wt)| wt).sum();
                                         if sw > 0.15 {
                                             continue;
                                         }
@@ -3852,13 +3868,12 @@ impl Rig {
                         })
                         .collect();
                     for vi in 0..part.positions.len() {
-                        let (j, w) = part.influences[vi];
-                        let lw: f32 = j.iter().zip(w).filter(|(sl, _)| leg_slots.contains(sl)).map(|(_, wt)| wt).sum();
+                        let lw: f32 = part.joint_weights(vi).filter(|(sl, _)| leg_slots.contains(sl)).map(|(_, wt)| wt).sum();
                         if lw <= 0.4 {
                             continue;
                         }
                         if !skirt_slots.is_empty() {
-                            let sw: f32 = j.iter().zip(w).filter(|(sl, _)| skirt_slots.contains(sl)).map(|(_, wt)| wt).sum();
+                            let sw: f32 = part.joint_weights(vi).filter(|(sl, _)| skirt_slots.contains(sl)).map(|(_, wt)| wt).sum();
                             if sw > 0.15 {
                                 continue;
                             }
@@ -4025,8 +4040,7 @@ impl Rig {
                             continue;
                         }
                         for vi in 0..part.positions.len() {
-                            let (js, ws) = part.influences[vi];
-                            let bw: f32 = js.iter().zip(ws).filter(|(sl, _)| body_slots.contains(sl)).map(|(_, wt)| wt).sum();
+                            let bw: f32 = part.joint_weights(vi).filter(|(sl, _)| body_slots.contains(sl)).map(|(_, wt)| wt).sum();
                             if bw <= 0.30 {
                                 continue;
                             }
@@ -4133,14 +4147,10 @@ impl Rig {
                     && !lower_chain_nodes.is_empty()
                     && part.skin.is_some_and(|s| {
                         let joints = &rig.skins[s].joints;
-                        part.influences
-                            .iter()
-                            .enumerate()
-                            .filter(|&(vi, primary)| {
-                                std::iter::once(primary)
-                                    .chain(part.extra_influences.get(vi))
-                                    .flat_map(|(js, ws)| js.iter().zip(ws.iter().copied()))
-                                    .filter(|&(slot, _)| lower_chain_nodes.contains(&joints[*slot as usize]))
+                        (0..part.influences.len())
+                            .filter(|&vi| {
+                                part.joint_weights(vi)
+                                    .filter(|&(slot, _)| lower_chain_nodes.contains(&joints[slot as usize]))
                                     .map(|(_, weight)| weight)
                                     .sum::<f32>() > 0.2
                             })
@@ -4159,7 +4169,7 @@ impl Rig {
                     let rest = part.positions.iter().map(|&p| (rig.basis.transform_point3(p) - rig.center) * rig.scale)
                         .collect::<Vec<_>>();
                     let normals = part.normals.iter().map(|&n| rig.basis.transform_vector3(n)).collect::<Vec<_>>();
-                    part.nylon = super::nylon::Mesh::bind(&rest, &normals, &part.influences, &part.uv,
+                    part.nylon = super::nylon::Mesh::bind(&rest, &normals, &part.influences, &part.extra_influences, &part.uv,
                         &part.indices, rig.scale, size, feet);
                 }
             } else if !has_authored_skirt && !vrm_spring.skirt_nodes.is_empty() {
@@ -4197,10 +4207,7 @@ impl Rig {
                             if !used[vi] {
                                 continue;
                             }
-                            let (j, w) = part.influences[vi];
-                            let sw: f32 = j
-                                .iter()
-                                .zip(w)
+                            let sw: f32 = part.joint_weights(vi)
                                 .filter(|(slot, _)| skirt_slots.contains(slot))
                                 .map(|(_, wt)| wt)
                                 .sum();
@@ -4290,10 +4297,8 @@ impl Rig {
                                 .zip(&model.faces[face_start..face_end])
                                 .filter(|(tri, _)| {
                                     tri.iter().any(|&vi| {
-                                        let (j, w) = part.influences[vi as usize];
-                                        j.iter()
-                                            .zip(w)
-                                            .any(|(slot, wt)| wt > 0.25 && skirt_slots.contains(slot))
+                                        part.joint_weights(vi as usize)
+                                            .any(|(slot, wt)| wt > 0.25 && skirt_slots.contains(&slot))
                                     })
                                 })
                                 .map(|(_, f)| *f)
@@ -4392,8 +4397,8 @@ impl Rig {
                 let Some(skin) = part.skin else { continue; };
                 if part.tags.role != Role::Garment { continue; }
                 let joints = &rig.skins[skin].joints;
-                let mobility: Vec<f32> = part.influences.iter().map(|(js, ws)| js.iter().zip(ws)
-                    .filter(|(j, _)| panel_nodes.contains(&joints[**j as usize])).map(|(_, w)| w).sum()).collect();
+                let mobility: Vec<f32> = (0..part.influences.len()).map(|vi| part.joint_weights(vi)
+                    .filter(|(j, _)| panel_nodes.contains(&joints[*j as usize])).map(|(_, w)| w).sum()).collect();
                 if mobility.iter().any(|&w| w > 0.) {
                     let points = rig.posed_part(part, &rig.weights, &palettes, &neutral).0;
                     if let Some(panel) = garment_fit::PanelEdges::bind(&points, &part.indices, &mobility, rig.scale) {
@@ -4585,15 +4590,16 @@ impl Rig {
                 Some(
                     part.normals
                         .iter()
-                        .zip(&part.influences)
-                        .map(|(&nrm, &(j, w))| {
+                        .enumerate()
+                        .map(|(vi, &nrm)| {
+                            let (j, w) = part.influences[vi];
                             if w[0] == 1.0 {
                                 return (nmats[j[0] as usize] * nrm).normalize_or_zero();
                             }
                             let mut m = glam::Mat3::ZERO;
-                            for k in 0..4 {
-                                if w[k] > 0.0 {
-                                    m += mats[j[k] as usize] * w[k];
+                            for (slot, weight) in part.joint_weights(vi) {
+                                if weight > 0.0 {
+                                    m += mats[slot as usize] * weight;
                                 }
                             }
                             (inverse_normal(m) * nrm).normalize_or_zero()
@@ -5135,7 +5141,8 @@ impl Rig {
     }
     fn back_pose(&self, local: &mut [Trs], world: &mut Vec<Mat4>, state: &Companion, turn: &back_turn::Frame) {
         let blend = state.back_stance();
-        if blend <= 0. && !turn.active() && turn.attention == 0. {
+        let recoil = state.back_recoil();
+        if blend <= 0. && recoil<=0. && !turn.active() && turn.attention == 0. {
             return;
         }
         let (Some(body), Some(&hips)) = (self.body(world), self.bones.get("hips")) else {
@@ -5153,7 +5160,6 @@ impl Rig {
         ));
         let toe_rotations = toe_nodes.map(|node| node.map(|n| hands::rotation(world[n])));
         let marks = turn.marks(self.unscaled(self.turn_pivot(state)), toes);
-        let recoil = state.back_recoil();
         let targets = [0, 1].map(|i| turn.foot(i, body, feet[i].w_axis.truncate(), toes[i], marks[i]));
         let mut shift = body.shift(blend, recoil) + turn.shift(body, toes, marks);
         if turn.active() {
@@ -5170,13 +5176,13 @@ impl Rig {
         local[hips].t += parent.inverse().transform_vector3(shift);
         self.world_into(local, world);
         turn.upper_body(self, local, world, body);
-        if blend <= 0. && !turn.active() {
+        if blend <= 0. && recoil<=0. && !turn.active() {
             return;
         }
         for (bone, pitch) in [
-            ("hips", 0.061 * blend + 0.027 * recoil),
-            ("spine", 0.045 * blend),
-            ("neck", -0.045 * blend - 0.026 * recoil),
+            ("hips", 0.061 * blend + 0.059 * recoil),
+            ("spine", 0.045 * blend - 0.047 * recoil),
+            ("neck", -0.045 * blend - 0.056 * recoil),
         ] {
             if let Some(&i) = self.bones.get(bone).filter(|_| pitch != 0.) {
                 hands::world_delta(self, local, world, i, body.pitch(pitch));
@@ -5205,7 +5211,7 @@ impl Rig {
             let ankle = chain[2];
             let delta = foot_rotation * hands::rotation(planted) * hands::rotation(world[ankle]).inverse();
             hands::world_delta(self, local, world, ankle, delta);
-            let weight = turn.plant.max(blend);
+            let weight = turn.plant.max(blend).max((recoil*5.).min(1.));
             if weight < 1. {
                 for (i, start) in chain.into_iter().zip(rest) {
                     local[i].r = start.slerp(local[i].r, weight).normalize();
@@ -5315,13 +5321,12 @@ impl Rig {
                         }
                         let point = if let Some(skin) = p.skin {
                             let skin = &self.skins[skin];
-                            let (j, w) = p.influences[i];
-                            (0..4)
-                                .map(|k| {
-                                    let idx = j[k] as usize;
+                            p.joint_weights(i)
+                                .map(|(slot, weight)| {
+                                    let idx = slot as usize;
                                     (world[skin.joints[idx]] * skin.inverse[idx])
                                         .transform_point3(vertex)
-                                        * w[k]
+                                        * weight
                                 })
                                 .sum()
                         } else {
@@ -5778,10 +5783,11 @@ impl Rig {
                 && state.back_stance() <= 0.01 && !turn.active() && turn.attention == 0.
         });
         let mut world = self.world(&local);
-        let garment = (self.bound && self.standing && motion.is_none() && clip.is_none())
+        let garment = (self.bound && (self.standing || live.is_some())
+            && motion.is_none() && clip.is_none())
             .then(|| self.garment(state));
         let body_mix = live_mix * (1. - turn.turning);
-        if let Some(bands) = &garment {
+        if let Some(bands) = garment.as_ref().filter(|_| self.bound && self.standing) {
             let stand_live = live.filter(|_| body_mix >= 0.999 && warmup_active.is_none());
             self.stand_arms(&mut local, &mut world, bands, stand_live);
         }
@@ -5803,15 +5809,17 @@ impl Rig {
                 self.apply_live(pose, &mut local);
             }
             world = self.world(&local);
-            if self.live_weight_shift > 1e-4
+            if (self.live_weight_shift > 1e-4 || self.live_support.abs() > 1e-4)
                 && state.activity() == Activity::Idle
                 && !turn.active()
                 && reach.is_none()
+                && state.contact.is_none() && state.avatar_swap_time.is_none()
+                && !grab.as_deref().is_some_and(|g| g.active())
                 && warmup_active.is_none()
                 && task_frame.is_none()
             {
                 let ws = self.live_weight_shift * body_mix;
-                self.weight_shift(&mut local, &mut world, state.now() as f32 * 0.001, ws);
+                self.weight_shift(&mut local, &mut world, state.now() as f32 * 0.001, ws, self.live_support * body_mix);
             }
             if !pose.face.is_empty() && live_mix > 1e-3 {
                 let gaze_override = self
@@ -5946,8 +5954,14 @@ impl Rig {
                     turn.apply_live_sway(self, &mut local, &mut world, pose, live_mix);
                 }
             }
-            if let Some(bands) = garment.as_ref().filter(|_| warmup_active.is_none() && (turn.turning >= 1. || live.is_none_or(|p| p.standing_arms))) {
-                self.clear_arms(&mut local, &mut world, bands);
+            // Both absolute and standing-relative rotations need clearance before contact IK.
+            if let Some(mut bands) = garment.filter(|_| warmup_active.is_none()
+                && !matches!(state.activity(), Activity::Lift(_))
+                && !live.is_some_and(|pose| pose.hem_contact)) {
+                if let Some(simulation) = skirt.as_deref().filter(|_| live.is_some() && !turn.active()) {
+                    self.include_skirt_motion(&mut bands, &world, state, simulation);
+                }
+                self.clear_arms(&mut local, &mut world, &bands);
             }
             let authored = world.clone();
             let foot_grab = state.foot_grip.zip(reach)
@@ -6230,7 +6244,7 @@ impl Rig {
             && reach.is_none() && state.contact.is_none() && !grab.as_deref().is_some_and(|g| g.active())
         {
             match task_frame {
-                Some(task_anim::TaskFrame::Launch(time, variant)) => {
+                Some(task_anim::TaskFrame::Launch(time, variant)) if state.avatar_swap_time.is_none() => {
                     launch_window = task_anim::apply_pose(self, &mut local, &mut world, &mut weights, time, variant);
                 }
                 Some(task_anim::TaskFrame::Notebook(t)) if motion.is_none() && clip.is_none()
@@ -6362,6 +6376,7 @@ impl Rig {
                 } else {
                     (1. - limb_w).clamp(0., 1.) * (1. - 0.55 * carry).clamp(0., 1.)
                         * (1. - notebook.as_ref().map_or(0., |n| n.attention))
+                        * (1. - launch_window.as_ref().map_or(0., |w| w.attention))
                         * (1. - turn.attention.max(turn.lead.abs()))
                 };
                 let (look_yaw, look_pitch) = self.look
@@ -6445,7 +6460,7 @@ impl Rig {
             }
         }
         if let Some(time) = state.avatar_swap_time {
-            self.outgoing_avatar_pose(&mut local, &mut world, time);
+            self.curtain_pose(&mut local, &mut world, time);
         }
         if !self.correctives.is_empty() || !self.twists.is_empty() {
             // The limbs wind along their length first; the corrective bones then shape the joints.
@@ -6626,7 +6641,7 @@ impl Rig {
             Some((hips_p, bottom_y, neck_y, span, half_w, half_d))
         });
         let seat = state.pose == crate::Pose::Back
-            && state.turn_fraction() > 0.55
+            && state.turn_fraction() > 0.75
             && motion.is_none()
             && clip.is_none()
             && state.activity() != Activity::Dance;
@@ -7158,6 +7173,17 @@ impl Rig {
                         let [r,g,b,a]=color.to_srgba_unmultiplied();
                         face_color=Color32::from_rgba_unmultiplied(r,g,b,(u16::from(a)*u16::from(cover)/255) as u8);
                     }
+                    // Measure only rendered foot triangles, including rigid boot attachments.
+                    if let Some(foot @ (Target::LeftFoot | Target::RightFoot)) = target {
+                        let side = usize::from(foot == Target::RightFoot);
+                        if let Some((ankle, _, length)) = model.feet[side] {
+                            for p in vertices {
+                                if p.y <= ankle.y && p.distance_squared(ankle) <= (0.50 * length).powi(2) {
+                                    model.soles[side] = Some(model.soles[side].map_or(p.y, |y| y.min(p.y)));
+                                }
+                            }
+                        }
+                    }
                     if let Some(mask_uv) = mask_uv {
                         model.nylon_faces.insert(model.faces.len(),super::nylon::Face {part:part_index,source:fi,bary,mask_uv});
                     }
@@ -7234,7 +7260,15 @@ impl Rig {
                             _ => true,
                         }
                     });
-                    let target = cloth_below_waist.or_else(|| {
+                    // A garment can cover the seat. Keep the hanging hem
+                    // grabbable below that region and don't hit through hair.
+                    let back_tap = seat && !matches!(part.tags.role, Role::Hair)
+                        && !target.is_some_and(|t| t.is_limb() || t==Target::Head)
+                        && anatomy.is_some_and(|body| {
+                            let p=(vertices[0]+vertices[1]+vertices[2])/(3.*self.scale)+self.center;
+                            body.seat(p)
+                        });
+                    let target = back_tap.then_some(Target::Backside).or(cloth_below_waist).or_else(|| {
                         if let Some(t) = target {
                             if t != Target::Torso {
                                 if matches!(t, Target::Breast { .. }) && !permits_breast {
@@ -7246,7 +7280,6 @@ impl Rig {
                         if matches!(part.tags.role, Role::Hair | Role::Stockings) { return None; }
                         let Some(body) = anatomy else { return target; };
                         let p = (points[a] + points[b] + points[c]) / (3. * self.scale) + self.center;
-                        if seat && body.seat(p) { return Some(Target::Backside); }
                         if permits_breast {
                             if let (Some(center), Some((_, _, _, span, half_w, _))) = (chest, torso_box) {
                                 let d = p - center;
@@ -7305,6 +7338,18 @@ impl Rig {
             remaining[part.vertex_group] -= 1;
             if remaining[part.vertex_group] == 0 {
                 groups[part.vertex_group] = None;
+            }
+        }
+        // Fit the invisible receiver to the supporting shoe only in a grounded stance.
+        // Authored motion and airborne grabs keep the fixed rest floor.
+        if motion.is_none() && clip.is_none() && act.is_none() && self.knock_time.is_none()
+            && state.activity() == Activity::Idle && state.torso_hold <= 0.
+            && !grab.as_deref().is_some_and(|g| g.active())
+        {
+            if let (Some((_, floor)), Some(sole)) = (&mut model.ground, model.soles.into_iter().flatten().reduce(f32::min)) {
+                if (sole - *floor).abs() <= 0.04 * model.metre {
+                    *floor = sole;
+                }
             }
         }
         if state.censor() {

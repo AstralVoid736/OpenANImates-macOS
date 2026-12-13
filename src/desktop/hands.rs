@@ -73,15 +73,28 @@ pub(super) struct Hand {
     radius: f32,
 }
 impl Hand {
-    pub(super) fn point(&self, local: &mut [Trs], weight: f32, tap: f32) {
+    pub(super) fn grip_edge(&self, rig: &Rig, local: &mut [Trs], weight: f32) {
         for digit in &self.digits {
-            let curl = match digit.name {
-                "Index" => 0.24 * (1. - tap),
-                "Thumb" => 0.18,
-                _ => 0.82,
+            let angles = if digit.name == "Thumb" { [0.29, 0.44, 0.26] } else { [0.70, 1.05, 0.48] };
+            for ((&i, &axis), angle) in digit.joints.iter().zip(&digit.axis).zip(angles) {
+                let closed = rig.rest[i].r * Quat::from_axis_angle(axis, angle);
+                local[i].r = local[i].r.slerp(closed, weight);
+            }
+        }
+    }
+
+    pub(super) fn point(&self, rig: &Rig, local: &mut [Trs], weight: f32, tap: f32, press: f32) {
+        for digit in &self.digits {
+            let angles = match digit.name {
+                "Index" => [0.20 * (1. - tap), 0.25 * (1. - tap) + 0.09 * press, 0.05 * press],
+                "Thumb" => [0.16, 0.24, 0.12],
+                "Middle" => [0.53, 0.81, 0.39],
+                "Ring" => [0.63, 0.92, 0.46],
+                _ => [0.70, 0.97, 0.51],
             };
-            for (&i, &axis) in digit.joints.iter().zip(&digit.axis) {
-                local[i].r *= Quat::from_axis_angle(axis, weight * curl);
+            for ((&i, &axis), angle) in digit.joints.iter().zip(&digit.axis).zip(angles) {
+                let target = rig.rest[i].r * Quat::from_axis_angle(axis, angle);
+                local[i].r = local[i].r.slerp(target, weight);
             }
         }
     }
@@ -202,20 +215,19 @@ impl Hand {
             };
             for &vi in &part.indices {
                 let i = vi as usize;
-                let (j, w) = part.influences[i];
-                let Some(k) = (0..4)
-                    .find(|&k| w[k] >= 0.55 && distal.contains_key(&skin.joints[j[k] as usize]))
+                let Some((slot, _)) = part.joint_weights(i)
+                    .find(|&(slot, w)| w >= 0.55 && distal.contains_key(&skin.joints[slot as usize]))
                 else {
                     continue;
                 };
-                let f = distal[&skin.joints[j[k] as usize]];
+                let f = distal[&skin.joints[slot as usize]];
                 let digit = &mut digits[f];
-                let p = (0..4)
-                    .map(|k| {
-                        let b = j[k] as usize;
+                let p = part.joint_weights(i)
+                    .map(|(slot, weight)| {
+                        let b = slot as usize;
                         (world[skin.joints[b]] * skin.inverse[b])
                             .transform_point3(part.positions[i])
-                            * w[k]
+                            * weight
                     })
                     .sum::<Vec3>();
                 let end = pos(digit.joints[2]);
@@ -568,11 +580,10 @@ impl Hand {
                         v += delta[i] * w;
                     }
                 }
-                let (j, w) = p.influences[i];
                 (
-                    (0..4)
-                        .map(|k| {
-                            palettes[p.skin.unwrap()][j[k] as usize].transform_point3(v) * w[k]
+                    p.joint_weights(i)
+                        .map(|(slot, weight)| {
+                            palettes[p.skin.unwrap()][slot as usize].transform_point3(v) * weight
                         })
                         .sum(),
                     "skinned_vertex",

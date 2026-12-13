@@ -104,6 +104,10 @@ pub struct Pose {
     #[serde(default)]
     pub standing_arms: bool,
     #[serde(default)]
+    pub hem_contact: bool,
+    #[serde(default)]
+    pub support: f32,
+    #[serde(default)]
     pub face: BTreeMap<String, f32>,
 }
 #[cfg(feature = "ui")]
@@ -145,6 +149,9 @@ impl Pose {
         if pose.kind != "pose" || pose.time_ms != expected || pose.rotations.len() > 55 {
             return Err("OpenANI-1: неверный тип, время или число костей кадра".into());
         }
+        if !(-1.0..=1.0).contains(&pose.support) {
+            return Err("OpenANI-1: неверный перенос веса".into());
+        }
         for (name, q) in &mut pose.rotations {
             let norm = q.iter().map(|x| x * x).sum::<f32>().sqrt();
             if !supported(name) || !(0.99..=1.01).contains(&norm) {
@@ -185,7 +192,7 @@ pub(crate) mod producer {
     pub enum CommandMsg {
         Speech { start_ms: u64, wav_path: PathBuf },
         ClearSpeech,
-        Gesture { name: String, start_ms: u64, duration_sec: f32 },
+        Gesture { name: String, start_ms: u64, duration_sec: f32, vary: bool },
     }
 
     pub fn context(s: &Companion, held: Option<Target>) -> Value {
@@ -274,11 +281,12 @@ pub(crate) mod producer {
         pub fn clear_speech(&self) {
             let _ = self.commands.send(CommandMsg::ClearSpeech);
         }
-        pub fn send_gesture(&self, name: String, start_ms: u64, duration_sec: f32) {
+        pub fn send_gesture(&self, name: String, start_ms: u64, duration_sec: f32, vary: bool) {
             let _ = self.commands.send(CommandMsg::Gesture {
                 name,
                 start_ms,
                 duration_sec,
+                vary,
             });
         }
         pub fn status(&self) -> Status {
@@ -381,6 +389,8 @@ pub(crate) mod producer {
             if let Some(w) = wake {
                 w();
             }
+            let mut last_wave: Option<String> = None;
+            let mut last_heart: Option<String> = None;
             while rx.changed().await.is_ok() {
                 while let Ok(msg) = cmd_rx.try_recv() {
                     let wire = match msg {
@@ -398,14 +408,33 @@ pub(crate) mod producer {
                             json!({"type":"speech_clear"})
                         }
                         CommandMsg::Gesture {
-                            name,
+                            mut name,
                             start_ms,
                             duration_sec,
+                            vary,
                         } => {
+                            let family: &[&str] = match name.as_str() {
+                                "wave" if vary => &["wave", "wave-left", "wave-high", "wave-both"],
+                                "heart" if vary => &["heart", "heart-cheek", "heart-send"],
+                                _ => &[],
+                            };
+                            let last = if name.starts_with("wave") { &mut last_wave } else { &mut last_heart };
+                            if !family.is_empty() && !known_gestures.is_empty() {
+                                let start = family.iter().position(|&s| Some(s) == last.as_deref())
+                                    .map_or(0, |i| i + 1);
+                                if let Some(&next) = family.iter().cycle().skip(start).take(family.len())
+                                    .find(|&&s| known_gestures.iter().any(|g| g == s))
+                                {
+                                    name = next.to_owned();
+                                }
+                            }
                             if !known_gestures.is_empty()
                                 && !known_gestures.iter().any(|g| g == &name)
                             {
                                 continue;
+                            }
+                            if name.starts_with("wave") || name.starts_with("heart") {
+                                *last = Some(name.clone());
                             }
                             json!({
                                 "type": "gesture",
@@ -419,6 +448,11 @@ pub(crate) mod producer {
                 }
                 let request = rx.borrow_and_update().clone();
                 if let Some((time, mut state)) = request {
+                    if ready["motion_context"].as_bool() != Some(true) {
+                        if let Some(fields) = state.as_object_mut() {
+                            fields.remove("motion_preset");
+                        }
+                    }
                     if ready["garment_profile"].as_bool() != Some(true) {
                         if let Some(fields) = state.as_object_mut() {
                             fields.remove("garment");

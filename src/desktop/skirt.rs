@@ -2713,6 +2713,12 @@ impl Simulation {
         self.physics.enabled && self.physics.mode == crate::profile::PhysicsMode::Author
     }
 
+    pub(super) fn skirt_points(&self, id: usize) -> &[Vec3] {
+        self.cloths.get(&id)
+            .filter(|cloth| self.now.saturating_sub(cloth.surface_ms) <= 100)
+            .map_or(&[], |cloth| cloth.shown_nodes.as_slice())
+    }
+
     pub fn physics(&self) -> crate::profile::PhysicsSettings {
         self.physics
     }

@@ -709,7 +709,7 @@ struct App {
     #[cfg(all(feature="desktop",not(target_os="android")))]
     live:Option<crate::openani::producer::Session>,
     #[cfg(all(feature = "desktop", not(target_os = "android")))]
-    live_pending_gesture: Option<(String, f32)>,
+    live_pending_gesture: Option<(&'static str, bool)>,
     #[cfg(all(feature = "desktop", not(target_os = "android")))]
     live_start_pending: bool,
     #[cfg(all(feature = "desktop", not(target_os = "android")))]
@@ -1008,7 +1008,7 @@ const LOOK_DEPTH: f32 = 0.65;
 /// Matches LinuxKnock.cs (`Starts`, `Arrives`, `Leaves`, `Impacts`).
 const KNOCK: (f32, f32, f32) = (0.2, 1.567, 4.833);
 const KNOCK_FALLBACK_DURATION: f32 = rig::intro::KNOCK_DURATION;
-const KNOCK_FALLBACK_IMPACTS: &[f32] = &[2.033, 2.2, 2.7, 2.867, 3.833, 4.0, 4.167];
+const KNOCK_FALLBACK_IMPACTS: &[f32] = &rig::intro::IMPACTS;
 /// Close-up distance ratio (`CloseDistance = 1.75m` vs base `~4.025m`), and `LookHeight = 0.47m` above hips.
 const KNOCK_VIEW: (f32, f32) = (2.3, 0.47);
 const KNOCK_CLOSE_DISTANCE: f32 = 1.75;
@@ -1387,8 +1387,8 @@ impl App {
             self.load_asset_if(ctx,path.as_deref(),false,live)?;
             self.state=next;
             #[cfg(all(feature = "desktop", not(target_os = "android")))]
-            if let Some(g) = requested_gesture {
-                self.live_pending_gesture = Some((g.to_owned(), 4.2));
+            if let Some(gesture) = requested_gesture {
+                self.live_pending_gesture = Some(gesture);
             }
             ctx.request_repaint();
             Ok(())
@@ -2153,16 +2153,20 @@ impl App {
         if name != "knock" {
             return 0.;
         }
-        let duration = match &self.mesh {
-            Some(Resource::Animated(rig)) => rig.acts.get(name).map_or(KNOCK_FALLBACK_DURATION, |a| a.seconds()),
-            _ => KNOCK_FALLBACK_DURATION,
+        let authored = match &self.mesh {
+            Some(Resource::Animated(rig)) => rig.acts.get(name),
+            _ => None,
         };
+        let (arrive, leave, duration) = authored.map_or(
+            (rig::intro::ARRIVE, rig::intro::LEAVE, KNOCK_FALLBACK_DURATION),
+            |act| (KNOCK.1, KNOCK.2, act.seconds()),
+        );
         let time = self.state.now().saturating_sub(*started) as f32 / 1000.;
         let ease = |t: f32| {
             let t = t.clamp(0., 1.);
             t * t * (3. - 2. * t)
         };
-        ease((time - KNOCK.0) / (KNOCK.1 - KNOCK.0)) * (1. - ease((time - KNOCK.2) / (duration - 0.3 - KNOCK.2).max(0.01)))
+        ease((time - KNOCK.0) / (arrive - KNOCK.0)) * (1. - ease((time - leave) / (duration - 0.3 - leave).max(0.01)))
     }
 
     fn end_performance(&mut self) {
@@ -2186,8 +2190,7 @@ impl App {
         }
     }
 
-    fn desktop_impact(&mut self, index: usize) {
-        let strength = if index < 4 { 0.55 } else { 0.8 };
+    fn desktop_impact(&mut self, index: usize, strength: f32) {
         self.signal_desktop("knock", strength);
         self.shaken = true;
         #[cfg(feature = "desktop")]
@@ -2275,16 +2278,15 @@ impl App {
             Some(Resource::Animated(rig)) => rig.acts.get(&name),
             _ => None,
         };
-        // Match LinuxKnock.cs full 7-impact walk-up/knock/walk-back sequence even on models
-        // without an authored `clips/knock.json`.
+        let universal = act.is_none();
         let (duration, impacts): (f32, &[f32]) = match act {
             Some(act) => (act.seconds(), &act.impacts),
             None if name == "knock" => (KNOCK_FALLBACK_DURATION, KNOCK_FALLBACK_IMPACTS),
             None => { self.end_performance(); return; }
         };
         if time >= duration { self.end_performance(); return; }
-        // Match LinuxKnock.cs: pop the anime anger emotion again right before the 3 harder knocks.
-        if name == "knock" && !self.knock_angry_triggered && impacts.len() > 4 && time >= impacts[4] - 0.5 {
+        let hard = if universal { 2 } else { 4 };
+        if name == "knock" && !self.knock_angry_triggered && impacts.len() > hard && time >= impacts[hard] - 0.5 {
             self.knock_angry_triggered = true;
             let _ = self.state.act(Action::React(crate::Reaction::Irritated));
         }
@@ -2292,10 +2294,13 @@ impl App {
         if crossed > 0 {
             landed += crossed;
             if time - impacts[landed - 1] < 0.25 {
-                self.desktop_impact(landed - 1);
+                let strength = if universal { rig::intro::POWER[landed - 1] }
+                    else if landed <= hard { 0.55 } else { 0.8 };
+                self.desktop_impact(landed - 1, strength);
             }
         }
-        if name == "knock" && self.shaken && time >= KNOCK.2 {
+        let leave = if universal { rig::intro::LEAVE } else { KNOCK.2 };
+        if name == "knock" && self.shaken && time >= leave {
             self.shaken = false;
             self.signal_desktop("restore", 0.);
         }
@@ -5529,7 +5534,22 @@ impl eframe::App for App {
                 if self.look.1 > 0. && self.look.1 < 1. {
                     ctx.request_repaint();
                 }
+                let task_snapshot = crate::agent_task::hub().snapshot();
                 if let Some(Resource::Animated(r)) = &mut self.mesh {
+                    if let Some(t) = rig::task_anim::launch_time(&task_snapshot) {
+                        if r.launch_left.is_none() || t < 0.04 {
+                            let x = view.center.x + (view.rot() * r.scaled(r.middle())).x * view.scale;
+                            let left = x - rect.left();
+                            let right = rect.right() - x;
+                            r.launch_left = Some(if left.min(right) < 0.90 * view.scale && (left - right).abs() > 0.08 * view.scale {
+                                (right > left) == ((view.rot() * Vec3::X).x >= 0.)
+                            } else {
+                                task_snapshot.launch_variant % 2 == 0
+                            });
+                        }
+                    } else {
+                        r.launch_left = None;
+                    }
                     r.speech = speech;
                     r.look = (self.look.1 > 0.).then_some(self.look);
                     r.hide_shadow = close > 0.;
@@ -5758,7 +5778,6 @@ impl eframe::App for App {
                         scene::paint_hammer(ui.painter(), p, self.state.effect());
                     }
                 }
-                let task_snapshot = crate::agent_task::hub().snapshot();
                 emotions::paint(ui.painter(), &self.state, head_anchor, ctx.input(|i| i.time));
                 if !self.frame.grab_active() {
                     if let Some((cue, point, metre)) = launch_anchor {
@@ -5813,6 +5832,13 @@ impl eframe::App for App {
                                 ctx.request_repaint();
                             }
                             (_, Some(Some(Target::Breast { .. } | Target::Torso))) => {}
+                            (_, Some(Some(Target::Backside))) => {
+                                if !self.state.hammer && self.state.turn_fraction()>0.75
+                                    && self.state.press(Target::Backside).is_ok() {
+                                    let _=self.state.release();
+                                    ctx.request_repaint();
+                                }
+                            }
                             (Some(p), Some(Some(part))) => {
                                 let imported_stocking = matches!(part, Target::Stocking { .. })
                                     && matches!(

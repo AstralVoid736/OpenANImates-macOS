@@ -96,9 +96,12 @@ impl App {
             process.stop();
         }
         self.live_last_tick = None;
+        self.live_pending_gesture = None;
         if let Some(Resource::Animated(rig)) = &mut self.mesh {
             rig.live_pose = None;
             rig.live_blend = 0.0;
+            rig.live_support = 0.;
+            rig.live_weight_shift = 0.;
         }
     }
     pub(super) fn tick_live(&mut self, ctx: &egui::Context) {
@@ -134,6 +137,7 @@ impl App {
         };
         ctx.request_repaint_after(Duration::from_millis(16));
         let mut next = None;
+        let mut dt = 0.;
         match process.status() {
             Status::Ready { latest, .. } if !process.stopping() => {
                 // Advance OpenANI-1 on a clamped monotonic microsecond clock (<= 60 ms per UI tick)
@@ -142,14 +146,22 @@ impl App {
                 let now = Instant::now();
                 if let Some(prev) = self.live_last_tick.replace(now) {
                     let step_us = now.saturating_duration_since(prev).as_micros().min(60_000) as u64;
+                    dt = step_us as f32 * 1e-6;
                     self.live_clock_ms = self.live_clock_ms.saturating_add(step_us);
                 }
                 let ms = self.live_clock_ms / 1000;
                 if std::mem::take(&mut self.speech.cleared_speech) {
                     process.clear_speech();
                 }
-                if let Some((gname, dur)) = self.live_pending_gesture.take() {
-                    process.send_gesture(gname, ms, dur);
+                if let Some((name, vary)) = self.live_pending_gesture.take() {
+                    use crate::openani::IdlePreset;
+                    let duration = if name.starts_with("wave") { 3.2 } else { 4.2 };
+                    let tempo = match self.saved.openani.idle_preset {
+                        IdlePreset::Calm => 1.12,
+                        IdlePreset::Lively => 0.94,
+                        IdlePreset::WeightShift => 1.,
+                    };
+                    process.send_gesture(name.to_owned(), ms, duration * tempo, vary);
                 }
                 if let Some(wav) = self.speech.started_speech.take() {
                     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -193,14 +205,14 @@ impl App {
         }
         if let Some(Resource::Animated(rig)) = &mut self.mesh {
             rig.live_pose = next;
-            let want_ws = if rig.live_pose.is_some()
-                && self.saved.openani.idle_preset.uses_weight_shift()
-            {
-                self.saved.openani.idle_amplitude.clamp(0.0, 1.5)
-            } else {
-                0.0
-            };
-            rig.live_weight_shift += (want_ws - rig.live_weight_shift) * 0.08;
+            let preset = self.saved.openani.idle_preset;
+            let gain = if rig.live_pose.is_some() && preset.uses_weight_shift() { 1. } else { 0. };
+            let want_ws = gain * self.saved.openani.idle_amplitude.clamp(0.0, 1.5);
+            let follow = 1. - (-5. * dt).exp();
+            let support = rig.live_pose.as_ref().map_or(0., |p| p.support)
+                * self.saved.openani.idle_amplitude.clamp(0., 1.);
+            rig.live_support += (support - rig.live_support) * follow;
+            rig.live_weight_shift += (want_ws - rig.live_weight_shift) * follow;
             if (want_ws - rig.live_weight_shift).abs() < 1e-3 {
                 rig.live_weight_shift = want_ws;
             }
@@ -262,7 +274,7 @@ impl App {
             || (self.saved.openani.idle_smoothing - 0.50).abs() > 0.01;
         if theme::card_title_action(
             ui,
-            "Поведение в покое (OpenANI-1)",
+            "Движения и жесты (OpenANI-1)",
             non_default.then_some("Сбросить"),
         ) {
             self.saved.openani.idle_preset = IdlePreset::default();
@@ -306,10 +318,10 @@ impl App {
             }
             let desc = match self.saved.openani.idle_preset {
                 IdlePreset::Calm => {
-                    "Едва заметное движение корпуса, головы и рук — базовая тихая стойка."
+                    "Спокойная стойка без переноса веса. Во время речи движения рук сдержанные."
                 }
                 IdlePreset::Lively => {
-                    "Голова и корпус двигаются заметнее, плечи свободнее, кисти остаются спокойными."
+                    "Меняется ритм движений, корпус слегка смещается вслед за жестами. Паузы в речи смягчают движения рук."
                 }
                 IdlePreset::WeightShift => {
                     "Мягкое смещение таза к опорной ноге и сгиб свободного колена с фиксацией стоп + живой верх тела."
@@ -383,6 +395,7 @@ fn sample_context(
     sample["garment"] = json!(rig.garment(state));
     sample["standing_arms"] = json!(rig.standing);
     sample["idle"] = openani.idle_wire();
+    sample["motion_preset"] = json!(openani.idle_preset);
     sample
 }
 

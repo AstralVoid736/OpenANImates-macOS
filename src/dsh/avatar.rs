@@ -319,11 +319,11 @@ pub struct Call {
     receipts: Receipts,
 }
 impl Call {
-    pub(crate) fn requested_gesture(&self) -> Option<&'static str> {
+    pub(crate) fn requested_gesture(&self) -> Option<(&'static str, bool)> {
         let op = self.op.as_ref()?;
         match op.action.as_str() {
-            "gesture" => parse_gesture(&op.value),
-            "reaction" if op.sequence.is_none() => parse_gesture(&op.value),
+            "gesture" => parse_gesture(&op.value).map(|name| (name, false)),
+            "reaction" if op.sequence.is_none() => parse_gesture(&op.value).map(|name| (name, true)),
             _ => None,
         }
     }

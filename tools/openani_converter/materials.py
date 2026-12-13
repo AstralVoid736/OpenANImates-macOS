@@ -1,6 +1,7 @@
 """Stage 2: Recursive texture extraction, UDIM flattening, pixel_budget enforcement, and OpenANI-1 toon/lighting compiler."""
 from __future__ import annotations
 
+import math
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -99,7 +100,7 @@ def lighting_for_preset(preset: str = "soft-rim") -> dict:
 def _walk_socket_for_images(
     socket,
     visited: Set[int],
-    found_images: List[bpy.types.Image],
+    found_images: List[bpy.types.Node],
     found_color: List[Tuple[float, float, float, float]],
     depth: int = 0,
 ) -> None:
@@ -127,7 +128,7 @@ def _walk_socket_for_images(
             continue
         visited.add(nid)
         if node.type == "TEX_IMAGE" and node.image is not None:
-            found_images.append(node.image)
+            found_images.append(node)
             continue
         if node.type == "GROUP" and node.node_tree is not None:
             # Trace inside the node group from the matching group output socket
@@ -159,6 +160,67 @@ def _walk_socket_for_images(
             elif any(k in ilow for k in ("fac", "factor", "normal", "rough", "metal", "spec", "alpha", "wet", "cum", "sweat")):
                 continue
             _walk_socket_for_images(inp, visited, found_images, found_color, depth + 1)
+
+
+def _texture_settings(tex):
+    """Snapshot the glTF-compatible UV chain before removing the source nodes."""
+    uv_name, mapping = "", None
+    socket = tex.inputs["Vector"]
+    seen = set()
+    while socket.is_linked:
+        node = socket.links[0].from_node
+        if node in seen:
+            break
+        seen.add(node)
+        if node.type == "REROUTE":
+            socket = node.inputs[0]
+        elif node.type == "MAPPING" and mapping is None:
+            params = [node.inputs[key] for key in ("Location", "Rotation", "Scale")]
+            if not any(p.is_linked for p in params):
+                mapping = (node.vector_type, *(tuple(p.default_value) for p in params))
+            socket = node.inputs["Vector"]
+        else:
+            if node.type == "UVMAP":
+                uv_name = node.uv_map
+            break
+    return uv_name, mapping, tex.extension, tex.interpolation
+
+
+def _export_texture(nt, image, settings, layout=None):
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = image
+    uv_name, transform, tex.extension, tex.interpolation = settings
+    if uv_name or transform or layout:
+        coords = nt.nodes.new("ShaderNodeUVMap")
+        coords.uv_map = uv_name
+        vector = coords.outputs["UV"]
+        if transform or layout:
+            kind, loc, rot, scale = transform or ("POINT", (0, 0, 0), (0, 0, 0), (1, 1, 1))
+            if layout:
+                left, bottom, cols, rows = layout
+                if kind == "TEXTURE":
+                    # Texture mapping applies inverse translation, rotation and scale.
+                    if not scale[0] or not scale[1]:
+                        raise ValueError(f"{image.name}: singular UV scale")
+                    c, s = math.cos(rot[2]), math.sin(rot[2])
+                    loc = (-(c * loc[0] + s * loc[1]) / scale[0],
+                           (s * loc[0] - c * loc[1]) / scale[1], 0)
+                    rot = (0, 0, -rot[2])
+                    scale = (1 / scale[0], 1 / scale[1], 1)
+                elif kind == "VECTOR":
+                    loc = (0, 0, 0)
+                kind = "POINT"
+                loc = ((loc[0] - left) / cols, (loc[1] - bottom) / rows, 0)
+                scale = (scale[0] / cols, scale[1] / rows, 1)
+            mapping = nt.nodes.new("ShaderNodeMapping")
+            mapping.vector_type = kind
+            mapping.inputs["Location"].default_value = loc
+            mapping.inputs["Rotation"].default_value = rot
+            mapping.inputs["Scale"].default_value = scale
+            nt.links.new(vector, mapping.inputs["Vector"])
+            vector = mapping.outputs["Vector"]
+        nt.links.new(vector, tex.inputs["Vector"])
+    return tex
 
 
 def _flatten_udim_image(img, cache, atlas_layout):
@@ -325,8 +387,8 @@ def _rewire_surface_to_albedo_emission(tree, surface_sock, temp_trees: list) -> 
         col_in = shader.inputs.get("Base Color") or shader.inputs.get("Color")
         if col_in is None or not col_in.is_linked:
             return False
-        albedo = col_in.links[0].from_socket
         _strip_mmd_toon(tree)
+        albedo = col_in.links[0].from_socket
         emission = tree.nodes.new("ShaderNodeEmission")
         tree.links.new(albedo, emission.inputs["Color"])
         tree.links.new(emission.outputs[0], surface_sock)
@@ -511,7 +573,7 @@ def _free_uv_cells(coords, starts, counts, moved, layout, density):
     return corners / density + (left, bottom), inner / density
 
 
-def _bake_skin_color(obj, mat, color_image, layout):
+def _bake_skin_color(obj, mat, color_image, layout, relocated):
     """Bake the authored albedo, including the paint interpolated across material seams.
 
     Faces whose UVs lie over other skin are given texture space of their own, on `obj` too.
@@ -570,7 +632,6 @@ def _bake_skin_color(obj, mat, color_image, layout):
             whole = layout or (0, 0, 1, 1)
             cells = _free_uv_cells(coords, starts, counts, moved, whole,
                                    np.array((w, h)) * ratio / whole[2:])
-            shown = next(layer for layer in obj.data.uv_layers if layer.active_render)
             for slot, poly in enumerate(np.flatnonzero(moved)):
                 loops = range(starts[poly], starts[poly] + counts[poly])
                 if cells is None:
@@ -586,7 +647,7 @@ def _bake_skin_color(obj, mat, color_image, layout):
                     unit = 0.5 + 0.5 * np.stack((np.cos(turn), np.sin(turn)), axis=1)
                 coords[loops.start:loops.stop] = cells[0][slot] + unit * cells[1]
                 for loop, target in zip(obj.data.polygons[origin[poly]].loop_indices, coords[loops.start:loops.stop]):
-                    shown.uv[loop].vector = target
+                    relocated[loop] = tuple(target)
         if not layout and len(coords) and coords.min() >= 0. and coords.max() <= 1.:
             # A few faces on a shared texture need only their own corner of it, with room
             # for the bake margin and the filter footprint.
@@ -611,39 +672,15 @@ def _bake_skin_color(obj, mat, color_image, layout):
             pos_idx = np.flatnonzero(p_centers[:, 0] >= -1e-4)
             neg_idx = np.flatnonzero(p_centers[:, 0] < -1e-4)
             if len(pos_idx) and len(neg_idx):
-                grid_res = 128
-                pos_cells = {}
-                for pi in pos_idx:
-                    s, c = int(p_starts[pi]), int(p_counts[pi])
-                    uvp = coords[s:s + c]
-                    u0, v0 = np.floor(uvp.min(axis=0) * grid_res).astype(int)
-                    u1, v1 = np.floor(uvp.max(axis=0) * grid_res).astype(int)
-                    for gx in range(u0, u1 + 1):
-                        for gy in range(v0, v1 + 1):
-                            pos_cells.setdefault((gx, gy), []).append(pi)
-                pos_uv_centers = {}
-                for pi in pos_idx:
-                    s, c = int(p_starts[pi]), int(p_counts[pi])
-                    pos_uv_centers[int(pi)] = coords[s:s + c].mean(axis=0)
+                def uv_key(poly):
+                    start, count = p_starts[poly], p_counts[poly]
+                    return tuple(sorted(map(tuple, coords[start:start + count])))
+
+                mirrored = {uv_key(pi) for pi in pos_idx}
                 for ni in neg_idx:
-                    s, c = int(p_starts[ni]), int(p_counts[ni])
-                    uvn = coords[s:s + c]
-                    uv_mid = uvn.mean(axis=0)
-                    gx, gy = int(np.floor(uv_mid[0] * grid_res)), int(np.floor(uv_mid[1] * grid_res))
-                    cands = pos_cells.get((gx, gy))
-                    if not cands:
-                        continue
-                    nc = p_centers[ni]
-                    for pi in cands:
-                        pc = p_centers[pi]
-                        if (
-                            abs(pc[0] + nc[0]) < 0.02
-                            and abs(pc[1] - nc[1]) < 0.02
-                            and abs(pc[2] - nc[2]) < 0.02
-                            and float(np.linalg.norm(pos_uv_centers[int(pi)] - uv_mid)) < 0.025
-                        ):
-                            coords[s:s + c, 0] += 2.0
-                            break
+                    if uv_key(ni) in mirrored:
+                        s, c = p_starts[ni], p_counts[ni]
+                        coords[s:s + c] = coords[s]
         dest_uv = mesh.uv_layers.new(name="OpenANI bake")
         dest_uv.uv.foreach_set("vector", coords.ravel())
         mesh.uv_layers[uv_name].active_render = True
@@ -740,12 +777,11 @@ def _bake_skin_color(obj, mat, color_image, layout):
         bpy.data.scenes.remove(scene)
 
 
-def _match_skin_borders(obj, baked, layouts, skipped=()):
+def _match_skin_borders(obj, baked, layouts, uv, skipped=()):
     """Pad shared skin edges from the higher-resolution bake across both bilinear footprints.
 
     `skipped` polygons were left out of the bake and own no texels to match."""
     mesh = obj.data
-    uv = next(layer for layer in mesh.uv_layers if layer.active_render)
     borders = {}
     corners = {}
     for poly in mesh.polygons:
@@ -1165,6 +1201,8 @@ def compile_materials(
                 painted_skin[mat.name] = None if mat.name in painted_skin else obj
 
     baked_by_object = {}
+    relocated_by_object = {}
+    texture_settings = {}
     unbaked_by_object = {}
     authored_alpha_by_mat: Dict[str, bool] = {}
     for mat_name, mat in used_mats.items():
@@ -1173,13 +1211,15 @@ def compile_materials(
         archetype = classify_material_archetype(mat.name, role)
         authored_alpha_by_mat[mat_name] = _material_uses_image_alpha(mat.node_tree) if (mat.use_nodes and mat.node_tree) else False
 
-        found_imgs: List[bpy.types.Image] = []
+        found_imgs: List[bpy.types.Node] = []
+        normal_nodes = []
         found_cols: List[Tuple[float, float, float, float]] = []
         authored_roughness: Optional[float] = None
         authored_metallic: Optional[float] = None
         if mat.use_nodes and mat.node_tree is not None:
             for n in mat.node_tree.nodes:
                 if n.type == "BSDF_PRINCIPLED":
+                    _walk_socket_for_images(n.inputs.get("Normal"), set(), normal_nodes, [])
                     if "Roughness" in n.inputs and not n.inputs["Roughness"].is_linked:
                         authored_roughness = float(n.inputs["Roughness"].default_value)
                     if "Metallic" in n.inputs and not n.inputs["Metallic"].is_linked:
@@ -1197,20 +1237,26 @@ def compile_materials(
                     seen.add(nt)
                     for n in nt.nodes:
                         if n.type == "TEX_IMAGE" and n.image is not None:
-                            found_imgs.append(n.image)
+                            found_imgs.append(n)
                         elif n.type == "GROUP" and n.node_tree is not None:
                             _scan(n.node_tree, seen)
                 _scan(mat.node_tree, set())
 
         color_img: Optional[bpy.types.Image] = None
         normal_img: Optional[bpy.types.Image] = None
-        for img in found_imgs:
+        for node in found_imgs:
+            img = node.image
             if color_img is None and _is_valid_diffuse(img):
                 flat = _flatten_udim_image(img, udim_cache, atlas_layout)
                 if flat is not None and flat.size[0] > 0 and flat.size[1] > 0:
                     color_img = flat
-            elif normal_img is None and _is_valid_normal(img):
-                normal_img = img
+                    texture_settings[mat_name, "color"] = _texture_settings(node)
+                    break
+        for node in normal_nodes + found_imgs:
+            if _is_valid_normal(node.image):
+                normal_img = node.image
+                texture_settings[mat_name, "normal"] = _texture_settings(node)
+                break
 
         has_explicit_col = bool(found_cols) and any(abs(found_cols[0][i] - 0.8) > 0.02 for i in range(3))
         base_col = found_cols[0] if found_cols else tuple(float(v) for v in mat.diffuse_color[:4])
@@ -1227,7 +1273,9 @@ def compile_materials(
         if painted_skin.get(mat_name) is not None and color_img is not None:
             if _has_bakeable_skin_shader(mat):
                 layout = atlas_layout.get(color_img.name)
-                color_img, layout, skipped = _bake_skin_color(painted_skin[mat_name], mat, color_img, layout)
+                obj = painted_skin[mat_name]
+                color_img, layout, skipped = _bake_skin_color(
+                    obj, mat, color_img, layout, relocated_by_object.setdefault(obj, {}))
                 unbaked_by_object.setdefault(painted_skin[mat_name], set()).update(skipped)
                 if layout:
                     atlas_layout[color_img.name] = layout
@@ -1239,7 +1287,21 @@ def compile_materials(
         mat_images[mat.name] = (mat, archetype, color_img, normal_img, base_col, authored_roughness, authored_metallic)
 
     for obj, images in baked_by_object.items():
-        _match_skin_borders(obj, images, atlas_layout, unbaked_by_object.get(obj, ()))
+        layers = obj.data.uv_layers
+        uv = next(layer for layer in layers if layer.active_render)
+        relocated = relocated_by_object[obj]
+        if relocated:
+            # Only the baked albedo owns these islands. Keep source UVs for normal maps.
+            original, active = uv.name, layers.active_index
+            layers.active_index = layers.find(original)
+            uv = layers.new(name="OpenANI albedo", do_init=True)
+            layers.active_index = active
+            layers[original].active_render = True
+            for loop, target in relocated.items():
+                uv.uv[loop].vector = target
+        for name in images:
+            texture_settings[name, "color"] = (uv.name, None, "REPEAT", "Linear")
+        _match_skin_borders(obj, images, atlas_layout, uv, unbaked_by_object.get(obj, ()))
 
     # 2. Enforce strict pixel_budget <= 64 MiB across all unique images, prioritizing face & UDIM atlases
     def _archetype_priority(arch: str, is_udim: bool) -> int:
@@ -1323,16 +1385,7 @@ def compile_materials(
             mat.blend_method = "OPAQUE"
 
         if cimg is not None:
-            tex = nt.nodes.new("ShaderNodeTexImage")
-            tex.image = cimg
-            if cimg.name in atlas_layout:
-                left, bottom, cols, rows = atlas_layout[cimg.name]
-                mapping = nt.nodes.new("ShaderNodeMapping")
-                mapping.inputs["Scale"].default_value = (1 / cols, 1 / rows, 1)
-                mapping.inputs["Location"].default_value = (-left / cols, -bottom / rows, 0)
-                coords = nt.nodes.new("ShaderNodeTexCoord")
-                nt.links.new(coords.outputs["UV"], mapping.inputs["Vector"])
-                nt.links.new(mapping.outputs["Vector"], tex.inputs["Vector"])
+            tex = _export_texture(nt, cimg, texture_settings[mat_name, "color"], atlas_layout.get(cimg.name))
             nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
             if archetype == "hair":
                 # Hair MUST write depth (`OPAQUE` or `MASK` clip, NEVER `BLEND`), otherwise screen-space
@@ -1365,9 +1418,10 @@ def compile_materials(
             bsdf.inputs["Alpha"].default_value = 0.86
 
         if nimg is not None:
-            ntex = nt.nodes.new("ShaderNodeTexImage")
-            ntex.image = nimg
+            settings = texture_settings[mat_name, "normal"]
+            ntex = _export_texture(nt, nimg, settings)
             nmap = nt.nodes.new("ShaderNodeNormalMap")
+            nmap.uv_map = settings[0]
             nt.links.new(ntex.outputs["Color"], nmap.inputs["Color"])
             nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
 

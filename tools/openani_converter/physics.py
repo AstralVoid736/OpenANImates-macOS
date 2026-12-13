@@ -1813,7 +1813,7 @@ def validate_package(
 ) -> dict:
     """Strict self-check of the generated OpenANI-1 package before finishing.
 
-    `orphaned` counts the vertices left without any of their authored bones per mesh.
+    `orphaned` counts skinned vertices left without usable weights after repair.
     `source_normal_conflicts` gives the pre-conversion conflict count per mesh.
     An installed package can be checked without either baseline."""
     manifest_path = pkg_dir / "avatar.json"
@@ -1839,7 +1839,7 @@ def validate_package(
 
     report = {"outfits": len(manifest["wardrobe"]["outfits"]), "glbs": {}, "chains": len(chains_cfg), "colliders": len(colliders_cfg), "skirts": list(skirts_cfg.keys())}
     problems: List[str] = [
-        f"no_orphan_hips_fallback: mesh {name}: {count} vertices lost every bone they were weighted to and fell back to one bone"
+        f"no_orphan_hips_fallback: mesh {name}: {count} vertices have no usable deformation weights or nearby donors"
         for name, count in sorted((orphaned or {}).items())
     ]
     invariants: Dict[str, dict] = {}

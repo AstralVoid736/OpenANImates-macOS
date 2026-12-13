@@ -84,32 +84,38 @@ async function start() {
     return node;
   };
   const bones = Object.fromEntries(["chest","spine","neck","head","leftEye","rightEye","leftUpperLeg","rightUpperLeg"].map(name => [name,bone(name)]));
-  const arms = ["left","right"].map((side,i) => {
-    const joint = part => bone(side+part);
-    const wrist = joint("Hand");
-    const middle = joint("MiddleProximal");
-    const index = joint("IndexProximal");
-    const little = joint("LittleProximal");
+  function bindHand(root,side,i) {
+    const joint = part => root.getObjectByName(side+part);
+    const wrist = joint("Hand"), middle = joint("MiddleProximal");
+    const index = joint("IndexProximal"), little = joint("LittleProximal") ?? joint("RingProximal");
+    if (!middle || !index || !little) return {digits:[]};
     const sign = i === 0 ? 1 : -1;
     const across = world(index).sub(world(little)).normalize();
     const normal = world(middle).sub(world(wrist)).cross(across).normalize().multiplyScalar(sign);
     const digits = [];
     for (const finger of ["Thumb","Index","Middle","Ring","Little"]) {
-      const phalanges = ["Proximal","Intermediate","Distal"].map(suffix => gltf.scene.getObjectByName(side+finger+suffix)).filter(Boolean);
+      const suffixes = finger === "Thumb" && joint("ThumbMetacarpal")
+        ? ["Metacarpal","Proximal","Distal"] : ["Proximal","Intermediate","Distal"];
+      const phalanges = suffixes.map(suffix => joint(finger+suffix)).filter(Boolean);
       if (phalanges.length < 2) continue;
       for (const [j,node] of phalanges.entries()) {
         const next = phalanges[j+1];
         const along = next ? world(next).sub(world(node)) : world(node).sub(world(phalanges[j-1]));
         const fold = finger === "Thumb" ? normal.clone().multiplyScalar(0.6).addScaledVector(across,-0.8) : normal;
         const axis = along.cross(fold).normalize().applyQuaternion(rotation(node).invert());
-        digits.push({node,axis,finger});
+        digits.push({node,axis,finger,j});
       }
     }
+    return {middle,index,little,digits};
+  }
+  const arms = ["left","right"].map((side,i) => {
+    const joint = part => bone(side+part);
+    const wrist = joint("Hand"), sign = i === 0 ? 1 : -1;
     const tip = joint("IndexDistal");
     const tipPosition = world(tip);
     const tipLocal = tip.worldToLocal(tipPosition.clone().addScaledVector(tipPosition.clone().sub(world(joint("IndexIntermediate"))),0.75));
     const upper = joint("UpperArm"), lower = joint("LowerArm");
-    return {upper,lower,wrist,middle,index,little,tip,tipLocal,digits,sign,side,
+    return {upper,lower,wrist,...bindHand(gltf.scene,side,i),tip,tipLocal,sign,side,
       shoulder:world(upper), upperLength:world(upper).distanceTo(world(lower)),
       lowerLength:world(lower).distanceTo(world(wrist)), fingerLength:world(wrist).distanceTo(tip.localToWorld(tipLocal.clone()))};
   });
@@ -164,10 +170,10 @@ async function start() {
   const vertical = vec(0,1,0), pitchAxis = up.clone().cross(front).normalize();
   const swap = motion.avatarChange;
   const armLift = seconds => T.MathUtils.smootherstep(seconds,...swap.raise);
-  const firstAvatar = {root:gltf.scene, pelvis, spine:bones.spine, legs, arms, legLength, skeleton};
+  const firstAvatar = {root:gltf.scene, pelvis, spine:bones.spine, head:bones.head, legs, arms, legLength, skeleton};
   const ankleCenter = limbs => world(limbs[0][2]).lerp(world(limbs[1][2]),0.5);
   const standingFeet = ankleCenter(legs), standingHeight = world(bones.head).y - standingFeet.y;
-  let secondAvatar, swapFromSecond = false, shownSecond = false, swapBounds;
+  let secondAvatar, swapFromSecond = false, shownSecond = false, swapBounds, panelBounds;
   let phase = "LaunchingApp", end = motion.look[3];
   let backSelected = false, fromTurn = 0, shownTurn = 0, fromFocus = 0, shownFocus = 0;
   let turnSign = 1, stepWidth = 0, torsoTilt = 0;
@@ -214,6 +220,7 @@ async function start() {
   }
 
   function orientHand(arm, fingers, palm, weight) {
+    if (!arm.middle) return;
     const along = world(arm.middle).sub(world(arm.wrist)).normalize();
     const across = world(arm.index).sub(world(arm.little));
     const current = palmFrame(along,along.clone().cross(across).multiplyScalar(arm.sign));
@@ -531,12 +538,13 @@ async function start() {
       const sign = i === 0 ? 1 : -1;
       aim(upper,lower,direction([sign*0.34,-0.94,0.06]),0.86);
       aim(lower,wrist,direction([sign*0.11,-0.93,0.34]),0.78);
-      return {upper,lower,wrist,sign};
+      return {upper,lower,wrist,sign,...bindHand(model,s,i)};
     });
     const hips = joint("hips"), spine = joint("spine"), restHips = hips.position.clone();
-    const joints = [hips,spine,...limbs.flat(),...secondArms.flatMap(a => [a.upper,a.lower])];
+    const head = joint("head");
+    const joints = [hips,spine,head,...limbs.flat(),...secondArms.flatMap(a => [a.upper,a.lower,a.wrist,...a.digits.map(d => d.node)])];
     const neutral = joints.map(node => node.quaternion.clone());
-    const rig = {root, pelvis:hips, spine, legs:limbs, arms:secondArms, skeleton:skeletonFor(root),
+    const rig = {root, pelvis:hips, spine, head, legs:limbs, arms:secondArms, skeleton:skeletonFor(root),
       legLength:limbs.reduce((sum,[a,b,c]) => sum + world(a).distanceTo(world(b)) + world(b).distanceTo(world(c)),0)/2,
       reset() {
         hips.position.copy(restHips);
@@ -550,10 +558,12 @@ async function start() {
     el("welcome").disabled = false;
   }
 
-  function outgoingPose(rig) {
+  function curtainPose(rig) {
     const [start,bottom,push,standing] = swap.crouch;
     const dip = T.MathUtils.smoothstep(t,start,bottom) * (1-T.MathUtils.smoothstep(t,push,standing));
-    const raise = armLift(t);
+    const [show,clear] = swap.reveal;
+    const toss = envelope(t,[swap.raise[1],show,show,show+0.30]);
+    const raise = armLift(t)*(1-0.24*toss)*(1-T.MathUtils.smoothstep(t,clear-0.12,clear+0.53));
     const yaw = T.MathUtils.degToRad(swap.turnDegrees)*dip;
     const hipTurn = new T.Quaternion().setFromAxisAngle(up,0.4*yaw);
     const bodyTurn = new T.Quaternion().setFromAxisAngle(up,yaw);
@@ -571,19 +581,29 @@ async function start() {
     }
     const lean = new T.Quaternion().setFromAxisAngle(pitchAxis,T.MathUtils.degToRad(swap.leanDegrees)*dip-0.045*raise);
     rotateWorld(rig.spine,bodyTurn.clone().multiply(lean).multiply(hipTurn.clone().invert()),1);
-    const armWeight = raise + (1-raise)*0.7*dip;
-    for (const {upper,lower,wrist,sign} of rig.arms) {
+    const look = envelope(t,[0,0.19,0.38,0.79]);
+    const nod = envelope(t,[clear,clear+0.19,clear+0.24,clear+0.61]);
+    rotateWorld(rig.head,new T.Quaternion().setFromAxisAngle(pitchAxis,0.27*look-0.19*raise+0.14*nod),1);
+    const grip = envelope(t,[0.30,0.48,show+0.24,show+0.41]);
+    const armWeight = envelope(t,[0.07,0.45,clear-0.08,clear+0.53]);
+    for (const arm of rig.arms) {
+      const {upper,lower,wrist,sign} = arm;
       for (const [joint,child,low,high] of [
         [upper,lower,[sign*0.22,-0.83,0.50],[sign*0.68,0.67,0.30]],
         [lower,wrist,[sign*0.09,-0.55,0.83],[sign*0.16,0.96,0.19]]
       ]) {
-        const path = direction(low.map((value,i) => T.MathUtils.lerp(value,high[i],raise)));
+        const path = direction(low.map((value,i) => T.MathUtils.lerp(value,high[i],raise)
+          + (i===2 ? 0.32*Math.sin(Math.PI*raise) : 0)));
         aim(joint,child,path.applyQuaternion(bodyTurn),armWeight);
+      }
+      orientHand(arm,direction([0,1.5*raise-0.65,1]),direction([0,-1,raise-1]),armWeight);
+      for (const {node,axis,finger,j} of arm.digits) {
+        node.rotateOnAxis(axis,grip*(finger==="Thumb" ? [0.29,0.44,0.26] : [0.70,1.05,0.48])[j]);
       }
     }
   }
 
-  function drawSwapPanel(enter,leave) {
+  function projectSwapBounds() {
     const {min,max} = swapBounds;
     const rect = new T.Box2();
     for (const x of [min.x,max.x]) for (const y of [min.y,max.y]) for (const z of [min.z,max.z]) {
@@ -593,17 +613,27 @@ async function start() {
     rect.expandByScalar(5);
     const margin = (rect.max.x-rect.min.x)*(swap.panelWidthScale-1)/2;
     rect.expandByVector(new T.Vector2(margin,0));
-    const y = progress => T.MathUtils.lerp(rect.max.y,rect.min.y,progress);
-    let top = y(enter);
+    return rect;
+  }
+
+  function drawSwapPanel(enter,leave) {
+    const rect = panelBounds ??= projectSwapBounds();
+    const size = rect.getSize(new T.Vector2());
+    const [left,right] = (shownSecond ? secondAvatar : firstAvatar).arms;
+    const wristY = (project(left.wrist)[1] + project(right.wrist)[1])/2;
+    let top;
     if (t < swap.raise[1]) {
-      const [left,right] = (shownSecond ? secondAvatar : firstAvatar).arms;
-      const wristY = (project(left.wrist)[1] + project(right.wrist)[1])/2;
+      const start = Math.max(height,rect.max.y);
       const phase = (t-swap.raise[0])/(swap.raise[1]-swap.raise[0]);
       const follow = envelope(phase,swap.wristFollow);
-      top = T.MathUtils.lerp(top,T.MathUtils.clamp(wristY,rect.min.y,rect.max.y),follow);
+      top = T.MathUtils.lerp(T.MathUtils.lerp(start,rect.min.y,enter),T.MathUtils.clamp(wristY,rect.min.y,start),follow);
+    } else {
+      const exit = Math.min(0,rect.min.y);
+      const bottom = T.MathUtils.lerp(rect.max.y,exit,leave);
+      top = T.MathUtils.lerp(bottom,T.MathUtils.clamp(wristY,exit,rect.max.y),envelope(leave,[0,0.38,0.64,1]))-size.y;
     }
     ctx.fillStyle = "#000";
-    ctx.fillRect(rect.min.x,top,rect.max.x-rect.min.x,y(leave)-top);
+    ctx.fillRect(rect.min.x,top,size.x,size.y);
   }
 
 
@@ -657,7 +687,7 @@ async function start() {
       open = ring = 0;
       book.visible = pen.visible = false;
       secondAvatar.reset();
-      if (t < swap.raise[1]) outgoingPose(shownSecond ? secondAvatar : firstAvatar);
+      curtainPose(shownSecond ? secondAvatar : firstAvatar);
       return;
     }
     if (screening || phase === "TurnBack") {
@@ -681,6 +711,20 @@ async function start() {
     }
     book.visible = pen.visible = false;
     const settle = envelope(t,[impact,impact+0.26,impact+0.26,2.60]);
+    open = envelope(t,[impact,impact+grow,fade,endWindow]);
+    const transfer = envelope(t,[0.12,style.contacts[0]-0.08,impact+0.07,2.43]);
+    if (transfer > 0) {
+      const feet = legs.map(([, ,foot],i) => [world(foot),rotation(foot),world(toes[i])]);
+      const shift = vec().addScaledVector(side,0.068*arm.sign).addScaledVector(up,-0.021)
+        .addScaledVector(front,0.026).multiplyScalar(legLength*transfer);
+      pelvis.position.copy(pelvis.parent.worldToLocal(world(pelvis).add(shift)));
+      legs.forEach(([a,b,c],i) => {
+        const [ankle,sole,toe] = feet[i];
+        const roll = new T.Quaternion().setFromAxisAngle(pitchAxis,arms[i]===other ? 0.13*transfer : 0);
+        placeLimb(a,b,c,ankle.sub(toe).applyQuaternion(roll).add(toe),front);
+        rotateWorld(c,roll.multiply(sole).multiply(rotation(c).invert()),1);
+      });
+    }
     const yawAxis = front.clone().cross(side).normalize().multiplyScalar(arm.sign);
     const eyeYaw = 0.32*eyes - 0.22*look;
     for (const [node,yaw,pitch,lean] of [
@@ -688,7 +732,7 @@ async function start() {
       [bones.chest,0.17*turn+0.07*lead,0.045*lead-0.035*settle,-0.035*lead],
       [bones.neck,0.12*look,0.30*look*style.gazeDown,0.025*turn],
       [bones.head,0.32*look-0.085*scan,0.70*look*style.gazeDown-0.08*settle-0.009*breath,0.04*settle],
-      [bones.leftEye,eyeYaw,0,0],[bones.rightEye,eyeYaw,0,0]
+      [bones.leftEye,eyeYaw,-0.10*open,0],[bones.rightEye,eyeYaw,-0.10*open,0]
     ]) {
       const q = new T.Quaternion().setFromAxisAngle(yawAxis,yaw)
         .multiply(new T.Quaternion().setFromAxisAngle(pitchAxis,pitch))
@@ -711,7 +755,6 @@ async function start() {
     contact = arm.shoulder.clone().addScaledVector(dir(style.upperTouch),0.93*arm.upperLength)
       .addScaledVector(dir(style.lowerTouch),0.93*arm.lowerLength)
       .addScaledVector(dir(motion.fingerDirection),arm.fingerLength);
-    open = envelope(t,[impact,impact+grow,fade,endWindow]);
     ring = envelope(t,[0.40,0.85,impact,impact+grow]) * (1-0.70*tap);
     for (const [joint,tip,ready,touch,lag,arc] of [
       [arm.upper,arm.lower,motion.upperReady,style.upperTouch,-0.06,0.18],
@@ -723,12 +766,16 @@ async function start() {
       aim(joint,tip,path.normalize(),envelope(t-lag*0.5,motion.arm));
     }
     const shape = envelope(t,motion.palm);
-    orientHand(arm,dir(motion.fingerDirection).addScaledVector(up,0.28*(1-tap)),dir(motion.palmNormal),shape);
-    for (const {node,axis,finger} of arm.digits) {
-      const curl = finger === "Index" ? 0.24*(1-tap) : finger === "Thumb" ? 0.18 : 0.82;
-      node.rotateOnAxis(axis,shape*curl);
+    const pressure = Math.max(...style.contacts.map(at => envelope(t-at,[-0.045,0.018,0.045,0.145])));
+    const follow = envelope(t-impact,[0.06,0.26,0.34,0.79]);
+    orientHand(arm,dir(motion.fingerDirection).addScaledVector(up,0.28*(1-tap)-0.12*follow),dir(motion.palmNormal),shape);
+    const curls = {Index:[0.20*(1-tap),0.25*(1-tap)+0.09*pressure,0.05*pressure],
+      Thumb:[0.16,0.24,0.12],Middle:[0.53,0.81,0.39],Ring:[0.63,0.92,0.46],Little:[0.70,0.97,0.51]};
+    for (const {node,axis,finger,j} of arm.digits) {
+      node.rotateOnAxis(axis,shape*curls[finger][j]);
     }
-    pinFingertip(arm,contact,T.MathUtils.smootherstep(tap,0.64,1));
+    const push = contact.clone().addScaledVector(dir(motion.fingerDirection),0.009*legLength*pressure);
+    pinFingertip(arm,push,T.MathUtils.smootherstep(tap,0.64,1));
     blendInterruptedPose();
   }
 
@@ -793,6 +840,7 @@ async function start() {
       ctx.beginPath(); ctx.arc(left+w*.1,top+h*.14,ctx.lineWidth,0,Math.PI*2); ctx.fillStyle = ctx.strokeStyle; ctx.fill();
       ctx.restore();
     }
+    if (swapping && t <= swap.raise[0]) panelBounds = undefined;
     if (enter > leave) drawSwapPanel(enter,leave);
   }
 
@@ -881,7 +929,7 @@ async function start() {
     if (phase === "UsingNotebook") handSurfaces ??= findHandSurfaces(arms[0].wrist);
     const titles = {LaunchingApp:"Открытие окна",UsingNotebook:"Записная книжка",AvatarChange:"Смена модели",
       TurnBack:backSelected ? "Поворот спиной" : "Поворот лицом",InspectScreen:"Осмотр экрана"};
-    end = {LaunchingApp:motion.look[3],UsingNotebook:notebook.look[3],TurnBack:turnSeconds,AvatarChange:swap.reveal[1],
+    end = {LaunchingApp:motion.look[3],UsingNotebook:notebook.look[3],TurnBack:turnSeconds,AvatarChange:swap.reveal[1]+0.68,
       InspectScreen:screenRelease+turnSeconds}[phase];
     el("time").max = end;
     el("title").textContent = titles[phase];

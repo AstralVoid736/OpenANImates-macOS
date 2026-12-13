@@ -12,8 +12,25 @@ pub(in crate::ui) fn duration() -> f32 {
     super::task_anim::welcome_motion().support[3]
 }
 
-/// Duration of the universal humanoid screen-knock clip (seconds, `HOLD_BEFORE=6, HOLD_AFTER=9, RATE=30`).
-pub(in crate::ui) const KNOCK_DURATION: f32 = 8.1333;
+pub(in crate::ui) const KNOCK_DURATION: f32 = 6.4;
+pub(in crate::ui) const ARRIVE: f32 = 1.32;
+pub(in crate::ui) const IMPACTS: [f32; 5] = [1.73, 1.98, 3.08, 3.32, 3.61];
+pub(in crate::ui) const POWER: [f32; 5] = [0.41, 0.51, 0.76, 0.69, 0.88];
+pub(in crate::ui) const LEAVE: f32 = 4.38;
+
+// Keep the authored walk and head tilt. Sample the striking arm separately during the pause.
+fn knock_sample(time: f32) -> f32 {
+    let [a, b, c, d, e] = IMPACTS;
+    let keys = [(0., 0.), (ARRIVE, 47.), (a, 61.), (b, 66.), (c, 115.),
+                (d, 120.), (e, 125.), (LEAVE, 145.), (KNOCK_DURATION, 244.)];
+    for pair in keys.windows(2) {
+        let [(start, from), (end, to)] = [pair[0], pair[1]];
+        if time <= end {
+            return (from + (to - from) * (time - start) / (end - start)) / 30.;
+        }
+    }
+    244. / 30.
+}
 
 #[derive(Deserialize)]
 struct Pack {
@@ -333,8 +350,8 @@ pub(super) fn compute_to_tpose(rig: &Rig, neutral: &[Mat4]) -> HashMap<String, Q
 }
 
 impl Rig {
-    pub(super) fn outgoing_avatar_pose(&self, local: &mut [Trs], world: &mut Vec<Mat4>, time: f32) {
-        use super::hands;
+    pub(super) fn curtain_pose(&self, local: &mut [Trs], world: &mut Vec<Mat4>, time: f32) {
+        use super::{hands, task_anim::envelope};
         let motion = super::task_anim::avatar_change_motion();
         let (dip, raise, yaw) = motion.pose(time);
         let body = self.body(world).unwrap_or_else(|| crate::ui::stance::Body::mannequin(Vec3::ZERO));
@@ -366,15 +383,24 @@ impl Rig {
             hands::world_delta(self, local, world, spine, body_turn * lean * hip_turn.inverse());
             self.world_into(local, world);
         }
-        let arm_weight = raise + (1. - raise) * 0.7 * dip;
-        for (sign, chain) in [(1., ["leftUpperArm","leftLowerArm","leftHand"]),
-                              (-1., ["rightUpperArm","rightLowerArm","rightHand"])] {
+        let [show, clear] = motion.reveal;
+        let look = envelope(time, [0., 0.19, 0.38, 0.79]);
+        let nod = envelope(time, [clear, clear + 0.19, clear + 0.24, clear + 0.61]);
+        if let Some(&head) = self.bones.get("head") {
+            let pitch = 0.27 * look - 0.19 * raise + 0.14 * nod;
+            hands::world_delta(self, local, world, head, body.pitch(pitch));
+            self.world_into(local, world);
+        }
+        let grip = envelope(time, [0.30, 0.48, show + 0.24, show + 0.41]);
+        let arm_weight = envelope(time, [0.07, 0.45, clear - 0.08, clear + 0.53]);
+        for (side, sign, chain) in [("left", 1., ["leftUpperArm","leftLowerArm","leftHand"]),
+                                   ("right", -1., ["rightUpperArm","rightLowerArm","rightHand"])] {
             let [Some(a), Some(b), Some(c)] = chain.map(|n| self.bones.get(n).copied()) else { continue };
             for (joint, child, low, high) in [
                 (a, b, Vec3::new(0.22, -0.83, 0.50), Vec3::new(0.68, 0.67, 0.30)),
                 (b, c, Vec3::new(0.09, -0.55, 0.83), Vec3::new(0.16, 0.96, 0.19)),
             ] {
-                let path = low.lerp(high, raise);
+                let path = low.lerp(high, raise) + Vec3::Z * (0.32 * (raise * std::f32::consts::PI).sin());
                 let aimed = body_turn * (body.side * (sign * path.x) + body.up * path.y + body.front * path.z).normalize();
                 let current = world[child].w_axis.truncate() - world[joint].w_axis.truncate();
                 if let Some(dir) = current.try_normalize() {
@@ -382,6 +408,12 @@ impl Rig {
                     hands::world_delta(self, local, world, joint, delta);
                     self.world_into(local, world);
                 }
+            }
+            if let Some(hand) = self.hands.iter().find(|h| h.side == side) {
+                let along = body.front + body.up * (1.5 * raise - 0.65);
+                hand.orient(self, local, world, along, -body.up - body.front * (1. - raise), arm_weight);
+                hand.grip_edge(self, local, grip);
+                self.world_into(local, world);
             }
         }
     }
@@ -581,7 +613,68 @@ impl Rig {
             .map(|fy| (rest_hips_y - fy).abs())
             .filter(|&h| h > 0.1)
             .unwrap_or(0.85);
-        rest + knock_clip().hips_at(t) * leg_h
+        rest + knock_clip().hips_at(knock_sample(t)) * leg_h
+    }
+
+    fn glass_contact(&self, local: &mut [Trs], world: &mut Vec<Mat4>, neutral: &[Mat4], travel: Vec3, time: f32) {
+        use super::{hands, task_anim::envelope};
+        let Some(body) = self.body(neutral) else { return };
+        let mut strike = 0_f32;
+        let mut recoil = 0_f32;
+        for (at, power) in IMPACTS.into_iter().zip(POWER) {
+            let dt = time - at;
+            strike = strike.max(envelope(dt, [-0.11, 0., 0.012, 0.105]));
+            recoil = recoil.max(power * envelope(dt, [0., 0.062, 0.076, 0.155]));
+        }
+        let notice = envelope(time, [0., 0.28, 0.48, 0.91]);
+        let stare = envelope(time, [3.65, 3.88, 4.12, 4.43]);
+        for (name, delta) in [
+            ("head", Quat::from_axis_angle(body.front, 0.13 * notice) * body.pitch(-0.085 * stare)),
+            ("rightShoulder", Quat::from_axis_angle(body.up, -0.10 * recoil)),
+        ] {
+            if let Some(&i) = self.bones.get(name) {
+                hands::world_delta(self, local, world, i, delta);
+                self.world_into(local, world);
+            }
+        }
+        let hold = envelope(time, [1.06, 1.65, 3.97, 4.46]);
+        if hold <= 0. { return; }
+        // A single plane in rig space, independent of the leaning chest and moving shoulders.
+        let glass = body.center + travel + body.front * (0.62 * body.length);
+        for (side, sign) in [("right", -1.), ("left", 1.)] {
+            let [Some(a), Some(b), Some(c)] = ["UpperArm", "LowerArm", "Hand"]
+                .map(|part| self.bones.get(&format!("{side}{part}")).copied()) else { continue };
+            let [shoulder, elbow, wrist] = [a, b, c].map(|i| neutral[i].w_axis.truncate());
+            let length = shoulder.distance(elbow) + elbow.distance(wrist);
+            let outward = body.side * sign;
+            let fist = side == "right";
+            let rotation = hands::rotation(world[c]);
+            let start = world[c].w_axis.truncate();
+            let contact = if fist {
+                ["rightIndexProximal", "rightMiddleProximal"].into_iter()
+                    .filter_map(|key| self.bones.get(key))
+                    .map(|&i| (world[i].w_axis.truncate() - start).dot(body.front))
+                    .reduce(f32::max).unwrap_or(0.12 * length)
+            } else { 0.03 * length };
+            let pull = if fist { (0.14 * (1. - strike) + 0.105 * recoil) * length } else { 0. };
+            let lateral = if fist { 0.16 } else { 0.24 };
+            let height = if fist { 0.15 - 0.035 * strike } else { -0.16 };
+            let target = shoulder + travel + (outward * lateral + body.up * height) * length;
+            let goal = target + body.front * ((glass - target).dot(body.front) - contact - pull);
+            let base = [local[a].r, local[b].r];
+            self.solve_end_pole(local, world, [a,b,c], goal, outward * 0.56 - body.up, 1.);
+            for (i, from) in [a,b].into_iter().zip(base) {
+                local[i].r = from.slerp(local[i].r, hold);
+            }
+            self.world_into(local, world);
+            if fist {
+                hands::world_delta(self, local, world, c, rotation * hands::rotation(world[c]).inverse());
+            } else if let Some(hand) = self.hands.iter().find(|h| h.side == side) {
+                hand.relax_fingers(self, local, hold);
+                hand.orient(self, local, world, body.up + outward * 0.15, body.front, hold);
+            }
+            self.world_into(local, world);
+        }
     }
 
     /// Applies the universal humanoid screen-knock clip (retargeted from `UAL1.glb` via T-pose deltas)
@@ -593,6 +686,8 @@ impl Rig {
         vrm_channels: &mut HashMap<String, f32>,
         t: f32,
     ) {
+        let time = t;
+        let t = knock_sample(time);
         let clip = knock_clip();
         let neutral = self.world(&self.rest);
         let root_rot = self.basis.to_scale_rotation_translation().1;
@@ -645,7 +740,11 @@ impl Rig {
         for &node in &self.order {
             let parent_rot = self.parents[node].map_or(root_rot, |p| w_rot[p]);
             if let Some(&(track_name, tpose_key)) = driven.get(&node) {
-                let raw_clip_q = clip.rot_at(track_name, t).unwrap_or(Quat::IDENTITY);
+                // Skip the source's middle pair of taps while she waits for a response.
+                let sample = if track_name.starts_with("right") && !track_name.contains("Leg")
+                    && !matches!(track_name, "rightFoot" | "rightToes" | "rightShoulder")
+                    && (2.4..3.1).contains(&t) { 2.4 } else { t };
+                let raw_clip_q = clip.rot_at(track_name, sample).unwrap_or(Quat::IDENTITY);
                 let clip_q = match track_name {
                     "leftShoulder" => clamp_clavicle_clip(
                         &self,
@@ -708,16 +807,27 @@ impl Rig {
                     }
                 }
             }
+            let travel = clip.hips_at(knock_sample(IMPACTS[0])) * leg_h;
+            self.glass_contact(local, world, &neutral, travel, time);
         } else {
             *world = self.world(local);
         }
 
         let mut arkit = BTreeMap::<String, f32>::new();
+        let annoyed = super::task_anim::ease(time, 2.54, 3.03);
         for name in clip.shapes.keys() {
-            let val = clip.shape_at(name, t);
+            let val = clip.shape_at(name, t) * (0.18 + 0.82 * annoyed);
             if val > 0.002 {
                 arkit.insert(name.clone(), val);
             }
+        }
+        let wait = super::task_anim::envelope(time, [2.03, 2.34, 2.62, 2.94]);
+        if wait > 0. {
+            for side in ["Left", "Right"] {
+                arkit.insert(format!("eyeSquint{side}"), 0.31 * wait);
+            }
+            arkit.insert("browInnerUp".into(), 0.38 * wait);
+            arkit.insert("jawOpen".into(), 0.10 * wait);
         }
         if !arkit.is_empty() {
             super::accumulate_arkit_into_vrm(&arkit, vrm_channels);

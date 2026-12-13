@@ -441,8 +441,8 @@ impl Companion {
     pub fn back_recoil(&self) -> f32 {
         self.back_tap.map_or(0., |at| {
             let t = self.now.saturating_sub(at);
-            Self::ease(t, 100) * (1. - Self::ease(t.saturating_sub(100), 480))
-        }) * self.back_stance()
+            Self::ease(t, 75) * (1. - Self::ease(t.saturating_sub(100), 480))
+        })
     }
     pub fn turn_to(&mut self, pose: Pose) {
         if !self.inspecting_screen && pose != self.pose {
@@ -776,6 +776,9 @@ impl Companion {
         if target == Target::Backside && self.pose != Pose::Back {
             return Err("requires the back pose");
         }
+        if target==Target::Backside && self.back_tap.is_some() {
+            return Err("already reacting");
+        }
         self.log(format!("contact_begin {target:?}"));
         self.reaction_until = None;
         self.contact = Some(Contact {
@@ -793,6 +796,7 @@ impl Companion {
             Target::LeftFoot | Target::RightFoot => Reaction::LookAtFoot,
             Target::Backside => {
                 self.back_tap = Some(self.now);
+                self.log("back_slap".into());
                 self.reaction_until = Some(self.now.saturating_add(650));
                 Reaction::Embarrassed
             }

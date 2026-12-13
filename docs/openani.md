@@ -41,6 +41,14 @@ A producer can advertise `"garment_profile": true` in its `ready` message. Each 
 
 When the host requests `state.standing_arms`, a producer may return `"standing_arms": true` in the pose. The host then applies shoulder, upper arm, forearm, and wrist rotations relative to the standing pose for the current outfit.
 
+The host checks skirt clearance for both rotation conventions before solving hand contacts. The local solver can widen the profile using the last simulated skirt surface. The producer receives the stable profile of the visible outfit.
+
+### Motion presets and gestures
+
+Advertise `"motion_context": true` in `ready` to receive `state.motion_preset`. The bundled producer uses style 54 for `calm`, alternates between 18 and 41 every 24 seconds for `lively`, and uses 41 for `weight-shift`. An explicit `--style` pins the style. Preset gains and smoothing still apply.
+
+Two optional pose fields default to zero and false. A signed `support` in [−1, 1] contributes to planted weight transfer. Set `hem_contact` to true during intentional hem contact to suspend skirt clearance. General greeting and affection reactions cycle through supported variants. Explicit gesture commands keep the requested clip.
+
 ### Timing & Lifecycle
 
 The host holds one in-flight request and the latest pending sample. Startup allows 60 seconds and each sample allows 2 seconds. The desktop accepts replies up to 500 ms old, holds the last displayed base during a delay, and blends into the resumed stream. On stop it sends `{"type":"stop"}`, closes stdin, and reaps the process. Producers should exit promptly on stop or EOF.

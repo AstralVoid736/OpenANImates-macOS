@@ -143,6 +143,12 @@ def idle_blink(time_sec):
     return 0.0
 
 
+def pelvis_tilt(frame):
+    """Vertical component of the generated pelvis lateral axis, independent of yaw."""
+    w, x, y, z = frame[183:187]
+    return float(2 * (x * y + w * z))
+
+
 class AudioTimeline:
     """Continuous 24 kHz mono float32 speech buffer aligned to the 30 fps frame clock."""
 
@@ -196,11 +202,11 @@ class AudioTimeline:
                 return True
         return False
 
-    def speech_envelope(self, frame, fade_in=7.0, fade_out=20.0, segments=None):
-        """Smooth [0..1] envelope: 1.0 during queued speech, 0.0 in silence."""
+    def speech_envelope(self, frame, fade_in=7.0, fade_out=20.0, segments=None, body_motion=False):
+        """Fade speech in and out. Only body motion follows pauses inside the utterance."""
         segs = self.segments if segments is None else segments
         weight = 0.0
-        for s, e, _, _ in segs:
+        for s, e, _, states in segs:
             if frame < s - 1:
                 continue
             if s <= frame <= e:
@@ -209,6 +215,11 @@ class AudioTimeline:
                 w = 1.0 - smoothstep((frame - e) / fade_out)
             else:
                 w = 0.0
+            if body_motion:
+                # Soften pauses without cutting the face track or snapping on a syllable.
+                idx = min(frame - s, len(states) - 1)
+                voiced = states[max(0, idx - 4):idx + 5] == SPEAKING
+                w *= (0.50 + 0.50 * float(voiced.mean())) * min(1., 0.72 + (e - s) / (5 * FPS))
             if w > weight:
                 weight = w
         return weight
@@ -279,6 +290,9 @@ class GestureTimeline:
         pinned = None
         if self.clips_dir is not None and name in CLIPS and (self.clips_dir / name / "motion.npz").is_file():
             try:
+                # The push and return in heart-send are part of its hold.
+                _, (first, hold, release, last), (minimum, _) = CLIPS[name]
+                dur = max(dur, (hold - first + minimum + last - release) / FPS)
                 pinned = Pinned(name, start_frame / FPS, dur, source=self.clips_dir)
                 frames = len(pinned.clip)
             except Exception as exc:
@@ -348,7 +362,7 @@ class Body:
     def __init__(self, pack, face_pack, device, style, seed, leash, clips_dir=None):
         self.device = device
         self.leash = leash
-        self.style_id = int(style)
+        self.fixed_style = style
         self.ae = model.MotionAutoencoder(**pack["ae"]["options"]).to(device).eval()
         self.ae.load_state_dict(pack["ae"]["weights"])
         self.gestures = list(pack["body"]["gestures"])
@@ -357,8 +371,9 @@ class Body:
         self.stats = {key: value.to(device) if torch.is_tensor(value) else value for key, value in pack["body"]["stats"].items()}
         self.offsets = pack["body"]["offsets"]
         self.rest = pack["rest"]
-        self.style = torch.full((1,), self.style_id, dtype=torch.long, device=device)
         self.unnamed_style = self.flow.condition.style.num_embeddings - 1
+        if style is not None and not 0 <= style < self.unnamed_style:
+            raise ValueError(f"--style must be in 0..{self.unnamed_style - 1}")
         self.noise = torch.Generator(device=device).manual_seed(seed)
         self.steering = Steering()
         self.worn = cloth.describe(cloth.none(1, device))
@@ -381,11 +396,25 @@ class Body:
             self.face_rest = np.repeat(mean[None, :], HISTORY, axis=0).astype(np.float32)
 
     @torch.no_grad()
-    def window(self, first_frame, audio_snap=None, worn_snap=None, gesture_snap=None):
+    def window(self, first_frame, audio_snap=None, worn_snap=None, gesture_snap=None, preset=None):
         mel, turn, remaining, speaking = self.audio.window_conditioning(first_frame, self.device, audio_snap=audio_snap)
         gesture_id, cue, active_pinned = self.gestures_tl.window_conditioning(first_frame, self.device, snap=gesture_snap)
         gesturing = bool(gesture_id.item() > 0)
         garment = self.worn if worn_snap is None else worn_snap
+        # Keep a manner for a whole phrase. Rewinding the lookahead must select the same style.
+        style_id = self.fixed_style
+        if style_id is None:
+            phrase = first_frame
+            if audio_snap:
+                for start, end, _, _ in audio_snap[0]:
+                    if start - MEL_BEFORE // 2 <= first_frame < end:
+                        phrase = start
+                        break
+            style_id = {"calm": 54, "weight-shift": 41,
+                        "lively": (18, 41)[(phrase // (24 * FPS)) % 2]}.get(preset, 18)
+            if style_id >= self.unnamed_style:
+                style_id = 0
+        style = torch.full((1,), style_id, dtype=torch.long, device=self.device)
         if self.shown is None:
             start, root, yaw = self.rest, (0.0, 0.0), 0.0
         else:
@@ -406,14 +435,14 @@ class Body:
         noise = torch.randn(1, model.LATENT_TOKENS, model.LATENT_DIM, device=self.device, generator=self.noise)
 
         if speaking:
-            style_guidance, audio_guidance = strength(self.style_id, 1.5, 1.5)
+            style_guidance, audio_guidance = strength(style_id, 1.5, 1.5)
         elif gesturing:
             style_guidance, audio_guidance = 1.0, 1.5
         else:
             style_guidance, audio_guidance = 1.0, 1.0
 
         latent = self.flow.sample(
-            history, mel, turn, remaining, self.style, gesture_id, cue, anchor,
+            history, mel, turn, remaining, style, gesture_id, cue, anchor,
             steps=STEPS, guidance=audio_guidance, noise=noise,
             style_guidance=style_guidance, null_style=self.unnamed_style,
             garment=garment, command=command,
@@ -434,7 +463,7 @@ class Body:
                 fhist = ((torch.from_numpy(np.asarray(fstart, np.float32)).to(self.device) - fstats["face_mean"]) / fstats["face_std"])[None]
                 fnoise = torch.randn(1, WINDOW, FACE_DIM, device=self.device, generator=self.noise)
                 known = self.face_flow.condition.style.num_embeddings
-                fstyle = self.style if self.style_id < known else torch.zeros_like(self.style)
+                fstyle = style if style_id < known else torch.zeros_like(style)
                 fmel = mel
                 if "mel_mean" in fstats and "mel_std" in fstats:
                     raw_mel = mel * float(stats["mel_std"]) + float(stats["mel_mean"])
@@ -463,7 +492,7 @@ def main():
     parser.add_argument("--clips", type=Path, default=DEFAULT_CLIPS)
     parser.add_argument("--hf-repo", default=DEFAULT_HF_REPO, help="Hugging Face repo id for automatic weight download")
     parser.add_argument("--avatar", type=Path, required=True, help="the GLB or VRM avatar shown by the host")
-    parser.add_argument("--style", type=int, default=18, help="manner of motion, 0..82")
+    parser.add_argument("--style", type=int, help="pin motion style 0..82 instead of following the host preset")
     parser.add_argument("--seed", type=int, default=int(time.time()) % 100000)
     parser.add_argument("--leash", type=float, default=0.03,
                         help="share of the way back to the relaxed pose every idle window starts with, 0..1")
@@ -478,7 +507,9 @@ def main():
     face_pack = load_checkpoint(face_path) if face_path and face_path.is_file() else None
     rig = Rig(args.avatar, pack["rig"], set(first["bones"]))
     body = Body(pack, face_pack, args.device, args.style, args.seed, min(max(args.leash, 0.0), 1.0), clips_dir=args.clips)
-    reference = rig.rotations(features.decode(body.rest[-1:], body.offsets))
+    rest_frame = features.decode(body.rest[-1:], body.offsets)
+    reference = rig.rotations(rest_frame)
+    neutral_tilt = pelvis_tilt(rest_frame[0])
     made = []           # body rotations per frame
     face_made = []      # [52] ARKit face weights per frame (or None)
     source = []         # corresponding model body frames for rewinding
@@ -493,6 +524,8 @@ def main():
     worker_error = None
     idle_cfg = (0.26, 0.14, 0.07, 0.50)  # (torso_gain, arm_gain, hand_gain, smoothing)
     last_idle_wire = None
+    preset = None
+    expression = 1.0
     ema_rotvec = {}
     lock = threading.Lock()
     cond = threading.Condition(lock)
@@ -503,11 +536,17 @@ def main():
             dtype=np.float32,
         )
         rotations = rig.rotations(frames, heart_weight=heart_env)
+        speech_gain = {"calm": 0.70, "weight-shift": 0.90}.get(preset, 1.0)
+        rhythm = 1.0
+        if preset is not None:
+            seconds = (start_frame - 1 + np.arange(len(frames))) / FPS
+            rhythm = expression * (0.90 + 0.10 * np.sin(seconds * 0.53) + 0.06 * np.sin(seconds * 1.19))
         # Per-frame activity envelope (speech or commanded gesture) across [start_frame - 1 .. start_frame + WINDOW - 1]
         env = np.array(
             [
                 max(
-                    body.audio.speech_envelope(start_frame - 1 + idx, fade_in=7.0, fade_out=22.0),
+                    body.audio.speech_envelope(start_frame - 1 + idx, fade_in=7.0, fade_out=22.0,
+                                              body_motion=preset is not None) * speech_gain,
                     body.gestures_tl.envelope(start_frame - 1 + idx, fade_in=6.0, fade_out=14.0),
                 )
                 for idx in range(len(frames))
@@ -527,7 +566,8 @@ def main():
                 idle_gain = arm_gain
             else:
                 idle_gain = torso_gain
-            active_target = max(1.0, idle_gain)
+            idle_gain *= rhythm
+            active_target = np.maximum(1.0, idle_gain)
             gains = idle_gain + (active_target - idle_gain) * env
             if np.any(np.abs(gains - 1.0) > 1e-3) or smooth_amt > 0.01:
                 neutral = Rotation.from_quat(reference[name])
@@ -558,8 +598,7 @@ def main():
         elif last_sample is not None:
             from_frame = max(from_frame, last_sample + 2)
         keep = max(0, min(len(made), from_frame - base))
-        if keep >= len(made):
-            return
+        # A window can still be in flight even when there are no cached frames to trim.
         del made[keep:]
         del source[keep:]
         del face_made[keep:]
@@ -632,6 +671,7 @@ def main():
                     audio_snap = body.audio.snapshot()
                     gesture_snap = body.gestures_tl.snapshot()
                     worn_snap = body.worn
+                    preset_snap = preset
                     if needs_resync:
                         src_tail = list(source[-HISTORY:])
                         fsrc_tail = list(face_source[-HISTORY:]) if face_source else []
@@ -642,7 +682,8 @@ def main():
                 if src_tail is not None:
                     resync_body_from_source(src_tail, fsrc_tail)
                 frames, face_frames = body.window(
-                    first_frame, audio_snap=audio_snap, worn_snap=worn_snap, gesture_snap=gesture_snap
+                    first_frame, audio_snap=audio_snap, worn_snap=worn_snap, gesture_snap=gesture_snap,
+                    preset=preset_snap,
                 )
                 with lock:
                     if not append_window_locked(frames, face_frames, first_frame, gen):
@@ -671,12 +712,13 @@ def main():
         "type": "ready",
         "version": 1,
         "garment_profile": True,
+        "motion_context": True,
         "speech_audio": True,
         "face": body.face_flow is not None,
         "gestures": body.gestures,
     })
     print(
-        f"OpenANI-1 ready on {args.device}: {len(rig.joints)} joints, face={body.face_flow is not None}, gestures={len(body.gestures)}, style {args.style}",
+        f"OpenANI-1 ready on {args.device}: {len(rig.joints)} joints, face={body.face_flow is not None}, gestures={len(body.gestures)}, style {args.style if args.style is not None else 'auto'}",
         file=sys.stderr,
         flush=True,
     )
@@ -733,7 +775,7 @@ def main():
                                 rewind_future_locked(affected)
                     if actual is not None:
                         print(
-                            f"OpenANI-1 gesture queued: name={gname}, start_frame={actual}, dur={dur:.2f}s",
+                            f"OpenANI-1 gesture queued: name={gname}, start_frame={actual}, requested={dur:.2f}s",
                             file=sys.stderr,
                             flush=True,
                         )
@@ -747,28 +789,40 @@ def main():
             if kind != "sample":
                 continue
             state = request.get("state", {})
+            selected = state.get("motion_preset")
+            if selected not in ("calm", "lively", "weight-shift"):
+                selected = None
+            intensity = 1.0
+            if selected is not None:
+                intensity = {"Happy": 1.20, "Puzzled": 0.85, "Embarrassed": 0.72,
+                             "Frustrated": 0.80, "Irritated": 1.10}.get(state.get("reaction"), 1.0)
+                if state.get("contact") is not None or state.get("activity") != "Idle":
+                    intensity = 0.65
             idle_wire = state.get("idle")
-            if isinstance(idle_wire, dict) and idle_wire != last_idle_wire:
+            idle_changed = isinstance(idle_wire, dict) and idle_wire != last_idle_wire
+            if idle_changed:
                 new_cfg = (
                     float(np.clip(idle_wire.get("torso_gain", 0.40), 0.0, 1.2)),
                     float(np.clip(idle_wire.get("arm_gain", 0.24), 0.0, 1.0)),
                     float(np.clip(idle_wire.get("hand_gain", 0.10), 0.0, 0.6)),
                     float(np.clip(idle_wire.get("smoothing", 0.25), 0.0, 1.0)),
                 )
-                with lock:
-                    idle_cfg = new_cfg
-                    last_idle_wire = dict(idle_wire)
-                    rewind_future_locked((last_sample or 0) + 6)
             rows = state.get("garment")
-            changed = rows is not None and rows != worn
-            if changed:
+            garment_changed = rows is not None and rows != worn
+            if garment_changed:
                 profile = np.asarray(rows, dtype=np.float32)
                 if profile.shape != (cloth.BANDS, 8) or not np.isfinite(profile).all():
                     raise ValueError("garment must contain 18 finite bands of 8 bounds")
                 worn_desc = cloth.describe(torch.from_numpy(profile).to(body.device)[None])
+            if idle_changed or garment_changed or selected != preset or intensity != expression:
                 with lock:
-                    body.worn = worn_desc
-                    worn = rows
+                    preset, expression = selected, intensity
+                    if idle_changed:
+                        idle_cfg = new_cfg
+                        last_idle_wire = dict(idle_wire)
+                    if garment_changed:
+                        body.worn = worn_desc
+                        worn = rows
                     rewind_future_locked((last_sample or 0) + 6)
             at = request["time_ms"] * FPS / 1000.0
             with lock:
@@ -792,6 +846,9 @@ def main():
                 part = min(max(at - base - low, 0.0), 1.0)
                 before_rot = made[low]
                 after_rot = made[low + 1]
+                if preset is not None:
+                    roll = (1 - part) * pelvis_tilt(source[low]) + part * pelvis_tilt(source[low + 1]) - neutral_tilt
+                    hem = any(name == "hem" and s <= at < e for name, s, e, _ in body.gestures_tl.items)
                 f_pair = (face_made[low], face_made[low + 1]) if face_made and low + 1 < len(face_made) else None
             rotations = {}
             for name, before in before_rot.items():
@@ -800,6 +857,10 @@ def main():
                 mixed /= np.linalg.norm(mixed)
                 rotations[name] = [round(float(v), 6) for v in mixed]
             pose = {"type": "pose", "time_ms": request["time_ms"], "rotations": rotations}
+            if preset is not None:
+                limit = {"calm": 0., "lively": 0.32, "weight-shift": 0.45}[preset]
+                pose["support"] = limit * math.tanh(roll * 10.)
+                pose["hem_contact"] = hem
             if f_pair is not None:
                 f = (1.0 - part) * f_pair[0] + part * f_pair[1]
                 face_dict = {

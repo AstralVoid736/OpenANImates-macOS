@@ -51,9 +51,10 @@ impl Rig {
         world: &mut Vec<Mat4>,
         time_sec: f32,
         amount: f32,
+        support: f32,
     ) {
         let amount = amount.clamp(0., 1.);
-        if amount <= 1e-4 {
+        if amount <= 1e-4 && support.abs() <= 1e-4 {
             return;
         }
         let (Some(body), Some(&hips)) = (self.body(world), self.bones.get("hips")) else { return };
@@ -64,9 +65,9 @@ impl Rig {
         if feet.iter().any(Option::is_none) {
             return;
         }
-        // Slow ~10s natural sway with gentle settle on each supporting leg.
+        // Generated pelvis roll can lead the change without unpinning the feet.
         let raw = (time_sec * 0.62).sin();
-        let sway = raw.signum() * raw.abs().powf(0.9) * amount;
+        let sway = (raw.signum() * raw.abs().powf(0.9) * amount + support).clamp(-1., 1.);
         let lateral = sway * 0.015;
         let drop = sway.abs() * 0.005;
         let left_axis = body.up.cross(body.front).try_normalize().unwrap_or(Vec3::X);

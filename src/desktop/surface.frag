@@ -4,6 +4,7 @@ in vec2 uv;
 in vec4 maskAndAO;
 in vec4 specCoords;
 in vec2 normalUV;
+in vec2 damageUV;
 in vec3 cameraPosition;
 in vec4 lightClip;
 in vec3 cameraUVZ;
@@ -36,6 +37,7 @@ uniform bool catcher;
 uniform vec4 catcherStyle; // opacity, metre, shadow-map UV per unit of length
 uniform vec4 wallPlane, floorPlane; // view space: normal and its dot with a point of the plane
 uniform float catcherSpan; // depth of the shadow map in units of length
+uniform vec4 leftContact, rightContact; // view-space sole centres and contact radii
 uniform mat4 shadowMatrix;
 uniform sampler2D detailMap, cameraDepth;
 uniform vec3 shadowDirection, rimDepth, clipScale;
@@ -140,6 +142,10 @@ bool backdrop(out vec3 place){
     }
     return false;
 }
+float contactWeight(vec3 place, vec4 foot){
+    if(foot.w<=0.)return 0.;
+    return 1.-smoothstep(0.78,1.4,length(place-foot.xyz)/foot.w);
+}
 float thrownShadow(vec3 place){
     vec3 uvz=(shadowMatrix*vec4(place,1.)).xyz*0.5+0.5;
     if(uvz.z<=0.)return 0.;
@@ -147,25 +153,29 @@ float thrownShadow(vec3 place){
     float depth=min(uvz.z,1.-1./65535.);
     float turn=6.2831853*fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))));
     vec2 unit=catcherStyle.zw*catcherStyle.y; // one metre in shadow-map UV
+    float contact=0.;
+    if(abs(dot(floorPlane.xyz,place)-floorPlane.w)<0.0001*catcherStyle.y)
+        contact=max(contactWeight(place,leftContact),contactWeight(place,rightContact));
+    float threshold=depth-mix(0.002,0.0001,contact);
     // What is between the light and this place, and how far in front of it.
     float blockers=0.,nearest=0.;
     for(int tap=0;tap<8;++tap){
         float angle=turn+float(tap)*2.39996323;
-        vec2 at=uvz.xy+sqrt((float(tap)+0.5)/8.)*vec2(cos(angle),sin(angle))*0.07*unit;
+        vec2 at=uvz.xy+sqrt((float(tap)+0.5)/8.)*vec2(cos(angle),sin(angle))*mix(0.07,0.003,contact)*unit;
         if(any(lessThan(at,vec2(0.))) || any(greaterThan(at,vec2(1.))))continue;
         float seen=texture(casterDepth,at).r;
-        if(seen<depth-0.002){blockers+=1.;nearest+=seen;}
+        if(seen<threshold){blockers+=1.;nearest+=seen;}
     }
     if(blockers<0.5)return 0.;
     float gap=(depth-nearest/blockers)*catcherSpan/catcherStyle.y; // metres
-    // Close to what throws it a shadow is crisp; it softens as the gap grows.
-    float radius=clamp(0.012+0.11*gap,0.012,0.085);
+    // A leg higher up the light ray can make the estimated gap large even at the sole.
+    float radius=mix(clamp(0.012+0.11*gap,0.012,0.085),0.001,contact);
     float dark=0.;
     for(int tap=0;tap<16;++tap){
         float angle=turn+float(tap)*2.39996323;
         vec2 at=uvz.xy+sqrt((float(tap)+0.5)/16.)*vec2(cos(angle),sin(angle))*radius*unit;
         if(any(lessThan(at,vec2(0.))) || any(greaterThan(at,vec2(1.))))continue;
-        dark+=1.-step(depth-0.002,texture(casterDepth,at).r);
+        dark+=1.-step(threshold,texture(casterDepth,at).r);
     }
     float fade = 1.0 / (1.0 + 0.85 * max(gap, 0.0));
     return dark/16.*catcherStyle.x*fade;
@@ -187,15 +197,12 @@ void main(){
     vec4 texel=texture(baseMap,uv);
     float coverage=texel.a*alphaMode.x;
     if(nylonMask) {
-        vec2 at=(maskAndAO.xy-nylonOrigin)*nylonScale;
+        vec2 at=(damageUV-nylonOrigin)*nylonScale;
         vec2 size=vec2(textureSize(detailMap,0));
         if(all(greaterThanEqual(at,vec2(0.))) && all(lessThan(at,size))) {
-            vec2 pixelUV=at-0.5;
-            vec2 footprint=clamp(fwidth(pixelUV),0.001,1.);
-            vec2 subpixel=clamp((fract(pixelUV)-0.5)/footprint+0.5,0.,1.);
-            vec2 damage=texture(detailMap,(floor(pixelUV)+0.5+subpixel)/size).rg;
-            texel.rgb*=1.-0.45*damage.g;
-            coverage=mix(coverage,1.,damage.g)*damage.r;
+            vec2 damage=texture(detailMap,at/size).rg;
+            texel.rgb*=1.-0.21*damage.g;
+            coverage=mix(coverage,1.,damage.g*0.52)*damage.r;
         }
     }
     if(alphaMode.w>0.5)coverage=factor.a;

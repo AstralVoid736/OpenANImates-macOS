@@ -8,7 +8,7 @@ pub(super) struct Motion {
     crouch: [f32; 4],
     raise: [f32; 2],
     wrist_follow: [f32; 4],
-    reveal: [f32; 2],
+    pub(super) reveal: [f32; 2],
     panel_width_scale: f32,
     pub(super) depth: f32,
     lean_degrees: f32,
@@ -40,7 +40,10 @@ impl Motion {
         };
         let [start, bottom, push, standing] = self.crouch;
         let dip = progress(start, bottom) * (1. - progress(push, standing));
-        let raise = self.arm_lift(time);
+        let [show, clear] = self.reveal;
+        let toss = rig::task_anim::envelope(time, [self.raise[1], show, show, show + 0.30]);
+        let raise = self.arm_lift(time) * (1. - 0.24 * toss)
+            * (1. - progress(clear - 0.12, clear + 0.53));
         (dip, raise, self.turn_degrees.to_radians() * dip)
     }
 }
@@ -79,14 +82,14 @@ impl Change {
     }
 
     pub(super) fn update_geometry(&mut self, model: &Model, view: View, faces: &[Projected]) {
-        // Lock the curtain bounds once on the first frame so the black rectangle stays a constant
-        // size throughout the crouch, swap, and reveal instead of expanding mid-animation.
+        // Keep the first silhouette throughout the swap, even when the new rig is larger.
+        let motion = rig::task_anim::avatar_change_motion();
         if !self.bounds.is_positive() {
             for (_, triangle, ..) in faces {
                 for &p in triangle { self.bounds.extend_with(p); }
             }
         }
-        if self.target.is_some() {
+        if self.time < motion.reveal[1] {
             let left = model.anchor(Target::LeftHand);
             let right = model.anchor(Target::RightHand);
             let wrists = match (left, right) {
@@ -100,17 +103,37 @@ impl Change {
     }
 
     pub(super) fn paint(&mut self, painter: &egui::Painter, stage: Rect) {
+        if !self.bounds.is_positive() { self.bounds = stage; }
+        self.paint_panel(painter,stage,self.bounds,self.wrist_y);
+    }
+
+    fn paint_panel(&mut self, painter: &egui::Painter, stage: Rect, bounds: Rect, wrist_y: Option<f32>) {
         let motion = rig::task_anim::avatar_change_motion();
         let leave = rig::task_anim::ease(self.time, motion.reveal[0], motion.reveal[1]);
         if self.time <= motion.raise[0] || leave >= 1. { return; }
-        let bounds = if self.bounds.is_positive() { self.bounds.expand(5.) } else { stage };
+        let bounds = bounds.expand(5.);
         let margin = bounds.width() * (motion.panel_width_scale - 1.) * 0.5;
         let bounds = bounds.expand2(egui::vec2(margin, 0.));
-        let top = motion.panel_top(self.time, bounds, self.wrist_y);
-        let bottom = egui::lerp(bounds.bottom()..=bounds.top(), leave);
-        let panel = Rect::from_min_max(egui::pos2(bounds.left(), top), egui::pos2(bounds.right(), bottom));
+        let offset = if self.time < motion.raise[1] {
+            let mut travel = bounds;
+            travel.max.y = stage.bottom().max(bounds.bottom());
+            motion.panel_top(self.time, travel, wrist_y) - bounds.top()
+        } else {
+            let exit = stage.top().min(bounds.top());
+            let mut bottom = egui::lerp(bounds.bottom()..=exit, leave);
+            if let Some(y) = wrist_y {
+                let grip = rig::task_anim::envelope(leave, [0., 0.38, 0.64, 1.]);
+                bottom = egui::lerp(bottom..=y.clamp(exit, bounds.bottom()), grip);
+            }
+            bottom - bounds.bottom()
+        };
+        let panel = bounds.translate(egui::vec2(0., offset));
         painter.with_clip_rect(stage).rect_filled(panel, 0., Color32::BLACK);
-        let ctx = painter.ctx();
+        self.acknowledge_frame(painter.ctx());
+    }
+
+    fn acknowledge_frame(&mut self, ctx: &egui::Context) {
+        let motion = rig::task_anim::avatar_change_motion();
         if self.time >= motion.raise[1] && self.target.is_some() && !ctx.will_discard() {
             self.covered_at.get_or_insert_with(|| ctx.input(|i| i.time));
         }
@@ -145,8 +168,9 @@ impl App {
         } else {
             change.time += dt;
         }
-        self.state.avatar_swap_time = change.target.as_ref().map(|_| change.time);
-        self.avatar_change = if change.time < motion.reveal[1] { Some(change) } else { change.next.map(Change::new) };
+        let active = change.time < motion.reveal[1] + 0.68;
+        self.state.avatar_swap_time = active.then_some(change.time);
+        self.avatar_change = if active { Some(change) } else { change.next.map(Change::new) };
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 }

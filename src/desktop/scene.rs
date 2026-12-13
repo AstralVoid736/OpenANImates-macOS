@@ -28,6 +28,7 @@ pub struct Model {
     pub(super) metre: f32,
     pub(super) ground: Option<(Vec3, f32)>,
     pub(super) feet: [Option<(Vec3, Vec3, f32)>; 2],
+    pub(super) soles: [Option<f32>; 2],
     pub(super) nylon_faces: std::collections::HashMap<usize, super::nylon::Face>,
     pub(super) nylon_masks: std::collections::HashMap<usize, std::sync::Arc<super::nylon::Mask>>,
     pub(super) nylon_pose: std::collections::HashMap<usize, Vec<Vec3>>,
@@ -994,9 +995,9 @@ impl View {
         const CELL: f32 = 0.016;
         let mut mask = vec![0u8; W * H];
         let yaw = Quat::from_rotation_y(self.yaw);
-        let pitch = Quat::from_rotation_x(0.14);
+        let pitch = Quat::from_rotation_x(self.pitch);
         let ray = vec3(0.38, -0.66, -1.);
-        let floor = -1.0;
+        let floor = model.ground.map_or(-1., |(_, y)| y);
         let wall = -0.48;
         let times = |p: Vec3| ((floor - p.y) / ray.y, (wall - p.z) / ray.z);
         let edge =

@@ -26,6 +26,10 @@ fn merge(band: &mut [f32; 8], other: &[f32; 8]) {
     }
 }
 
+fn bounds(x: f32, z: f32) -> [f32; 8] {
+    [x, x, z, z, (x + z) * DIAG, (x - z) * DIAG, (-x + z) * DIAG, (-x - z) * DIAG]
+}
+
 pub(super) fn measure(faces: &[super::Face], hip: Vec3, body: super::super::stance::Body) -> Bands {
     let mut bands = [EMPTY; 18];
     for face in faces {
@@ -42,8 +46,7 @@ pub(super) fn measure(faces: &[super::Face], hip: Vec3, body: super::super::stan
                 continue;
             }
             let mut include = |p: Vec3| {
-                let (x, z) = (p.x, p.z);
-                merge(band, &[x, x, z, z, (x + z) * DIAG, (x - z) * DIAG, (-x + z) * DIAG, (-x - z) * DIAG]);
+                merge(band, &bounds(p.x, p.z));
             };
             for (a, b) in [(points[0], points[1]), (points[1], points[2]), (points[2], points[0])] {
                 if (lo..=hi).contains(&a.y) {
@@ -169,6 +172,45 @@ fn skirt_push(bands: &Bands, sign: f32, p: Vec3, margin: f32) -> Vec3 {
 }
 
 impl Rig {
+    // Cloth runs after contact IK. Only widen local clearance with the last simulated surface.
+    pub(super) fn include_skirt_motion(&self, bands: &mut Bands, world: &[Mat4], state: &Companion,
+        simulation: &super::super::skirt::Simulation)
+    {
+        use super::super::skirt::PhysicsKind::LowerCloth;
+        if !simulation.enabled_for(LowerCloth) || (simulation.is_original_mode() && self.has_original_physics()) {
+            return;
+        }
+        let (Some(body), Some(&hips)) = (self.body(world), self.bones.get("hips")) else { return };
+        let hip = self.scaled(world[hips].w_axis.truncate());
+        let rest = *bands;
+        for (&id, mesh) in &self.skirts {
+            if mesh.kind != LowerCloth || !self.arm_garments.iter().any(|&(i, _)| {
+                self.parts[i].vertex_group == id && self.parts[i].tags.visible(state)
+            }) {
+                continue;
+            }
+            for &point in simulation.skirt_points(id) {
+                let p = (point - hip) / self.scale;
+                let row = (p.dot(body.up) - BOTTOM) / STEP - 0.5;
+                if !(-1.0..18.0).contains(&row) { continue; }
+                let extent = bounds(-p.dot(body.side), p.dot(body.front));
+                let lower = row.floor() as i32;
+                for i in [lower, lower + 1] {
+                    let Some(band) = bands.get_mut(i as usize) else { continue };
+                    let base = rest[i as usize];
+                    if base[0] > base[1] { continue; }
+                    let weight = 1. - (row - i as f32).abs();
+                    let mut extra = base;
+                    merge(&mut extra, &extent);
+                    for j in 0..8 {
+                        extra[j] = base[j] + weight * (extra[j] - base[j]).clamp(-0.08, 0.08);
+                    }
+                    merge(band, &extra);
+                }
+            }
+        }
+    }
+
     pub(in super::super) fn garment(&self, state: &Companion) -> Bands {
         let mut result = [EMPTY; 18];
         for (index, bands) in &self.arm_garments {

@@ -13,7 +13,7 @@
     "crouch": [0.0, 0.46, 0.49, 1.09],
     "raise": [0.49, 1.14],
     "wristFollow": [0.0, 0.10, 0.85, 1.0],
-    "reveal": [1.54, 2.68],
+    "reveal": [1.34, 1.94],
     "panelWidthScale": 1.36,
     "depth": 0.76,
     "leanDegrees": 34,

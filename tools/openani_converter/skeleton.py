@@ -467,8 +467,7 @@ def normalize_skeleton(
 ) -> Tuple[Dict[str, str], List[dict], Dict[str, List[float]], bool, Dict[str, int]]:
     """Clean control bones, merge Rigify sub-segments, rename humanoid bones without collisions,
     and return `(humanoid_bone_names, twists, leaf_tips, is_tpose, orphaned)`, where `orphaned`
-    counts per mesh the vertices whose every authored bone was removed."""
-    authored_bones = {b.name for b in arm_obj.data.bones}
+    counts exported skinned vertices left without usable bone weights."""
     used_vgs: Set[str] = set()
     bone_parents: Set[str] = set()
     for m in meshes:
@@ -567,6 +566,9 @@ def normalize_skeleton(
         ("rightLowerLeg", "DEF-shin.R.001", "rightFoot", 0.4),
     )
 
+    # Apply the preserve list before moving weights and bone-parented attachments.
+    if preserve_bones:
+        merges = [(s, d) for s, d in merges if s not in preserve_bones]
     for src_b, dst_b in merges:
         for m in meshes:
             merge_vertex_group(m, src_b, dst_b)
@@ -614,8 +616,6 @@ def normalize_skeleton(
     ebones = arm_obj.data.edit_bones
 
     # Determine which bones to keep: all canonical humanoid bones + bone parents + weighted deform bones
-    if preserve_bones:
-        merges = [(s, d) for s, d in merges if s not in preserve_bones]
     merged_srcs = {s for s, _ in merges}
     keep_names: Set[str] = set(mapping.values()) | (bone_parents - merged_srcs)
     if preserve_bones:
@@ -808,8 +808,8 @@ def normalize_skeleton(
     body_kd_info = _build_body_weight_kdtree(meshes, mesh_roles, arm_obj)
     orphaned: Dict[str, int] = {}
     for m in meshes:
-        lost = _normalize_mesh_weights(m, arm_obj, authored_bones, body_kd_info)
-        if lost:
+        lost = _normalize_mesh_weights(m, arm_obj, body_kd_info)
+        if lost and (ground_mesh_names is None or m.name in ground_mesh_names):
             orphaned[m.name] = lost
 
     final_humanoid = {canon: canon for canon in mapping if canon in arm_obj.data.bones}
@@ -1169,7 +1169,7 @@ def _build_body_weight_kdtree(
         for v in m.data.vertices:
             vw: Dict[str, float] = {}
             for g in v.groups:
-                if g.weight > 1e-5 and g.group < len(vgs):
+                if math.isfinite(g.weight) and g.weight > 1e-5 and g.group < len(vgs):
                     bname = vgs[g.group].name
                     if bname in valid_bones and bname not in skip_bones:
                         vw[bname] = vw.get(bname, 0.0) + float(g.weight)
@@ -1189,7 +1189,6 @@ def _build_body_weight_kdtree(
 def _normalize_mesh_weights(
     mesh_obj: bpy.types.Object,
     arm_obj: bpy.types.Object,
-    authored_bones: Optional[Set[str]] = None,
     body_kd_info=None,
 ) -> int:
     """Guarantee <= 4 finite positive bone weights per vertex summing to 1.0,
@@ -1201,7 +1200,7 @@ def _normalize_mesh_weights(
     from mathutils import kdtree
 
     valid_bones = {b.name for b in arm_obj.data.bones if b.use_deform}
-    has_armature_mod = any(mod.type == "ARMATURE" for mod in mesh_obj.modifiers)
+    has_armature_mod = any(mod.type == "ARMATURE" and mod.object == arm_obj for mod in mesh_obj.modifiers)
     mask_vgs = {
         mod.vertex_group
         for mod in mesh_obj.modifiers
@@ -1211,14 +1210,6 @@ def _normalize_mesh_weights(
         for vg in mesh_obj.vertex_groups
         if vg.name.lower().startswith("mask_") or vg.name.lower().endswith("mask")
     }
-    removed_bones = {
-        vg.index for vg in mesh_obj.vertex_groups
-        if vg.name in (authored_bones or ()) and vg.name not in valid_bones and vg.name not in mask_vgs
-    }
-    bereft = {
-        v.index for v in mesh_obj.data.vertices
-        if any(g.group in removed_bones and g.weight > 1e-6 for g in v.groups)
-    } if removed_bones else set()
     orphaned = 0
     # Remove vertex groups matching neither any valid deform bone nor any Mask modifier
     for vg in list(mesh_obj.vertex_groups):
@@ -1226,7 +1217,7 @@ def _normalize_mesh_weights(
             mesh_obj.vertex_groups.remove(vg)
 
     bone_vg_ids = {vg.index for vg in mesh_obj.vertex_groups if vg.name in valid_bones}
-    if not bone_vg_ids and not (has_armature_mod and body_kd_info is not None):
+    if not bone_vg_ids and not has_armature_mod:
         return 0
 
     vgs = mesh_obj.vertex_groups
@@ -1235,7 +1226,12 @@ def _normalize_mesh_weights(
     self_wts: List[Dict[str, float]] = []
     missing_verts: List[int] = []
 
+    donor = {}
     for v in mesh_obj.data.vertices:
+        invalid = [g.group for g in v.groups if g.group in bone_vg_ids
+                   and (not math.isfinite(g.weight) or g.weight <= 1e-6)]
+        for gid in invalid:
+            vgs[gid].remove([v.index])
         pairs = [
             (g.group, g.weight)
             for g in v.groups
@@ -1256,10 +1252,13 @@ def _normalize_mesh_weights(
         if abs(total - 1.0) > 1e-4 or drop:
             for gid, w in keep:
                 vgs[gid].add([v.index], w / total, "REPLACE")
+        donor[v.index] = len(self_pts)
         self_pts.append(mw @ v.co)
         self_wts.append({vgs[gid].name: w / total for gid, w in keep})
 
-    if missing_verts:
+    if missing_verts and has_armature_mod:
+        used = {loop.vertex_index for loop in mesh_obj.data.loops}
+        missing_verts = [vi for vi in missing_verts if vi in used]
         self_kd = None
         if self_pts:
             self_kd = kdtree.KDTree(len(self_pts))
@@ -1267,22 +1266,36 @@ def _normalize_mesh_weights(
                 self_kd.insert(co, idx)
             self_kd.balance()
 
-        fallback_vg = (
-            vgs.get("hips")
-            or (next((vg for vg in vgs if vg.index in bone_vg_ids), None))
-        )
-        for vi in missing_verts:
+        # A sleeve can be closer to the torso than to its own next edge.
+        # Propagate from the weighted boundary before consulting spatial neighbours.
+        adjacent = {vi: [] for vi in missing_verts}
+        for edge in mesh_obj.data.edges:
+            a, b = edge.vertices
+            if a in adjacent:
+                adjacent[a].append(b)
+            if b in adjacent:
+                adjacent[b].append(a)
+        frontier = {vi for vi, neighbours in adjacent.items() if any(n in donor for n in neighbours)}
+        ordered = []
+        seen = set(frontier)
+        while frontier:
+            ordered.extend(sorted(frontier))
+            frontier = {n for vi in frontier for n in adjacent[vi] if n in adjacent and n not in seen}
+            seen.update(frontier)
+        ordered.extend(vi for vi in missing_verts if vi not in seen)
+        for vi in ordered:
             vw = mw @ mesh_obj.data.vertices[vi].co
             transferred: Dict[str, float] = {}
-            # Prefer Body KDTree when within 8 cm of body skin; otherwise same-mesh weighted neighbors
-            used_source = None
-            if body_kd_info is not None:
+            neighbours = [(None, donor[n], (self_pts[donor[n]] - vw).length)
+                          for n in adjacent[vi] if n in donor]
+            used_source = (neighbours, self_wts) if neighbours else None
+            if used_source is None and body_kd_info is not None:
                 bkd, bwts = body_kd_info
-                bfound = bkd.find_n(vw, 6)
-                if bfound and (bfound[0][2] <= 0.08 or self_kd is None):
+                bfound = [hit for hit in bkd.find_n(vw, 6) if hit[2] <= 0.08]
+                if bfound:
                     used_source = (bfound, bwts)
             if used_source is None and self_kd is not None:
-                sfound = self_kd.find_n(vw, 6)
+                sfound = [hit for hit in self_kd.find_n(vw, 6) if hit[2] <= 0.08]
                 if sfound:
                     used_source = (sfound, self_wts)
             if used_source is not None:
@@ -1294,12 +1307,14 @@ def _normalize_mesh_weights(
             top4 = sorted(transferred.items(), key=lambda kv: -kv[1])[:4]
             norm = sum(w for _, w in top4)
             if norm > 1e-8:
+                donor[vi] = len(self_pts)
+                self_pts.append(vw)
+                self_wts.append({name: w / norm for name, w in top4})
                 for bname, w in top4:
                     vg_dst = vgs.get(bname) or vgs.new(name=bname)
                     vg_dst.add([vi], w / norm, "REPLACE")
-            elif fallback_vg is not None:
-                fallback_vg.add([vi], 1.0, "REPLACE")
-                orphaned += vi in bereft
+            else:
+                orphaned += 1
     return orphaned
 
 
@@ -1334,6 +1349,8 @@ def transfer_tight_garment_weights(skin_meshes, tight_meshes, arm_obj):
         return
     surface = BVHTree.FromPolygons(points, triangles, all_triangles=True)
     skin_bones = set().union(*(w.keys() for w in weights))
+    leg_side = {side + part: side for side in ("left", "right")
+                for part in ("UpperLeg", "LowerLeg", "Foot", "Toes")}
     for obj in tight_meshes:
         groups = obj.vertex_groups
         nmat = obj.matrix_world.to_3x3().inverted_safe().transposed()
@@ -1350,8 +1367,6 @@ def transfer_tight_garment_weights(skin_meshes, tight_meshes, arm_obj):
             # Reject back-facing or opposite-side body hits (e.g. inner thigh picking up opposite leg)
             if hit_n.length_squared > 0.25 and vn.dot(hit_n) < 0.2:
                 continue
-            if abs(vw.x) > 0.02 and vw.x * hit.x < -0.005:
-                continue
             indices = triangles[face]
             a, b, c = (points[i] for i in indices)
             areas = (area_tri(hit, b, c), area_tri(a, hit, c), area_tri(a, b, hit))
@@ -1359,6 +1374,11 @@ def transfer_tight_garment_weights(skin_meshes, tight_meshes, arm_obj):
             for i, area in zip(indices, areas):
                 for name, weight in weights[i].items():
                     merged[name] = merged.get(name, 0.) + area * weight
+            # Inner thighs may be millimetres apart, even on the same side of world X=0.
+            sides = {leg_side[name] for _, name in current if name in leg_side}
+            if len(sides) == 1 and any(name in leg_side and leg_side[name] not in sides and w > 0.
+                                       for name, w in merged.items()):
+                continue
             total = sum(merged.values())
             if total <= 1e-12:
                 continue

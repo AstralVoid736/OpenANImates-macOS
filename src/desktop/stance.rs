@@ -146,8 +146,8 @@ impl Body {
     }
     pub fn shift(&self, stance: f32, recoil: f32) -> Vec3 {
         self.length
-            * (self.front * (-0.075 * stance + 0.024 * recoil)
-                - self.up * (0.018 * stance + 0.008 * recoil))
+            * (self.front * (-0.075 * stance + 0.041 * recoil)
+                - self.up * (0.018 * stance + 0.014 * recoil))
     }
     pub fn pitch(&self, angle: f32) -> Quat {
         Quat::from_axis_angle(self.up.cross(self.front).normalize(), angle)
