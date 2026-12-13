@@ -2,12 +2,12 @@ use super::{Action,Anchor,Controller,Object,Room,Offer,russian};
 use crate::ui::icons::Icon;
 
 #[derive(Default,Copy,Clone,PartialEq)]
-pub(super) enum Page { #[default] Root, Scenes(usize), Confirm(usize), Phases(usize) }
+pub(super) enum Page { #[default] Root, SofaInvite, Scenes(usize), Confirm(usize), Phases(usize) }
 
 #[derive(Copy,Clone,PartialEq)]
 pub(in crate::ui::game) enum Command {
     Catalog, Select(usize), Start(usize), Ask(usize), Accept, Decline,
-    Phases, Change(usize), Faster, Slower, Finish, Stop, Next, Previous, Back, Tv,
+    Phases, Change(usize), Faster, Slower, Finish, Stop, Next, Previous, Back, Tv, SofaInvite,
 }
 
 fn tr(ru:&'static str,en:&'static str)->&'static str {if russian() {ru} else {en}}
@@ -48,6 +48,7 @@ impl Controller {
             Previous => return (Icon::Chevron, 1),
             Back => Icon::Return,
             Tv => Icon::Tv,
+            SofaInvite => Icon::Lean,
         };
         (icon, 0)
     }
@@ -67,6 +68,7 @@ impl Controller {
         }
         if let Page::Confirm(i)=self.menu {return Some(self.library.entries.get(i)?.name.text(russian()).into());}
         if matches!(self.menu,Page::Scenes(_)) {return Some(tr("Сцены","Scenes").into());}
+        if self.menu==Page::SofaInvite {return Some(self.label(Command::SofaInvite).into());}
         None
     }
 
@@ -88,6 +90,7 @@ impl Controller {
             Finish=>tr("Завершить","Finish"),Stop=>tr("Прервать","Stop now"),
             Next=>tr("Ещё","More"),Previous=>tr("Предыдущие","Previous"),Back=>tr("Назад","Back"),
             Tv=>tr("Телевизор","Television"),
+            SofaInvite=>tr("Позвать полежать","Invite to relax"),
         }
     }
 }
@@ -139,6 +142,8 @@ impl Room {
                 choices.push(Stop);
             }
             true
+        } else if c.menu==Page::SofaInvite && obj==Object::Sofa {
+            return (true,vec![Action::OnShoulder,Action::AtFeet,Action::Scene(Back)]);
         } else if let Page::Confirm(i)=c.menu {
             if c.library.entries.get(i).is_some_and(|s|self.at_scene(obj,i) && s.shared)
                 && self.apartment.can_ask() {choices.push(Ask(i));}
@@ -152,13 +157,18 @@ impl Room {
                 && (0..c.library.entries.len()).any(|i|self.at_scene(obj,i)) {choices.push(Catalog);}
             false
         };
-        (exclusive,choices.into_iter().map(Action::Scene).collect())
+        let mut actions:Vec<_>=choices.into_iter().map(Action::Scene).collect();
+        if let Some(i)=actions.iter().position(|a|*a==Action::Scene(Tv)) {
+            if let Some(action)=self.guest_action() {actions.insert(i+1,action);}
+        }
+        (exclusive,actions)
     }
 
     pub(in crate::ui::game) fn scene_command(&mut self,obj:Object,command:Command) {
         use Command::*;
         let page=self.interactions.menu;
         let next=match command {
+            SofaInvite=>Some(Page::SofaInvite),
             Catalog=>Some(Page::Scenes(0)),Phases=>Some(Page::Phases(0)),
             Next|Previous=>{
                 let shift=|n:usize|if command==Next {n+1} else {n.saturating_sub(1)};

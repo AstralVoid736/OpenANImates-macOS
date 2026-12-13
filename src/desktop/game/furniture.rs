@@ -23,6 +23,11 @@ pub(super) const TABLE_HALF:Vec3=vec3(0.427,0.238,0.394);
 pub(super) const BED_FRAME:Vec3=vec3(-2.2,0.326,0.53);
 pub(super) const SOFA:Vec3=vec3(0.78,0.59,7.45);
 pub(super) const BATH:Vec3=vec3(6.052,0.302,5.808);
+pub(super) const DINING:Vec3=vec3(-1.568,0.389,6.252);
+pub(super) const DINING_CHAIRS:[Vec3;2]=[
+    vec3(DINING.x,0.45,DINING.z-0.884),vec3(DINING.x,0.45,DINING.z+0.884),
+];
+const CHAIR_HALF:Vec3=vec3(0.272,0.45,0.268);
 pub(super) const SLOTS:&[Slot]=&[
     slot("bed","bed",Bed,&["Bed"],BED_FRAME,vec3(0.67,BED_FRAME.y,1.13)),
     slot("bed_cabinet","cabinet",BedCabinet,&["BedCabinet"],vec3(-2.65,0.659,2.31),vec3(0.247,0.659,0.561)),
@@ -37,7 +42,9 @@ pub(super) const SLOTS:&[Slot]=&[
     slot("console","console",Console,&["Console"],vec3(3.587,0.344,7.45),vec3(0.217,0.186,0.449)),
     slot("tv_unit","cabinet",Solid,&["MediaUnit"],vec3(3.656,0.30,7.45),vec3(0.254,0.30,1.322)),
     slot("kitchen","kitchen",Kitchen,&["Kitchen"],vec3(-3.566,0.463,6.536),vec3(0.359,0.463,1.866)),
-    slot("dining_table","table",DiningTable,&["DiningTable"],vec3(-1.568,0.389,6.252),vec3(0.558,0.389,0.678)),
+    slot("dining_table","table",DiningTable,&["DiningTable"],DINING,vec3(0.558,0.389,0.678)),
+    slot("dining_chair_0","chair",DiningChair(0),&["DiningChair0"],DINING_CHAIRS[0],CHAIR_HALF),
+    slot("dining_chair_1","chair",DiningChair(1),&["DiningChair1"],DINING_CHAIRS[1],CHAIR_HALF),
     slot("workbench","workbench",Workbench,&["Workbench"],vec3(-2.51,0.453,9.292),vec3(0.946,0.453,0.392)),
     slot("bath","bathtub",Bath,&["Bath"],BATH,vec3(0.464,BATH.y,0.982)),
     slot("toilet","toilet",Toilet,&["Toilet"],vec3(5.148,0.419,5.015),vec3(0.226,0.419,0.357)),
@@ -46,7 +53,11 @@ pub(super) const SLOTS:&[Slot]=&[
 
 impl Slot {
     pub fn volume(&self,room:&Room) -> (Object,Vec3,Vec3) {
-        let p=if self.object==Chair { room.chair_pos()+vec3(0.,0.07,0.045) } else { self.centre };
+        let p=match self.object {
+            Chair=>room.chair_pos()+vec3(0.,0.07,0.045),
+            DiningChair(i)=>room.dining_position(i),
+            _=>self.centre,
+        };
         (self.object,p,self.half)
     }
 }

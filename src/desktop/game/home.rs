@@ -20,6 +20,8 @@ pub(super) struct Home {
     pub curtain:f32,
     slide:[f32;2],
     blanket:f32,
+    drape:Vec3,
+    drape_velocity:Vec3,
     pub level:u8,
     throw:usize,
     swap:bool,
@@ -121,6 +123,10 @@ impl Home {
         [smooth(self.slide[0]),smooth(self.slide[1]),self.blanket,self.throw as f32]
     }
 
+    pub fn throw_motion(&self,pressure:f32)->[f32;4] {
+        [self.drape.x,self.drape.y,(self.blanket-self.drape.z).clamp(-0.5,0.5),pressure]
+    }
+
     pub fn handle(&self,i:usize,eye:Vec3)->Vec3 {
         let side=(eye-jamb(i)).dot(normal(i)).signum();
         jamb(i)+Vec3::Y*1.06+normal(i)*(0.046*side)+along(i)*(0.458-0.98*smooth(self.slide[i]))
@@ -143,22 +149,34 @@ impl Home {
             wall(5.292,4.625,2.49,0.07), wall(5.292,6.965,2.49,0.07),
             wall(6.565,5.8,0.07,2.4), door(1,self.slide[1]),
             (Solid,vec3(-3.49,0.99,4.217),vec3(0.48,0.99,0.43)),
-            (Solid,vec3(-1.568,0.47,5.368),vec3(0.26,0.47,0.26)),
-            (Solid,vec3(-1.568,0.47,7.136),vec3(0.26,0.47,0.26)),
             (Workbench,vec3(-2.51,1.37,9.62),vec3(0.874,0.46,0.06)),
         ].into_iter().chain(SWITCHES.into_iter().enumerate().map(|(i,(p,n))|
             (Light(i),p,vec3(0.104,0.135,0.104)-n.abs()*0.07)))
     }
 
-    pub fn tick(&mut self,dt:f32) {
+    pub fn tick_doors(&mut self,dt:f32) {
         for (t,open) in self.slide.iter_mut().zip(self.open) {
             *t=(*t+if open { dt/0.85 } else { -dt/0.85 }).clamp(0.,1.);
         }
+    }
+
+    pub fn tick(&mut self,dt:f32,yaw:f32,pitch:f32) {
+        self.tick_doors(dt);
         let target=if self.swap { 0. } else { self.level as f32 };
         self.blanket+=(target-self.blanket).clamp(-dt*3.4,dt*2.35);
         if self.swap && self.blanket<=0. {
             self.throw=1-self.throw;
             self.swap=false;
+        }
+        // A critically damped spring lets the hood follow a turn while the
+        // hem settles behind the hands. The lap stays in the seat frame.
+        if self.blanket<=0. {
+            self.drape=Vec3::ZERO;
+            self.drape_velocity=Vec3::ZERO;
+        } else {
+            let turn=yaw.sin().atan2(yaw.cos());
+            let target=vec3((turn*0.72).clamp(-1.04,1.04),(pitch*0.45).clamp(-0.49,0.50),self.blanket);
+            super::follow(&mut self.drape,&mut self.drape_velocity,target,16.,dt);
         }
     }
 
@@ -183,6 +201,17 @@ impl Room {
     pub(super) fn sofa_access(&self)->bool {
         let delta=self.eye-super::furniture::SOFA;
         self.seat.is_none() && delta.x>0.72 && delta.z.abs()<1.65
+    }
+
+    pub(super) fn above_throw(&self, mut p:Vec3)->Vec3 {
+        let lap=smooth(self.home.blanket.min(1.));
+        if lap==0. {return p;}
+        let collar=smooth((self.home.blanket-1.).clamp(0.,1.));
+        // Keep the resting wrist outside the shawl when looking down.
+        let out=(p-self.eye)*vec3(1.,0.,1.);
+        p+=out.normalize_or_zero()*(0.39-out.length()).max(0.)*collar;
+        p.y+=(self.eye.y-0.306+0.12*collar-p.y).max(0.)*lap;
+        p
     }
 
     pub(super) fn set_door(&mut self,i:usize,open:bool) {

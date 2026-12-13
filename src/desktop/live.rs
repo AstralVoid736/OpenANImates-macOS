@@ -102,6 +102,7 @@ impl App {
             rig.live_blend = 0.0;
             rig.live_support = 0.;
             rig.live_weight_shift = 0.;
+            rig.live_step_mix = 0.;
         }
     }
     pub(super) fn tick_live(&mut self, ctx: &egui::Context) {
@@ -208,11 +209,21 @@ impl App {
             let preset = self.saved.openani.idle_preset;
             let gain = if rig.live_pose.is_none() { 0. }
                 else if preset.uses_weight_shift() { 1. }
-                else if rig.room_pose.is_none() { 0. }
+                else if rig.room_pose.is_none() && rig.selfie.is_none() { 0. }
                 else if preset==crate::openani::IdlePreset::Calm { 0.32 } else { 0.78 };
-            let want_ws = gain * self.saved.openani.idle_amplitude.clamp(0.0, 1.5);
-            let follow = 1. - (-5. * dt).exp();
-            let support = rig.live_pose.as_ref().map_or(0., |p| p.support)
+            let idle = rig.live_pose.as_ref().map_or(0., |p| {
+                if !preset.uses_weight_shift() { 1. }
+                else if p.hem_contact { 0. }
+                else { p.room_idle.unwrap_or(1.) }
+            });
+            let want_ws = gain * idle * self.saved.openani.idle_amplitude.clamp(0.0, 1.5);
+            // Settle onto both feet before the hands meet. Resume more slowly after the gesture.
+            let rate = if want_ws < rig.live_weight_shift { 10. } else { 4. };
+            let follow = 1. - (-rate * dt).exp();
+            let step = if preset.uses_weight_shift() && rig.live_pose.is_some() {1.} else {0.};
+            rig.live_step_mix += (step-rig.live_step_mix)*follow;
+            if (step-rig.live_step_mix).abs()<0.001 {rig.live_step_mix=step;}
+            let support = rig.live_pose.as_ref().map_or(0., |p| p.support) * idle
                 * self.saved.openani.idle_amplitude.clamp(0., 1.);
             rig.live_support += (support - rig.live_support) * follow;
             rig.live_weight_shift += (want_ws - rig.live_weight_shift) * follow;
@@ -327,7 +338,7 @@ impl App {
                     "Меняется ритм движений, корпус слегка смещается вслед за жестами. Паузы в речи смягчают движения рук."
                 }
                 IdlePreset::WeightShift => {
-                    "Мягкое смещение таза к опорной ноге и сгиб свободного колена с фиксацией стоп + живой верх тела."
+                    "Переносит вес с ноги на ногу, сгибает свободное колено, приподнимает пятку и иногда переступает."
                 }
             };
             theme::note(ui, desc);
@@ -397,7 +408,7 @@ fn sample_context(
     let mut sample = context(state, held);
     sample["garment"] = json!(rig.garment(state));
     sample["standing_arms"] = json!(rig.standing);
-    if rig.room_pose.is_some() { sample["room"] = json!(true); }
+    if rig.room_pose.is_some() || rig.selfie.is_some() { sample["room"] = json!(true); }
     sample["idle"] = openani.idle_wire();
     sample["motion_preset"] = json!(openani.idle_preset);
     sample

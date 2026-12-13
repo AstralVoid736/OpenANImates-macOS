@@ -1,6 +1,6 @@
 //! An invitation reserves a place, not a teleport. Walk to the aisle, turn,
 //! sit on the edge and only then swing the legs onto the cushion or into water.
-use super::{Action, Object, Room, Vec3, Quat, navigation::Floor, russian, smooth, vec3};
+use super::{Action, Mat4, Model, Object, Room, Vec3, Quat, navigation::Floor, russian, smooth, vec3};
 use super::super::rig::RelaxPose;
 use super::furniture::{BED_FRAME,SOFA,BATH};
 use std::f32::consts::FRAC_PI_2;
@@ -17,6 +17,8 @@ pub(super) struct Rest {
     pub progress:f32,
     pub leaving:bool,
     pub recline:f32,
+    pub covered:bool,
+    pub blanket:f32,
     feet_down:bool,
     edge:Vec3,
     side:f32,
@@ -45,7 +47,9 @@ impl Rest {
         self.edge+Vec3::X*if self.bath() { -0.49 } else { 0.585 }
     }
 
-    pub fn seated(self)->f32 { interval(self.progress,0.07,0.32) }
+    pub fn blanket_pressure(self)->f32 {
+        if self.kind==Action::OnShoulder {self.side*interval(self.progress,0.63,1.)} else {0.}
+    }
 
 }
 
@@ -55,8 +59,8 @@ impl super::walk::Resident {
     pub fn support(&self)->Option<RelaxPose> {
         let [height,head]=self.dimensions;
         let bed=self.bed>0.;
-        let together=self.rest.is_some_and(|s|s.kind==Action::Lie);
-        let feet_down=self.rest.is_some_and(|s|s.feet_down);
+        let together=!bed && self.rest.is_some_and(|s|s.kind==Action::Lie);
+        let feet_down=!bed && self.rest.is_some_and(|s|s.feet_down);
         let (t,edge,bath,feet,shoulder)=if bed {
             (self.bed,vec3(super::COMPANION_HIPS.x,2.*BED_FRAME.y+0.094,BED_FRAME.z-0.961),false,0.,0.)
         } else {
@@ -65,17 +69,23 @@ impl super::walk::Resident {
                 if together {-1.} else if slot.kind==Action::AtFeet {slot.side} else {0.},
                 if slot.kind==Action::OnShoulder {slot.side} else {0.})
         };
-        let sit=interval(t,0.07,0.32);
+        let sit=interval(t,0.092,0.32);
         let transfer=rim_transfer(t);
         let swing=if bath { turn_on_rim(transfer) } else { interval(t,0.37,0.73) };
-        let lean=if bath {interval(transfer,0.75,1.)} else {interval(t,if bed {0.66} else {0.57},1.)};
+        let lean=if bath {interval(transfer,0.73,0.98)} else {interval(t,if bed {0.64} else {0.56},0.968)};
         let bath_turn=self.rest.filter(|s|bath && s.bath()).map_or(0.,|s|s.side);
+        let check=if bed {1.} else {self.rest.map_or(1.,|s|s.side)};
         let recline=self.rest.map_or(0.,|s|smooth(s.recline));
         let yaw=self.yaw+FRAC_PI_2*swing*(bath_turn-feet);
         let tilt=if bed {-1.49} else if bath_turn>0. {-0.55} else if bath {0.075-0.545*recline}
             else if together {-1.46} else if feet!=0. {-1.39} else {-0.095};
-        let mut pivot=self.position.lerp(edge,0.29*interval(t,0.,0.15)+0.71*interval(t,0.10,0.32));
-        pivot.y=height+(edge.y-height)*sit-0.017*(interval(t,0.26,0.32)-interval(t,0.32,0.39));
+        // Test the support with one foot before transferring the hips. Reverse
+        // this same path when rising, including the cushion compression.
+        let load=interval(t,0.,0.08)-interval(t,0.08,0.19);
+        let mut pivot=self.position.lerp(edge,0.27*interval(t,0.021,0.16)+0.73*interval(t,0.113,0.32));
+        pivot+=Quat::from_rotation_y(self.yaw)*Vec3::X*(check*0.025*load);
+        pivot.y=height+(edge.y-height)*sit-0.012*load
+            -0.017*(interval(t,0.26,0.32)-interval(t,0.32,0.39));
         if bed {
             // Shift weight to the palms twice rather than sliding a metre on a mattress.
             let first=interval(t,0.36,0.60);
@@ -103,7 +113,11 @@ impl super::walk::Resident {
         let aisle=local*(self.position-pivot);
         let rim=local*(GUEST_RIM+Vec3::Y*(2.*BATH.y+0.035)-pivot);
         let roll=if feet_down {-feet*0.26} else {-shoulder*0.49};
+        let sink=if bath {0.} else {0.012*(interval(t,0.79,0.94)-interval(t,0.94,1.))};
+        pivot.y-=sink;
         Some(RelaxPose {time:t,bed,together,feet_down,pivot,yaw,aisle,sit,swing,tilt:tilt*lean,
+            check,ground:0.018*super::walk::rug(self.position),
+            blanket:self.rest.map_or(0.,|s|smooth(s.blanket)),
             roll:roll*lean,bath,bath_turn,transfer,rim,feet})
     }
 }
@@ -143,6 +157,108 @@ impl Room {
         self.can_lift && self.resident_available()
     }
 
+    pub(super) fn guest_uses_throw(&self)->bool {
+        self.resident.rest.is_some_and(|s|s.covered || s.blanket>0.)
+    }
+
+    pub(super) fn guest_action(&self)->Option<Action> {
+        let slot=self.resident.rest?;
+        if self.seat!=Some(Object::Sofa) || !slot.sofa() || slot.leaving || slot.progress<1.
+            || self.busy_hand() || self.motion.is_some() {return None;}
+        Some(if slot.covered {Action::UncoverGuest} else {Action::CoverGuest})
+    }
+
+    // Seven sections from ankle to collar. Each gives the centre, half-width
+    // and outward arch of the sheet in room space. No per-vertex CPU skinning.
+    pub(super) fn guest_drape(&self,model:&Model,world:Mat4)->[[f32;4];21] {
+        let mut rows=[[0.;4];21];
+        if !self.guest_uses_throw() {return rows;}
+        let Some(pose)=self.resident.support().filter(|s|s.blanket>0.) else {return rows;};
+        let at=|p:Vec3|world.transform_point3(p);
+        let axis=|v:Vec3|world.transform_vector3(v).normalize_or_zero();
+        let (side,up,front)=(axis(Vec3::X),axis(Vec3::Y),axis(Vec3::Z));
+        let hips=model.anchor(crate::Target::Backside).map_or(pose.pivot,at);
+        let [shoulders,elbows,knees]=model.blanket_joints.map(|pair|pair.map(|p|p.map(at)));
+        let mid=|[l,r]:[Vec3;2]| (l+r)*0.5;
+        let neck=shoulders.map_or(hips+up*(self.resident.dimensions[1]*0.79),mid);
+        let width=|pair:Option<[Vec3;2]>,pad:f32,min:f32|pair.map_or(min,|[l,r]|
+            (0.5*l.distance(r)+pad).clamp(min,0.355));
+        let chest=width(shoulders,0.105,0.237);
+        let arm=width(elbows,0.080,chest);
+        let hanging=pose.feet_down || pose.feet==0.;
+        let shin=if hanging {Vec3::X} else {Vec3::Y};
+        let across=if hanging {Vec3::NEG_Z} else {side};
+        let legs=width(knees,0.122,0.245);
+        let ankle=match model.feet {
+            [Some((l,_,_)),Some((r,_,_))]=>at((l+r)*0.5),
+            _ if hanging=>vec3(hips.x+0.48,0.115,hips.z),
+            _=>hips-up*self.resident.dimensions[0],
+        };
+        let knee=knees.map_or_else(|| if hanging {vec3(ankle.x,hips.y,ankle.z)}
+            else {hips.lerp(ankle,0.51)},mid);
+        let knee_out=(shin+Vec3::Y).normalize();
+        let thigh=(across+side).try_normalize().unwrap_or(side);
+        let sections=[
+            (ankle,across*legs,shin*0.145),
+            (ankle.lerp(knee,0.62),across*legs,shin*0.132),
+            (knee,across*(legs+0.016),knee_out*0.149),
+            (hips.lerp(knee,0.62),thigh*(legs+0.033),Vec3::Y*0.162),
+            (hips+Vec3::Y*0.043,side*arm,front*0.199+Vec3::Y*0.057),
+            (hips.lerp(neck,0.51),side*arm,front*0.223),
+            (neck+up*0.016,side*chest,front*0.143),
+        ];
+        for (row,(centre,span,rise)) in rows.chunks_exact_mut(3).zip(sections) {
+            row.copy_from_slice(&[centre,span,rise].map(|v|v.extend(0.).to_array()));
+        }
+        rows[0][3]=pose.blanket;
+        rows
+    }
+
+    // Keep the wheel stable across short-lived gestures. Recheck availability
+    // on selection, including after the sit and uncover steps.
+    pub(super) fn sofa_choices(&self)->Vec<Action> {
+        use Action::*;
+        let seated=self.seat==Some(Object::Sofa);
+        let mut choices=vec![if seated {WatchTv} else {Sit}];
+        if !self.busy_hand() {
+            if self.resident.rest.is_some_and(|s|s.sofa() && !s.leaving) {
+                choices.extend(self.guest_action());
+                choices.push(AskUp);
+            } else {
+                choices.push(Lie);
+                if self.recline==0. {choices.push(Scene(super::interactions::Command::SofaInvite));}
+            }
+        }
+        if !seated {return choices;}
+        if self.recline>0. {
+            choices.push(Rest);
+        } else {
+            for (i,a) in [(1,BlanketLap),(2,BlanketShoulders),(3,BlanketTent)] {
+                if self.home.level!=i {choices.push(a);}
+            }
+            if self.home.level>0 {
+                if !self.guest_uses_throw() {choices.push(SwapThrow);}
+                choices.push(Uncover);
+            }
+        }
+        choices.push(Stand);
+        choices
+    }
+
+    pub(super) fn sofa_blocker(&self)->Option<&'static str> {
+        let (ru,en)=if self.busy_hand() {
+            ("Сначала освободи руки","Free your hands first")
+        } else if !self.interactions.recline_rig {
+            ("Для отдыха нужна модель с тазом и стопами","Resting requires a rig with hips and feet")
+        } else if self.resident.rest.is_some_and(|s|s.bath() && !s.leaving) {
+            ("Сначала позови компаньона из ванны","Ask your companion to leave the bath first")
+        } else if !self.interactions.sofa_ready() || self.resident.rest.is_some() || self.resident.bag.is_some()
+            || self.apartment.reserved(Object::Resident) || self.carry.is_some() || self.drink.service.is_some() {
+            ("Дай компаньону закончить действие","Let your companion finish first")
+        } else {return None;};
+        Some(if russian() {ru} else {en})
+    }
+
     pub(super) fn resident_available(&self)->bool {
         let r=&self.resident;
         r.rest.is_none() && r.bag.is_none() && !r.resting && r.bed==0.
@@ -177,6 +293,7 @@ impl Room {
             if let Some(i)=self.nearest_duck() { list.push(TakeDuck(i)); }
             if !self.water.airborne() {list.push(if self.water.ducks { HideDucks } else { ShowDucks });}
             if here { list.push(Stand); }
+            if self.held_item().is_some() {list.retain(|a|matches!(a,SitRim|Stand));}
         }
         list
     }
@@ -191,7 +308,13 @@ impl Room {
     }
 
     pub(super) fn invite_rest(&mut self,kind:Action) {
-        if !self.can_invite() { return; }
+        if kind==Action::InviteBath {
+            if !self.can_invite() {return;}
+        } else {
+            if self.sofa_blocker().is_some() {return;}
+            self.apartment.suspend();
+            self.resident.resting=false;
+        }
         // Pick once per invitation. Reversing the motion must use the same feet.
         let mut variant=[0u8];
         let feet_down=matches!(kind,Action::Lie|Action::AtFeet)
@@ -208,7 +331,7 @@ impl Room {
         self.resident.stop_walking();
         let side=if kind==Action::InviteBath {1.} else {side};
         self.resident.rest=Some(Rest {kind,edge,side,heading,feet_down,recline:0.,
-            change_side:None,progress:0.,leaving:false,wait:0.});
+            change_side:None,progress:0.,leaving:false,wait:0.,covered:false,blanket:0.});
         if let Some(audio)=&self.audio {
             audio.prepare(if kind==Action::InviteBath { Object::Bath } else { Object::Sofa });
         }
@@ -222,7 +345,19 @@ impl Room {
     // and pivot steps still own the approach, including automatic doors.
     pub(super) fn rest_step(&mut self,dt:f32)->bool {
         let Some(mut slot)=self.resident.rest else { return false; };
-        if slot.sofa() && self.seat!=Some(Object::Sofa) { slot.leaving=true; }
+        if slot.sofa() {
+            if !self.on_sofa() || self.stand_requested {slot.leaving=true;}
+            if slot.leaving && slot.blanket>0. {
+                self.resident.rest=Some(slot);
+                return true;
+            }
+            // A reserved place must not replace the bed rise or put both
+            // participants on the outer cushion while the player turns.
+            if !slot.leaving && slot.progress==0. {
+                if self.resident.bed>0. {return false;}
+                if self.seat.is_none() || (slot.kind==Action::Lie && self.recline<1.) {return true;}
+            }
+        }
         if slot.leaving && slot.progress==0. {
             self.resident.rest=None;
             self.resident.stop_walking();
@@ -252,9 +387,9 @@ impl Room {
             if !self.resident.focused() { return true; }
         }
         if slot.progress==0. && !self.resident.facing_target() { return false; }
-        if slot.progress==0. && (slot.heading-self.resident.yaw).cos()<0.9998 {
+        if slot.progress==0. && (slot.heading-self.resident.yaw).cos()<0.99998 {
             let delta=slot.heading-self.resident.yaw;
-            self.resident.yaw+=delta.sin().atan2(delta.cos()).clamp(-dt*3.1,dt*3.1);
+            self.resident.align(delta,3.1,dt);
             return true;
         }
         let old=slot.progress;

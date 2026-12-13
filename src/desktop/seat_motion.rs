@@ -45,7 +45,75 @@ fn resting_hands(started_at: u64, now: u64) -> (f32, f32) {
     if (slot % 4 < 2) == lead_first { (weight, 0.) } else { (0., weight) }
 }
 
+pub(super) struct Lap {
+    center: Vec3,
+    side: Vec3,
+    front: Vec3,
+    thighs: [Vec3; 2],
+    width: f32,
+    length: f32,
+    blend: f32,
+}
+
+impl Lap {
+    pub(super) fn supports(&self, p: Vec3) -> bool {
+        let d = (p - self.center) / self.length;
+        (-0.18..-0.045).contains(&d.y)
+            && d.dot(self.side).abs() < 0.18
+            && (-0.17..0.055).contains(&d.dot(self.front))
+    }
+
+    pub(super) fn drape(&self, panel: &[(usize, Vec3)], points: &mut [Vec3]) {
+        if self.blend <= 0. { return; }
+        let radius = (self.width * 0.49).clamp(self.length * 0.078, self.length * 0.12);
+        for &(i, rest) in panel {
+            // Front folds follow the two thighs. Side pleats turn gradually
+            // into the rear panel, which hangs down behind the seat.
+            let across = (0.5 + rest.x / self.width).clamp(0., 1.);
+            let thigh = self.thighs[1].lerp(self.thighs[0], across);
+            let span = thigh.length();
+            if span < 1e-5 { continue; }
+            let along = thigh / span;
+            let front = ease(rest.z / radius, -0.65, 0.52);
+            let drop = (-rest.y).max(0.);
+            let waist = ease(-rest.y / radius, -0.55, 0.85);
+            let outer = (rest.x.abs() - self.width * 0.5).max(0.);
+            let clearance = (radius * radius - outer * outer).max(0.).sqrt();
+            let height = clearance + radius * 0.09 + (rest.z - radius) * 0.22;
+            let normal = (Vec3::Y - along * along.y).normalize_or_zero();
+            let origin = self.center + self.side * rest.x;
+            let lap = origin + along * drop.min(span) + normal * height
+                - Vec3::Y * (drop - span).max(0.);
+            let hanging = origin + self.front * rest.z + Vec3::Y * rest.y;
+            let target = hanging.lerp(lap, front);
+            // Keep the simulator's small folds, limit how far a rising leg can carry the hem.
+            let delta = points[i] - target;
+            let guided = target + delta.clamp_length_max(radius * 0.14);
+            points[i] = points[i].lerp(guided, self.blend * waist);
+        }
+    }
+}
+
 impl Rig {
+    pub(super) fn seated_lap(&self, body: super::super::stance::Body, world: &[Mat4],
+        state: &Companion, reach: Option<Target>) -> Option<Lap> {
+        let thigh = |a: &str, b: &str| -> Option<Vec3> {
+            Some((world[*self.bones.get(b)?].w_axis - world[*self.bones.get(a)?].w_axis).truncate() * self.scale)
+        };
+        let thighs = [thigh("leftUpperLeg", "leftLowerLeg")?, thigh("rightUpperLeg", "rightLowerLeg")?];
+        let side = (body.side - Vec3::Y * body.side.y).try_normalize()?;
+        let mut front = side.cross(Vec3::Y);
+        if front.dot(thighs[0] + thighs[1]) < 0. { front = -front; }
+        let manual = matches!(reach, Some(Target::Hem(_))) || matches!(state.activity(), Activity::Lift(_));
+        Some(Lap {
+            center: self.scaled(body.center), side, front, thighs,
+            width: body.width * self.scale, length: body.length * self.scale,
+            blend: if manual { 0. } else {
+                ease(state.ledge_seat_blend, 0.23, 0.78) * (1. - state.torso_hold).clamp(0., 1.)
+            },
+        })
+    }
+
     pub(in crate::ui) fn ledge_anchor(&self) -> Vec3 {
         let hips = self.middle();
         // Stable drag probe. The skinned pelvis supplies the final contact height.
@@ -120,12 +188,21 @@ impl Rig {
             + forward * (0.036 * anticipation - 0.046 * sit)
             + up * (0.022 * anticipation - 0.018 * sit - 0.019 * cushion))
             * body.length;
-        let rotation = if style.lying() {
+        let mut rotation = if style.lying() {
             roll * yaw
         } else {
             Quat::from_axis_angle(forward, 0.048 * sit * lead)
                 * Quat::from_axis_angle(pitch, -0.13 * sit) * yaw
         };
+        // Keep both hip sockets level on an imported skirt rig. The spine
+        // still carries the pose-specific lean and idle weight shifts.
+        if !style.lying() && self.parts.iter().any(|part| !part.seat_panel.is_empty()) {
+            let axis = rotation * body.side;
+            if let Some(level) = (axis - up * axis.y).try_normalize() {
+                let correction = Quat::from_rotation_arc(axis, level);
+                rotation = Quat::IDENTITY.slerp(correction, sit) * rotation;
+            }
+        }
         let pivot = world[hips].w_axis.truncate();
         let pelvis = pivot + rotation * (body.center - pivot);
         let pad = if pose == Side { 0.18 } else { 0.12 };

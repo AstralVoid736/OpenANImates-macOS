@@ -59,6 +59,8 @@ impl Section {
                 "Seat"|"Base"|"Drawer0"|"Drawer1"|"Drawer2"=>Some(vec3(0.,0.035,0.53)),
                 "CurtainA"|"CurtainB"=>Some(vec3(0.18,0.07,0.04)),
                 "Beanbag0"|"Beanbag1"=>Some(vec3(0.08,0.18,0.08)),
+                "DiningChair0"|"DiningChair1"=>Some(vec3(0.,0.,super::dining::TRAVEL)),
+                "Kitchen"|"DiningTable"=>Some(Vec3::ZERO),
                 "Sofa"=>Some(vec3(0.04,0.05,0.)),
                 "Sash0"|"Sash1"|"Slider"=>Some(vec3(0.,0.,1.1)),
                 "Ceiling"|"Strip"|"PowerButton"|"CaseLed"=>Some(Vec3::splat(0.01)),
@@ -73,7 +75,7 @@ impl Section {
             "BathShell"|"Bath"|"Vanity"|"Toilet"=>BATH,
             "BathJet"|"BathFoam"=>SUDS,
             "DuckA"|"DuckB"=>TOYS,
-            "HallFloor"|"HallShell"|"HallRug"|"Kitchen"|"DiningTable"|"DiningChairs"|
+            "HallFloor"|"HallShell"|"HallRug"|"Kitchen"|"DiningTable"|"DiningChair0"|"DiningChair1"|
             "MediaUnit"|"Console"|"Television"|"Workbench"|"Sofa"|"ThrowA"|"ThrowB"|
             "EntryShell"|"Entrance"|"HallRockers"|"HallCurtains"=>LIVING,
             "BathDoor"|"HallLights"=>LIVING|BATH,
@@ -100,7 +102,8 @@ const PARTS: &[&str] = &["Room","Base","Seat","Cup","CurtainA","CurtainB","Slide
     "TaskArm","TaskShade","StickGrip","PackGrip","CupGrip","ChessLid",
     "ChessPawn","ChessKnight","ChessBishop","ChessRook","ChessQueen","ChessKing",
     "StudioDoor","BathDoor","ThrowA","ThrowB","Roof","HallLights","Stage","Sofa","HallRockers",
-    "BathWater","BathJet","BathFoam","DuckA","DuckB","HallCurtains"];
+    "BathWater","BathJet","BathFoam","DuckA","DuckB","HallCurtains",
+    "Hammer","DiningChair0","DiningChair1","Kitchen","DiningTable"];
 const MATERIALS: &[&str] = &["solid","wood","metal","fabric","flowers","ceramic","drape",
     "left","right","glow","bulb","poster","rug","net","wall","sky","field","paper",
     "flute","pane","sun","shadow","hand","canopy","shade","locator","reflector",
@@ -108,7 +111,7 @@ const MATERIALS: &[&str] = &["solid","wood","metal","fabric","flowers","ceramic"
     // 35..41 are also selected dynamically by the corresponding rig parts.
     "meter","pour","power","strip","pilot","level","label",
     "print","pages","leaf","key","walnut","plaster","suede","enamel","brew",
-    "hall","entry","bath","television","lit","throw","tile","water","foam","mirror"];
+    "hall","entry","bath","television","lit","throw","tile","water","foam","mirror","shawl"];
 
 impl Scene {
     pub fn load(bytes: &[u8], furniture:&[u8]) -> Result<Self,String> {
@@ -277,10 +280,19 @@ impl Room {
     }
 
     pub(super) fn action_hand(&self,obj:Object,action:Action)->HandSide {
-        if self.drink.held { return self.drink.hand; }
-        if self.kit.in_hand() { return self.kit.hand; }
-        if self.remote.held { return self.remote.hand; }
-        if self.water.held.is_some() { return self.water.hand; }
+        use Action::*;
+        if self.drink.held {
+            return if matches!(action,Drink|SetCup) {self.drink.hand} else {self.drink.hand.opposite()};
+        }
+        if self.kit.in_hand() {
+            return if matches!(action,Inhale|Ignite|Snuff) {self.kit.hand} else {self.kit.hand.opposite()};
+        }
+        if self.remote.held {
+            return if action==SetRemote {self.remote.hand} else {self.remote.hand.opposite()};
+        }
+        if self.water.held.is_some() {
+            return if matches!(action,TossDuck(_)) {self.water.hand} else {self.water.hand.opposite()};
+        }
         let ahead=|direction:Vec3| self.eye+direction;
         // From the front the shoulders are parallel to the drawer faces.
         // Turning the view to the handle must not change which hand is nearer.
@@ -295,6 +307,10 @@ impl Room {
             Object::Game(i)=>(Self::game_at(i,self.game_box==Some(i)),ahead(Vec3::X)),
             Object::Book(i)=>(Self::book_at(i),ahead(-Vec3::X)),
             Object::Chair=>(self.chair_pos(),ahead(-Vec3::Z)),
+            Object::DiningChair(i)=>{
+                let offset=super::dining::side(i,self.standing.x)*super::dining::back(i).z;
+                return if offset>0. {HandSide::Left} else {HandSide::Right};
+            }
             Object::Closet=>(vec3(2.011,1.14,0.832+self.slide),ahead(Vec3::X)),
             Object::Curtain=>(self.curtain_grip(self.eye),ahead(-Vec3::X)),
             Object::HallCurtain=>(self.home.curtain_grip(self.eye.x),ahead(Vec3::Z)),
@@ -326,10 +342,14 @@ pub(super) struct Pose {
     pub seated: [f32;4],
     pub joints: [f32;4],
     pub contact: [f32;4],
+    pub free_contact: [f32;4],
     pub rocker: f32,
     pub lounge: [f32;4],
     pub opponent: [f32;4],
     pub home: [f32;4],
+    pub throw_motion: [f32;4],
+    pub guest_drape: [[f32;4];21],
+    pub dining: [f32;4],
     pub water: [f32;4],
     pub filling: bool,
     pub ducks: [Mat4;2],
@@ -352,6 +372,17 @@ pub(super) struct Pose {
 }
 
 impl Pose {
+    // Keep the item and its fingers attached while the other wrist reaches.
+    fn reach(&mut self, wrist:Mat4, contact:[f32;4]) {
+        if self.contact[0]!=0. && self.contact[3]!=contact[3] {
+            self.support=wrist;
+            self.free_contact=contact;
+        } else {
+            self.hand=wrist;
+            self.contact=contact;
+        }
+    }
+
     pub fn new(room: &Room,model:&Model,transform:Mat4) -> Self {
         use Action::*;
         const TILT: f32 = 0.115;
@@ -359,6 +390,8 @@ impl Pose {
         let (accessories,cigarette,smoking,draw)=room.smoking_pose();
         let bag=room.bag();
         let pressure=|i| if bag==Some(i) { room.sitting } else { 0. };
+        let chair=room.dining_seat();
+        let load=|i| if chair==Some(i) {room.sitting} else {0.};
         let opponent=room.resident.bag.map_or([0.;4],|i| {
             let at=super::walk::Resident::bag_anchor(i);
             [at.x,at.z,i as f32,super::smooth(((room.resident.sit-0.45)/0.42).clamp(0.,1.))]
@@ -370,6 +403,9 @@ impl Pose {
             cup, hand:Mat4::IDENTITY, support:Mat4::IDENTITY,
             lounge:[pressure(0),pressure(1),room.sash,room.latch],opponent,
             home:room.home.pose(),
+            throw_motion:room.home.throw_motion(room.resident.rest.map_or(0.,super::rest::Rest::blanket_pressure)),
+            guest_drape:room.guest_drape(model,transform),
+            dining:[-super::dining::TRAVEL*room.dining[0],super::dining::TRAVEL*room.dining[1],load(0),load(1)],
             water:room.water_pose(),
             filling:room.water.filling,
             ducks:[Mat4::IDENTITY;2],ripples:room.water.ripples,
@@ -385,12 +421,17 @@ impl Pose {
             body: room.body_pose(),
             drawers: [room.drawers[0],room.drawers[1],room.drawers[2],0.],
             seated: [room.sitting,if bag.is_some() { -0.332 } else if room.on_bed { 0. }
+                else if chair.is_some() {
+                    let hips=super::dining::HIP_HEIGHT;
+                    hips-0.72+(room.eye.y-hips-0.622).clamp(0.,0.142)
+                }
                 else if room.at_fixture(Object::Toilet) { -0.154 }
                 else if room.at_fixture(Object::Bath) { -0.008 }
                 else if room.on_sofa() { -0.137 } else { -0.112 },
                 if room.water.soak>0. {room.tub_tilt()} else {room.recline},0.],
             joints: [room.chair*0.5,room.curtain,room.slide,if room.seat==Some(Object::Chair) { 0.024 } else { 0. }],
             contact: [0.,0.,0.,1.],
+            free_contact: [0.;4],
             rocker: if room.ceiling { TILT } else { -TILT },
         };
         room.duck_pose(&mut pose);
@@ -419,17 +460,28 @@ impl Pose {
             pose.contact=[83.,1.,squash,1.];
             return pose;
         }
-        if room.task_lamp.reach>0. && room.motion.is_none() && room.hand.is_none() && !room.busy_hand() {
-            let amount=super::smooth(room.task_lamp.reach);
-            let knob=room.task_lamp.arm().transform_point3(super::lighting::NECK);
-            let toward=(room.eye-knob).normalize_or_zero();
-            let wrist=wrist_frame(toward,room.rotation()*Vec3::Y);
-            pose.hand=Mat4::from_rotation_translation(wrist,knob+toward*(0.024+0.146*(1.-amount)))
-                *room.task_lamp.hand.mirror();
-            pose.contact=[22.,amount,0.,room.task_lamp.hand.sign()];
-        }
         if let Some(hand) = room.hand.as_ref().filter(|_| room.motion.is_none()) {
             (pose.hand,pose.contact)=hand.pose(room);
+        }
+        if let Some(slot)=room.resident.rest.filter(|s|pose.guest_drape[0][3]>0. && s.blanket<1. && !s.leaving
+            && room.motion.is_none() && room.hand.is_none() && !room.busy_hand()) {
+            // Catch the turned-back edge only once it comes within reach.
+            let rows=&pose.guest_drape;
+            let pull=rows[0][3];
+            let lift=(std::f32::consts::PI*pull).sin();
+            let armrest=vec3(1.076,0.77,super::furniture::SOFA.z+1.423*(1.-2.*pose.home[3]));
+            let row=|i:usize|Vec3::from_array([rows[i][0],rows[i][1],rows[i][2]]);
+            let out=row(20).try_normalize().unwrap_or(Vec3::Y);
+            let hem=armrest.lerp(row(18)+out*0.154,pull)+vec3(0.39,0.411,0.)*lift;
+            let hand=if pose.body.inverse().transform_point3(row(18)).x<0. {HandSide::Left} else {HandSide::Right};
+            let shoulder=pose.body.transform_point3(Vec3::Y*0.583+
+                Quat::from_rotation_x(1.48*room.recline)*vec3(0.191*hand.sign(),0.495,0.));
+            let reach=super::smooth(((0.76-shoulder.distance(hem))/0.17).clamp(0.,1.));
+            let grip=reach*super::smooth(((1.-slot.blanket)/0.19).min(1.));
+            let wrist=palm_frame(out,shoulder-hem);
+            let centre=hem+out*(0.092*(1.-grip))-wrist*vec3(0.023*hand.sign(),-0.027,0.049);
+            pose.hand=Mat4::from_rotation_translation(wrist,centre)*hand.mirror();
+            pose.contact=[21.,grip,2.,hand.sign()];
         }
         // Grip is authored on +X at the handle. CupGrip hugs the wall opposite
         // the handle. Keep the wrist facing the player on either side of the table.
@@ -452,6 +504,15 @@ impl Pose {
             pose.hand=pose.remote*room.remote.hand.mirror();
             pose.contact=[53.,1.,room.remote.focus,room.remote.hand.sign()];
         }
+        if room.task_lamp.reach>0. && room.motion.is_none() && room.hand.is_none() {
+            let amount=super::smooth(room.task_lamp.reach);
+            let knob=room.task_lamp.arm().transform_point3(super::lighting::NECK);
+            let toward=(room.eye-knob).normalize_or_zero();
+            let wrist=wrist_frame(toward,room.rotation()*Vec3::Y);
+            let palm=Mat4::from_rotation_translation(wrist,knob+toward*(0.024+0.146*(1.-amount)))
+                *room.task_lamp.hand.mirror();
+            pose.reach(palm,[22.,amount,0.,room.task_lamp.hand.sign()]);
+        }
         let Some(m) = &room.motion else { return pose };
         if matches!(m.action,Soak|SitRim) && room.water.soak>0. {
             // Express the fixed rim in the moving lap's frame for both palms.
@@ -461,7 +522,9 @@ impl Pose {
             return pose;
         }
         let t = m.time;
-        let grip = super::smooth((t.min(m.duration-t)/0.25).clamp(0.,1.));
+        let grip=if matches!(m.object,Object::DiningChair(_)) && matches!(m.action,Sit|Stand) {
+            super::dining::grip(m)
+        } else {super::smooth((t.min(m.duration-t)/0.25).clamp(0.,1.))};
         let side=m.hand.sign();
         let wrist=room.eye+room.rotation()*vec3(0.19*side,-0.24,-0.18);
         let approach=|at:Vec3,dir:Vec3,up:Vec3,amount:f32| {
@@ -471,9 +534,8 @@ impl Pose {
             let p=at+((wrist-at).clamp_length_max(0.15)+axis*0.058)*(1.-amount);
             Mat4::from_rotation_translation(rot,p)*m.hand.mirror()
         };
-        let mut point = |p:Vec3, direction:Vec3| {
-            pose.hand=approach(p,direction,room.rotation()*Vec3::Y,grip);
-            pose.contact=[9.,grip,0.,side];
+        let point = |pose:&mut Self,p:Vec3,direction:Vec3,press:f32| {
+            pose.reach(approach(p,direction,room.rotation()*Vec3::Y,grip),[9.,grip,press,side]);
         };
         let grasp=|at:Vec3,n:Vec3,along:Vec3| {
             let rot=room.rotation().slerp(palm_frame(n,along),grip);
@@ -562,12 +624,11 @@ impl Pose {
             }
             Pull | Push => {
                 let p = room.chair_pos()+vec3(0.129*side,0.544,0.314);
-                pose.hand=grasp(p,Vec3::Z,Vec3::Y);
-                pose.contact=[21.,grip,6.,side];
+                pose.reach(grasp(p,Vec3::Z,Vec3::Y),[21.,grip,6.,side]);
             }
             ScootIn | ScootOut => {
                 let direction = if m.action==ScootIn { 1. } else { -1. };
-                pose.seated[3] = direction*(t/m.duration*std::f32::consts::PI).sin();
+                pose.seated[3] = direction*super::lean_pulse(t/m.duration);
             }
             Open | Close if matches!(m.object,Object::Curtain|Object::HallCurtain) => {
                 let (p,n)=if m.object==Object::HallCurtain {
@@ -580,8 +641,8 @@ impl Pose {
                 let outside=Vec3::Y.cross(n)*side;
                 let axis=n+outside*0.43-Vec3::Y*0.10;
                 let rot=wrist_frame(axis,outside+Vec3::Y*(0.36*(1.-grip)));
-                pose.hand=Mat4::from_rotation_translation(rot,p+axis*(0.16*(1.-grip)))*m.hand.mirror();
-                pose.contact=[22.,grip,0.38,side];
+                let palm=Mat4::from_rotation_translation(rot,p+axis*(0.16*(1.-grip)))*m.hand.mirror();
+                pose.reach(palm,[22.,grip,0.38,side]);
             }
             Open | Close => {
                 let p = if let Object::Door(i)=m.object {
@@ -600,26 +661,20 @@ impl Pose {
                 };
                 let drawer=matches!(m.object,Object::Drawer(_));
                 let along=if drawer {Vec3::Y} else {Vec3::Y.cross(n)*side-Vec3::Y*0.32};
-                if matches!(m.object,Object::Door(_)) && room.busy_hand() {
-                    pose.support=grasp(p,n,along);
-                    pose.props[3]=grip;
-                } else {
-                    pose.hand=grasp(p,n,along);
-                    pose.contact=[21.,grip,if drawer { 7. } else { 6. },side];
-                }
+                pose.reach(grasp(p,n,along),[21.,grip,if drawer { 7. } else { 6. },side]);
             }
             On | Off if m.object == Object::Tower => {
                 let press=0.004*super::smooth((1.-(t-0.27).abs()/0.084).clamp(0.,1.));
                 pose.computer[1]=press;
                 let p=super::POWER_BUTTON-Vec3::Z*press;
-                point(p,wrist-p+Vec3::Z*0.39);
+                point(&mut pose,p,wrist-p+Vec3::Z*0.39,0.);
             }
             On | Off if matches!(m.object,Object::Light(_)) => {
                 if let Object::Light(i)=m.object {
                     let (p,n)=super::home::SWITCHES[i];
                     let at=p+Vec3::Y*if m.action==On { 0.027 } else { -0.027 };
                     let press=super::smooth((1.-(t-0.27).abs()/0.095).clamp(0.,1.));
-                    point(at+n*(0.017-0.007*press),n+(wrist-at).clamp_length_max(0.52));
+                    point(&mut pose,at+n*(0.017-0.007*press),n+(wrist-at).clamp_length_max(0.52),0.);
                 }
             }
             On | Off if m.object == Object::CeilingSwitch => {
@@ -627,13 +682,12 @@ impl Pose {
                 let press = super::smooth(((t-0.22)/0.10).clamp(0.,1.));
                 pose.rocker = side*TILT*(2.*press-1.);
                 let p = super::WALL_SWITCH + Quat::from_rotation_x(pose.rocker)*vec3(0.,side*0.03,-0.007);
-                point(p,room.eye-p-Vec3::Z*0.35);
+                point(&mut pose,p,room.eye-p-Vec3::Z*0.35,0.);
             }
             On | Off => {
                 let press = 0.009*super::smooth((1.-(t-0.27).abs()/0.09).clamp(0.,1.));
                 let p = vec3(-0.91,0.823-press,-2.31);
-                point(p,room.eye-p);
-                pose.contact[2] = press;
+                point(&mut pose,p,room.eye-p,press);
             }
             Sit | Stand if m.object==Object::Chair => {
                 let u = (t/m.duration-0.56).clamp(0.,0.44)/0.44;
@@ -641,6 +695,16 @@ impl Pose {
                     super::smooth(u)+0.4*(u*std::f32::consts::TAU).sin()
                 } else { 1.-super::smooth((t/0.43).min(1.)) };
             }
+            Sit | Stand if grip>0. => if let Object::DiningChair(i)=m.object {
+                let centre=room.dining_position(i);
+                let near=super::dining::side(i,room.standing.x);
+                let back=super::dining::back(i);
+                // Top of the curved crest, on the side we approach from.
+                let target=centre+vec3(near*0.173,0.378,0.)+back*0.183;
+                let normal=vec3(near*0.372,0.861,0.)-back*0.346;
+                let palm=grasp(target,normal,Vec3::X*near-back*0.55);
+                pose.reach(palm,[21.,grip,6.,side]);
+            },
             _ => {}
         }
         pose

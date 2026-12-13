@@ -136,7 +136,7 @@ impl Room {
         }
         if p.z< -1.932 && p.x.abs()<1.29 { p.y=p.y.max(0.935); }
         if self.on_bed && self.seat.is_some() { p.y=p.y.max(0.83); }
-        self.clear_grip(p)
+        self.clear_grip(self.above_throw(p))
     }
 
     fn sip_angle(&self) -> f32 {

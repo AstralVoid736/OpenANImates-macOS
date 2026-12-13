@@ -63,7 +63,8 @@ impl Audio {
 
     pub(super) fn start(reference: listening::Reference) -> Self {
         let audio=Self::open(reference);
-        for cue in ["Footstep","RugStep","Grip","HumanGrip","HumanTouch","HairTouch","ClothGrip","NylonPinch","Slap","ToyHammer","WheelOpen","WheelChoose"] {
+        for cue in ["Footstep","RugStep","Grip","HumanGrip","HumanTouch","StrokeHair","StrokeSkin","StrokeCloth",
+            "ClothGrip","NylonPinch","Slap","ToyHammer","WheelOpen","WheelChoose"] {
             audio.prepare_name(cue);
         }
         audio
@@ -122,6 +123,7 @@ impl Audio {
         use super::Object::*;
         let cues: &[&'static str] = match object {
             Chair => &["OfficeChairSitDown","OfficeChairStandUp","OfficeChairPull","OfficeChairPush"],
+            DiningChair(_) => &["WoodChairSitDown","WoodChairStandUp","WoodChairPull","WoodChairPush"],
             Mug => &["MugPickUpDesk","DrinkGulp","MugSetDownDesk"],
             Bed | Sofa => &["BedSitDown","BedLieDown","BedRollOver","BedRise"],
             Bath => &["BathFill","BathDrain","BathRimSit","BathStepIn","BathEnter","BathLift",
@@ -207,10 +209,8 @@ fn library(dir: &Path) -> HashMap<String,Takes> {
         ("Grip",&[("BookSetDownDeskSoft_PRP_HFV1_01",770,981),("BookSetDownDeskSoft_PRP_HFV1_01",1896,2122)]),
         ("GripShift",&[("BagRummageFloor_PRP_HFV1_01",2104,2342),("BagRummage_PRP_HFV1_01",7270,7540)]),
         ("SoftTouch",&[("ObjectSetDownPickUpDeskSoft_PRP_HFV1_01",567,739),("PhonePickUpDeskSoft_PRP_HFV1_01",756,961)]),
-        ("HairTouch",&[("BedRollOver_PRP_HFV1_02",92,319),("WoodChairSitDownSlow_PRP_HFV1_01",1447,1667)]),
-        ("HairStroke",&[("BedRollOver_PRP_HFV1_02",486,855),("BedRollOver_PRP_HFV1_02",868,1124),
+        ("Draw",&[("BedRollOver_PRP_HFV1_02",486,855),("BedRollOver_PRP_HFV1_02",868,1124),
             ("WoodChairSitDownSlow_PRP_HFV1_01",2704,3100)]),
-        ("NylonStretch",&[("BagZipperClose_PRP_HFV1_02",5504,5904),("BagRummageFloor_PRP_HFV1_01",5908,6354)]),
         ("NylonTear",&[("PlasticZipBagSeal_PRP_HFV1_01",5942,6268),("PlasticZipBagSeal_PRP_HFV1_01",4190,4466)]),
         ("Slap",&[("BookClose_PRP_HFV1_02",904,1214),("BookClose_PRP_HFV1_01",910,1256)]),
         ("BagSit",&[("BedRollOver_PRP_HFV1_03",3200,4350),("BagRummage_PRP_HFV1_02",2094,3102)]),
@@ -235,7 +235,7 @@ fn library(dir: &Path) -> HashMap<String,Takes> {
         ("RemoteButton","LightRemoteSwitchOn"),("RemoteSetDown","PhoneSetDownDesk"),
         ("DucklingQuack","DuckQuack"),("DuckQuack","DucklingQuack"),
         ("Jump","Footstep"),("RugLand","Footstep"),("Land","Footstep"),("BagRise","BedRise"),
-        ("LighterShut","LighterFlip"),("Ashtray","SmallPlateSetDown"),("Snuff","GripShift"),("Draw","HairStroke"),("GameBox","BookPickUpDesk")] {
+        ("LighterShut","LighterFlip"),("Ashtray","SmallPlateSetDown"),("Snuff","GripShift"),("GameBox","BookPickUpDesk")] {
         if !bank.contains_key(cue) {
             if let Some(takes)=bank.get(source) {
                 let files=takes.files.clone();
@@ -383,6 +383,7 @@ struct Voice {
 fn authored_level(name:&str) -> Option<f32> {
     Some(match name {
         "HumanGrip"=>0.062, "HumanTouch"=>0.051, "Murmur"=>0.082,
+        "StrokeHair"=>0.039, "StrokeSkin"=>0.033, "StrokeCloth"=>0.042,
         "ClothGrip"=>0.056, "ClothPull"=>0.061, "ClothRelease"=>0.043,
         "NylonPinch"=>0.049, "CarryShift"=>0.102,
         "DuckQuack"|"DucklingQuack"|"ToyHammer"=>0.15,
@@ -477,6 +478,8 @@ fn decode(take: &Take, name: &str) -> Option<Clip> {
         "ClosetOpen" | "ClosetClose" => (1260,1020,0.44),
         "OfficeChairPull" | "OfficeChairPush" => (915,385,0.37),
         "OfficeChairSitDown" | "OfficeChairStandUp" => (704,131,0.336),
+        "WoodChairPull" | "WoodChairPush" => (507,207,0.255),
+        "WoodChairSitDown" | "WoodChairStandUp" => (422,103,0.23),
         "DrawerOpen" => (797,380,0.37), "DrawerClose" => (784,568,0.414),
         "BedLieDown" => (1410,886,0.36), "BedSitDown" => (780,102,0.349),
         "BedRollOver" | "BedRise" => (847,295,0.318),

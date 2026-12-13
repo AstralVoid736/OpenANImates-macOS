@@ -326,8 +326,19 @@ pub(in crate::ui) struct Input {
     pub now_ms: u64,
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Support { Standing, Step, Pivot, Seat, Rest, Lift }
+
+#[derive(Default)]
+struct RoomBlend {
+    support:Option<Support>,
+    changed:u64,
+    offsets:Vec<(usize,Quat,Vec3,f32)>,
+}
+
 #[derive(Default)]
 pub(in crate::ui) struct Grab {
+    room:RoomBlend,
     touch: super::touch_pose::Motion,
     hand_variant: usize,
     shown: Vec<Trs>,
@@ -535,6 +546,58 @@ impl Grab {
                 }
             }
         }
+    }
+
+    // Keep a short residual from the last displayed pose. Unlike a grab
+    // transition this must never suspend navigation or freeze the next step.
+    pub(super) fn settle_room(&mut self,rig:&Rig,pose:Option<super::RoomMotion>,now:u64,
+                             local:&mut [Trs],world:&mut Vec<Mat4>) {
+        let Some(pose)=pose.filter(|_|!self.active() && self.shown.len()==local.len()) else {
+            self.room.support=None;
+            self.room.offsets.clear();
+            return;
+        };
+        let next=if pose.carry.is_some() {Support::Lift}
+            else if pose.relax.is_some() {Support::Rest}
+            else if pose.perch.is_some() {Support::Seat}
+            else if pose.pivot.is_some() {Support::Pivot}
+            else if pose.weight>0.001 {Support::Step}
+            else {Support::Standing};
+        let blend=&mut self.room;
+        let Some(prev)=blend.support.replace(next) else {return;};
+        if prev!=next {
+            blend.changed=now;
+            blend.offsets.clear();
+            // Only a cancelled stride or turn needs leg correction. The seat,
+            // foot plants and authored contacts keep their own IK envelopes.
+            let landing=matches!(prev,Support::Step|Support::Pivot) && next==Support::Standing;
+            for &(name,_) in super::BONE_ALIASES {
+                let duration=match name {
+                    "spine"|"chest"|"upperChest"=>142.,
+                    "neck"|"head"=>176.,
+                    "leftShoulder"|"rightShoulder"|"leftUpperArm"|"rightUpperArm"=>155.,
+                    "leftLowerArm"|"rightLowerArm"|"leftHand"|"rightHand"=>205.,
+                    "hips"|"leftUpperLeg"|"rightUpperLeg"|"leftLowerLeg"|"rightLowerLeg"|
+                    "leftFoot"|"rightFoot" if landing=>128.,
+                    _=>continue,
+                };
+                let Some(&j)=rig.bones.get(name) else {continue;};
+                let turn=(self.shown[j].r*local[j].r.inverse()).normalize();
+                let delta=if name=="hips" {self.shown[j].t-local[j].t} else {Vec3::ZERO};
+                if turn.w.abs()<0.999999 || delta.length_squared()>1.0e-9 {
+                    blend.offsets.push((j,turn,delta,duration));
+                }
+            }
+        }
+        if blend.offsets.is_empty() {return;}
+        let age=now.saturating_sub(blend.changed) as f32;
+        if age>=205. {blend.offsets.clear();return;}
+        for &(j,turn,delta,duration) in &blend.offsets {
+            let keep=1.-smoother(age/duration);
+            local[j].r=(Quat::IDENTITY.slerp(turn,keep)*local[j].r).normalize();
+            local[j].t+=delta*keep;
+        }
+        rig.world_into(local,world);
     }
 
     pub(super) fn remember_pose(&mut self, local: &[Trs], weights: &[Vec<f32>]) {

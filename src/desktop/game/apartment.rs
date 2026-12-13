@@ -104,7 +104,9 @@ impl Room {
         for slot in super::furniture::SLOTS.iter().filter(|s|s.centre.z>3.) {
             let state=match slot.object {
                 Object::Sofa=>json!({"occupied":self.seat==Some(Object::Sofa),"blanket":self.home.level,
-                    "agent":r.rest.is_some_and(|s|s.sofa() && s.progress>0.)}),
+                    "agent":r.rest.is_some_and(|s|s.sofa() && s.progress>0.),
+                    "agent_blanket":r.rest.is_some_and(|s|s.covered)}),
+                Object::DiningChair(i)=>json!({"occupied":self.dining_seat()==Some(i),"pulled":self.dining[i]>0.5}),
                 Object::Bath=>json!({"player":self.seat==Some(Object::Bath),"ducks":self.water.ducks,
                     "agent":r.rest.is_some_and(|s|s.bath() && s.progress>0.)}),
                 Object::Toilet=>json!({"occupied":self.seat==Some(Object::Toilet)}),
@@ -112,7 +114,7 @@ impl Room {
                 Object::Console=>json!({"games":0}),
                 _=>Value::Null,
             };
-            add(slot.id,Some(slot.object),slot.centre,state,&[]);
+            add(slot.id,Some(slot.object),slot.volume(self).1,state,&[]);
         }
         for (i,id) in ["bedroom_door","bathroom_door"].into_iter().enumerate() {
             add(id,Some(Object::Door(i)),self.home.handle(i,r.position),

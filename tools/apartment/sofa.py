@@ -1,5 +1,4 @@
 # Soft components share a squarish section with curved crowns and inset piping.
-def signed_pow(x,p): return abs(x)**p*(1 if x>=0 else -1)
 
 def cushion(at,radii,mat,welt,turn=None,power=.46,seat=False):
     rot=turn if turn is not None else Matrix.Identity(3)
@@ -46,17 +45,16 @@ for side in (-1,1):
     cushion((.747,.781,7.45+1.198*side),(.114,.27,.198),
         "suede.60998f" if side<0 else "suede.c67669",seam,
         R("X",side*-.19)@R("Y",side*.41)@R("Z",.24),.64)
-    # A continuous textile surface, hanging over each arm until the player
-    # pulls it up. The shader uses these same (across, length) coordinates.
+    # Keep the turned-back end independent so its two corners can overlap.
     part("ThrowA" if side<0 else "ThrowB")
-    def folded(u,v):
+    def folded(u,v,thickness=0.):
         # Follow the same superellipse as the arm, then fall vertically
         # outside it. One folded width clears the backrest and the bolster.
         x=1.076+(u-.5)*.486
         crown=min(1.,max(0.,(v-.33)/.56))
         a=pi*crown
         loose=.5+.5*cos(6*pi*u+.8*sin(v*4)+.43*sin(u*13+1.4))
-        fold=.009+.012*loose+.002*sin(17*pi*u+v*5)
+        fold=.009+.012*loose+.002*sin(17*pi*u+v*5)+thickness
         fall=max(0.,1-v/.33)
         side_drop=max(0.,(v-.89)/.11)
         z=1.577+(.165+fold)*signed_pow(cos(a),.38)
@@ -69,7 +67,11 @@ for side in (-1,1):
         z+=fall*(.009+.016*loose)
         x+=.004*sin(11*v+4*u)
         return x,y,7.45+side*z
-    grid(64,78,folded,"throw.74998c" if side<0 else "throw.d68779",side<0)
+    dye="74998c" if side<0 else "d68779"
+    grid(64,78,folded,"throw."+dye,side<0)
+    def turnover(u,v):
+        return folded(.018+.964*u,.39+.32*v+.014*sin(5*u)*v,.009+.003*sin(pi*v))
+    grid(80,24,turnover,"shawl."+dye,side<0)
     part("Sofa")
 
 # Soft-edged rug and bound selvedge, with a clear path between couch and screen.

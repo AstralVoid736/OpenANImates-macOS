@@ -40,6 +40,7 @@ impl Object {
             Self::Sofa => ("Диван","Sofa"), Self::Workbench => ("Верстак","Workbench"),
             Self::Entrance => ("Входная дверь","Front door"), Self::Television => ("Телевизор","Television"),
             Self::Kitchen => ("Столешница","Kitchen counter"), Self::DiningTable => ("Обеденный стол","Dining table"),
+            Self::DiningChair(_) => ("Кухонный стул","Dining chair"),
             Self::Console => ("Игровая консоль","Game console"),
             Self::Bath => ("Ванна","Bathtub"), Self::Toilet => ("Туалет","Toilet"),
         };
@@ -53,7 +54,7 @@ impl Action {
         let icon = match self {
             Scene(cmd) => return room.interactions.menu_glyph(cmd),
             Sit if obj == Object::Sofa => Icon::Sofa,
-            Sit if obj == Object::Toilet => Icon::Sitting,
+            Sit if matches!(obj,Object::Toilet|Object::DiningChair(_)) => Icon::Sitting,
             Sit => Icon::Armchair,
             Rest | SitRim => Icon::Sitting,
             Stand => Icon::GetUp,
@@ -114,6 +115,8 @@ impl Action {
             BlanketTent => Icon::Cocoon,
             Uncover => Icon::Uncover,
             SwapThrow => Icon::Swap,
+            CoverGuest => Icon::CoverGuest,
+            UncoverGuest => Icon::UncoverGuest,
             OnShoulder => Icon::Lean,
             AtFeet => Icon::Feet,
             Soak => Icon::Bath,
@@ -286,30 +289,30 @@ impl Room {
         if obj==Object::Bath && !self.interactions.reserved() {
             let quick=self.water.held.map(Action::TossDuck).or_else(||self.aimed_duck().map(Action::TakeDuck));
             if let Some(choice)=actions.iter().find(|c|Some(c.action)==quick) {
-                self.choose(obj,*choice);
+                self.choose(*choice);
                 return;
             }
         }
         if count==1 && !matches!(actions[0].action,Action::Scene(_)) && (matches!(obj,Object::Beanbag(_)|Object::Speaker|Object::Window(_)|
             Object::HallCurtain|Object::Door(_)|Object::Entrance|Object::Workbench|Object::Television|Object::Console|
-            Object::Sofa|Object::Kitchen|Object::DiningTable|Object::Toilet|
+            Object::Sofa|Object::Kitchen|Object::DiningTable|Object::DiningChair(_)|Object::Toilet|
             Object::Game(_)|Object::Book(_)|Object::Desk|Object::CoffeeTable|
             Object::Kit(_)|Object::Cigarette|Object::BedCabinet|Object::Remote)) {
-            self.choose(obj,actions[0]);
+            self.choose(actions[0]);
             return;
         }
         if matches!(obj,Object::CeilingSwitch|Object::Light(_)|Object::Lamp|Object::Tower) {
             if let Some(toggle) = actions.into_iter().find(|c| matches!(c.action,Action::On|Action::Off)) {
-                self.choose(obj,toggle);
+                self.choose(toggle);
             }
             return;
         }
         if obj==Object::Resident && !self.interactions.reserved() {
             if self.carry.is_some() {
-                self.choose(obj,actions[0]);
+                self.choose(actions[0]);
                 return;
             }
-            self.resident.wait_for_touch();
+            self.resident.stop_walking();
         }
         self.sound("WheelOpen",self.eye);
         self.wheel = Some(obj);
@@ -319,6 +322,12 @@ impl Room {
 
     fn object_title(&self,obj:Object)->String {
         if let Some(title)=self.interactions.title() {return title;}
+        if self.seat==Some(obj) {
+            if let Some(item)=self.held_item() {
+                let name=if item==Object::Mug {self.mug_title()} else {self.kit.title(russian())};
+                return format!("{} · {name}",obj.title());
+            }
+        }
         match obj {
             Object::Mug=>self.mug_title(),
             Object::Cigarette=>self.kit.title(russian()),
@@ -384,7 +393,7 @@ impl Room {
             p.galley(plate.center()-label.size()*0.5,label,WHITE);
             return;
         }
-        let target = target.filter(|o| Some(*o)!=self.seat);
+        let target = target.filter(|o| Some(*o)!=self.seat || self.held_item().is_some());
         p.circle_filled(center,2.,WHITE);
         p.circle_stroke(center,2.4,Stroke::new(1_f32,Color::from_black_alpha(148)));
         let aim=self.aim(true).0;
@@ -430,10 +439,11 @@ impl Room {
         }
         if self.seat.is_some() {
             let at = rect.center_bottom()-vec2(0.,35.);
-            let (ru,en) = match (self.seat,self.pulled) {
-                (Some(Object::Chair),true) => ("W   К столу       Пробел   Встать","W   Roll in       Space   Stand up"),
-                (Some(Object::Chair),false) => ("S   Отодвинуться       Пробел   Встать","S   Roll back       Space   Stand up"),
-                (Some(Object::Sofa),_) if !self.busy_hand() => ("E   Плед и ТВ       Пробел   Встать","E   Blanket and TV       Space   Stand up"),
+            let (ru,en) = match (self.seat,self.sliding_seat()) {
+                (_,Some((_,true))) => ("W   К столу       Пробел   Встать","W   Move in       Space   Stand up"),
+                (_,Some((_,false))) => ("S   Отодвинуться       Пробел   Встать","S   Move back       Space   Stand up"),
+                (Some(Object::Sofa),_) if self.recline>0. => ("E   Отдых и ТВ       Пробел   Встать","E   Rest and TV       Space   Stand up"),
+                (Some(Object::Sofa),_) if !self.remote.held => ("E   Отдых, плед и ТВ       Пробел   Встать","E   Rest, blanket and TV       Space   Stand up"),
                 (Some(Object::Bath),_) if self.bath_touch() && !self.busy_hand() =>
                     ("ЛКМ   Погладить       E   Ванна       Пробел   Встать","LMB   Stroke       E   Bath       Space   Stand up"),
                 (Some(Object::Bath),_) => ("E   Ванна       Пробел   Встать","E   Bath       Space   Stand up"),
@@ -479,7 +489,7 @@ impl Room {
             self.wheel = None;
             if let Some(action) = result {
                 self.sound("WheelChoose",self.eye);
-                self.choose(obj,action);
+                self.choose(action);
                 if self.wheel.is_some() {
                     self.selection=Selection {opened:now,changed:now,..Default::default()};
                 }

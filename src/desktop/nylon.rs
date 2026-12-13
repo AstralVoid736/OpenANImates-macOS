@@ -1,5 +1,5 @@
 //! AniNylon's fabric solver, ported from the owner's Animates Linux implementation.
-use glam::{Mat3, Mat4, Vec2, Vec3};
+use glam::{Mat3, Vec2, Vec3};
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap},
@@ -8,14 +8,17 @@ use std::{
 
 const LEVELS: usize = 2;
 const KEEP: f32 = 0.05;
-const REACH: f32 = 0.112;
-const SIDE_REACH: f32 = 0.095;
+const REACH: f32 = 0.075;
+const SIDE_REACH: f32 = 0.060;
+const MAX_STRETCH: f32 = 0.045;
 const EDGE_GRAB: f32 = 0.009;
 const MAX_PULL: f32 = 0.093;
+// Pointer travel in metres. The visible patch reaches its safe limit well before this.
+const OVERPULL: f32 = 0.15;
 const FOLLOW: f32 = 21.;
 const RETURN: f32 = 15.;
 const LANDED: f32 = 0.00055;
-const TEAR_STRAIN: f32 = 0.38;
+const TEAR_STRAIN: f32 = 0.11;
 const RIP_STEP: f32 = 0.0025;
 const PITCH: f32 = 0.0032;
 const THREAD: f32 = 0.42;
@@ -43,28 +46,12 @@ fn blend(p: [Vec3; 3], w: Vec3) -> Vec3 {
 fn quantize(x: f32) -> i32 {
     (x * 1e5).round() as i32
 }
-type WeightSet = ([u16; 4], [f32; 4]);
-type Weights = ([u16; 8], [f32; 8]);
-
-fn mix_weights(a: Weights, b: Weights) -> Weights {
-    let mut bones = [(0, 0.); 16];
-    let mut used = 0;
-    for (joints, weights) in [a, b] {
-        for (joint, weight) in joints.into_iter().zip(weights).filter(|&(_, w)| w > 0.) {
-            if let Some((_, share)) = bones[..used].iter_mut().find(|(index, _)| *index == joint) {
-                *share += weight;
-            } else {
-                bones[used] = (joint, weight);
-                used += 1;
-            }
-        }
-    }
-    bones[..used].sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let sum: f32 = bones[..8].iter().map(|w| w.1).sum();
-    (
-        std::array::from_fn(|i| bones[i].0),
-        std::array::from_fn(|i| bones[i].1 / sum.max(1e-8)),
-    )
+// The evaluated triangle already includes node transforms, morphs and all skin weights.
+// Transfer a direction without multiplying the garment's scale a second time.
+fn triangle_frame([a, b, c]: [Vec3; 3]) -> Option<Mat3> {
+    let x = (b - a).try_normalize()?;
+    let z = x.cross(c - a).try_normalize()?;
+    Some(Mat3::from_cols(x, z.cross(x), z))
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +98,6 @@ pub(super) struct Mesh {
     scale: f32,
     vertices: Vec<Vec3>,
     normals: Vec<Vec3>,
-    weights: Vec<Weights>,
     uv: Vec<Vec2>,
     parents: Vec<Parent>,
     coarse: Vec<[usize; 3]>,
@@ -141,23 +127,39 @@ impl Mesh {
 
     pub fn bind(
         rest: &[Vec3],
-        normals: &[Vec3],
-        weights: &[WeightSet],
-        extra: &[WeightSet],
         uv: &[eframe::egui::Pos2],
         indices: &[u32],
         scale: f32,
         size: [usize; 2],
         feet: [Vec3; 2],
     ) -> Option<Self> {
-        if uv.len() != rest.len()
-            || indices.is_empty()
+        if indices.len() < 3
             || size.contains(&0)
-            || indices.len() / 3 > 32_768
+            || indices.len() / 3 > 131_072
+            || !scale.is_finite()
+            || indices.iter().any(|&i| rest.get(i as usize).is_none_or(|p| !p.is_finite()))
             || scale <= 0.
         {
             return None;
         }
+        // The damage atlas is independent of the material. Give solid-colour
+        // meshes without usable UVs a separate padded tile per triangle.
+        let n_tris = indices.len() / 3;
+        let tiled = uv.len() != rest.len() || !uv.iter().all(|p| p.is_finite())
+            || !indices.chunks_exact(3).any(|t| {
+                let [a,b,c] = [t[0], t[1], t[2]].map(|i| uv[i as usize]);
+                ((b.x-a.x)*(c.y-a.y) - (b.y-a.y)*(c.x-a.x)).abs() > 1e-12
+            });
+        let grid = (n_tris as f32).sqrt().ceil() as usize;
+        let face_uv = |face: usize, ids: [usize; 3]| {
+            if tiled {
+                let cell = Vec2::new((face % grid) as f32, (face / grid) as f32);
+                [Vec2::ZERO, Vec2::X, Vec2::Y].map(|p|
+                    (cell + Vec2::splat(0.18) + p * 0.64) / grid as f32)
+            } else {
+                ids.map(|i| Vec2::new(uv[i].x, uv[i].y))
+            }
+        };
         let mut x_lo = f32::INFINITY;
         let mut x_hi = f32::NEG_INFINITY;
         for &idx in indices {
@@ -177,7 +179,7 @@ impl Mesh {
         let mut uv_hi = Vec2::splat(f32::NEG_INFINITY);
         let mut left_max_u = f32::NEG_INFINITY;
         let mut right_min_u = f32::INFINITY;
-        for corners in indices.chunks_exact(3) {
+        for (face, corners) in indices.chunks_exact(3).enumerate() {
             let ids = [corners[0] as usize, corners[1] as usize, corners[2] as usize];
             let cx = (rest[ids[0]].x + rest[ids[1]].x + rest[ids[2]].x) / 3.0;
             let signed = (cx - mid_x) * side_dir;
@@ -188,8 +190,7 @@ impl Mesh {
             } else if signed < -0.015 * scale {
                 right_clear += 1;
             }
-            for i in ids {
-                let u = Vec2::new(uv[i].x, uv[i].y);
+            for u in face_uv(face, ids) {
                 uv_lo = uv_lo.min(u);
                 uv_hi = uv_hi.max(u);
                 if is_left {
@@ -200,7 +201,7 @@ impl Mesh {
             }
         }
         let two_legs = left_clear > 0 && right_clear > 0;
-        let right_u_shift = if two_legs {
+        let right_u_shift = if two_legs && !tiled {
             const GRID: usize = 128;
             let mut grid = vec![0u8; GRID * GRID];
             let uv_span = (uv_hi - uv_lo).max(Vec2::splat(1e-5));
@@ -242,7 +243,6 @@ impl Mesh {
         } else {
             0.0
         };
-        let n_tris = indices.len() / 3;
         let levels = if n_tris <= 2500 {
             LEVELS
         } else if n_tris <= 12_288 {
@@ -255,7 +255,6 @@ impl Mesh {
             scale,
             vertices: Vec::new(),
             normals: Vec::new(),
-            weights: Vec::new(),
             uv: Vec::new(),
             parents: Vec::new(),
             coarse: Vec::new(),
@@ -284,28 +283,17 @@ impl Mesh {
                 .iter()
                 .any(|&v| (rest[v as usize].x - mid_x).abs() < seam_tol);
             let u_shift = if !is_left && !crosses_center { right_u_shift } else { 0.0 };
-            let ids = [corners[0], corners[1], corners[2]].map(|v| {
-                let i = v as usize;
+            let indices = [corners[0], corners[1], corners[2]].map(|v| v as usize);
+            let coords = face_uv(source, indices);
+            let ids = [0, 1, 2].map(|k| {
+                let i = indices[k];
                 let p = rest[i];
-                let tex = Vec2::new(uv[i].x + u_shift, uv[i].y);
+                let tex = coords[k] + Vec2::X * u_shift;
                 *welded
-                    .entry([p.x, p.y, p.z, tex.x, tex.y].map(quantize))
+                    .entry((i, quantize(tex.x), quantize(tex.y)))
                     .or_insert_with(|| {
                         let index = mesh.vertices.len();
                         mesh.vertices.push(p);
-                        mesh.normals
-                            .push(normals.get(i).copied().unwrap_or(Vec3::ZERO));
-                        let (mut joints, mut shares) = ([0; 8], [0.; 8]);
-                        shares[0] = 1.;
-                        if let Some((j, w)) = weights.get(i) {
-                            joints[..4].copy_from_slice(j);
-                            shares[..4].copy_from_slice(w);
-                        }
-                        if let Some((j, w)) = extra.get(i) {
-                            joints[4..].copy_from_slice(j);
-                            shares[4..].copy_from_slice(w);
-                        }
-                        mesh.weights.push((joints, shares));
                         mesh.uv.push(tex);
                         mesh.parents.push(Parent::Corner(i));
                         index
@@ -326,6 +314,9 @@ impl Mesh {
         // The damage map has its own density. Solid-colour materials may
         // supply a single white texel, or use a small island of a large atlas.
         let mut dims = mesh.texels_per_uv.max(Vec2::splat(768.)/span_uv);
+        if tiled {
+            dims = Vec2::splat((grid * (768usize.div_ceil(grid).max(5))) as f32);
+        }
         let max_inner = 2040.0_f32;
         if span_uv.x * dims.x > max_inner {
             dims.x = max_inner / span_uv.x;
@@ -437,10 +428,6 @@ impl Mesh {
                         let id = mesh.vertices.len();
                         mesh.vertices
                             .push((mesh.vertices[a] + mesh.vertices[b]) * 0.5);
-                        mesh.normals
-                            .push((mesh.normals[a] + mesh.normals[b]).normalize_or_zero());
-                        mesh.weights
-                            .push(mix_weights(mesh.weights[a], mesh.weights[b]));
                         mesh.uv.push((mesh.uv[a] + mesh.uv[b]) * 0.5);
                         mesh.parents.push(Parent::Midpoint(a, b));
                         id
@@ -458,7 +445,6 @@ impl Mesh {
                 }
             }
         }
-        let mut geometric = vec![Vec3::ZERO; mesh.vertices.len()];
         mesh.neighbours.resize_with(mesh.vertices.len(), Vec::new);
         let mut seams = HashMap::new();
         for (i, &p) in mesh.vertices.iter().enumerate() {
@@ -471,28 +457,14 @@ impl Mesh {
         }
         for f in &mesh.fine {
             let [a, b, c] = f.ids;
-            let [p, q, r] = f.ids.map(|i| mesh.vertices[i]);
-            let n = (q - p).cross(r - p);
             for [i, j] in [[a, b], [b, c], [c, a]] {
-                geometric[i] += n;
                 if i != j && !mesh.neighbours[i].contains(&j) {
                     mesh.neighbours[i].push(j);
                     mesh.neighbours[j].push(i);
                 }
             }
         }
-        for &(root, copy) in &mesh.seams {
-            let n = geometric[copy];
-            geometric[root] += n;
-        }
-        for &(root, copy) in &mesh.seams {
-            geometric[copy] = geometric[root];
-        }
-        for (n, fallback) in mesh.normals.iter_mut().zip(geometric) {
-            *n = n
-                .try_normalize()
-                .unwrap_or_else(|| fallback.normalize_or_zero());
-        }
+        mesh.normals = mesh.normals(&mesh.vertices);
         Some(mesh)
     }
 
@@ -563,9 +535,11 @@ impl Mesh {
     }
     fn free(&self, p: Vec3, margin: f32) -> f32 {
         let y = self.height(p);
-        let low = self.low + KEEP * self.scale;
-        let high = self.high - KEEP * self.scale;
-        inv(low, low + margin * self.scale, y) * inv(high, high - margin * self.scale, y)
+        let span = self.high - self.low;
+        let edge = (KEEP * self.scale).min(span * 0.18);
+        let fade = (margin * self.scale).min(span * 0.2);
+        inv(self.low + edge, self.low + edge + fade, y)
+            * inv(self.high - edge, self.high - edge - fade, y)
     }
 
     fn posed(&self, corners: &[Vec3]) -> Vec<Vec3> {
@@ -591,19 +565,6 @@ impl Mesh {
             }
         }
         blend(self.coarse[face].map(|i| points[i]),at)
-    }
-
-    fn skin(&self, vertex: usize, palette: &[Mat4], from_rest: Mat3) -> Mat3 {
-        let (joints, weights) = self.weights[vertex];
-        let mut matrix = Mat3::ZERO;
-        for (joint, weight) in joints
-            .into_iter()
-            .zip(weights)
-            .filter(|&(_, weight)| weight > 0.)
-        {
-            matrix += Mat3::from_mat4(palette[joint as usize]) * weight;
-        }
-        matrix * from_rest
     }
 
     pub fn normals(&self, points: &[Vec3]) -> Vec<Vec3> {
@@ -902,17 +863,18 @@ impl Sheet {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, lip)| lip)
     }
-    fn burst(&mut self, mesh: &Mesh, point: Vec3, seeds: &[usize], n: Vec3, pull: Vec3) {
-        self.tears += 1;
-        let seed = 17.3 * self.tears as f32;
+    fn burst(&mut self, mesh: &Mesh, point: Vec3, seeds: &[usize], n: Vec3, pull: Vec3) -> bool {
+        let Some(n) = n.try_normalize() else { return false };
+        let seed = 17.3 * (self.tears + 1) as f32;
+        let pending = self.opening.len();
         let tangential = pull - n * pull.dot(n);
         let along = if tangential.length_squared() < 1e-6 * mesh.scale * mesh.scale {
-            (mesh.axis - n * mesh.axis.dot(n)).normalize_or_zero()
+            (mesh.axis - n * mesh.axis.dot(n)).try_normalize().unwrap_or_else(|| n.any_orthonormal_vector())
         } else {
             tangential.normalize()
         };
         let across = n.cross(along);
-        let load = inv(0.032, 0.083, pull.length() / mesh.scale);
+        let load = inv(0.016, MAX_STRETCH, pull.length() / mesh.scale);
         let length = (0.011 + 0.022 * load + 0.006 * hash(seed, 2.)) * mesh.scale;
         let width = length * (0.25 + 0.21 * hash(seed, 1.3));
         let fray = hash(seed, 5.1);
@@ -969,12 +931,19 @@ impl Sheet {
                 self.opening.push(Fray { index:i, before, after, delay });
             }
         }
+        if !self.opening[pending..].iter().any(|f| f.before[0] >= 128 && f.after[0] < 128
+            && chart.texels[f.index].interior) {
+            self.opening.truncate(pending);
+            return false;
+        }
+        self.tears += 1;
         if fray > 0.32 {
             self.ladder(mesh, point, if hash(seed, 7.) < 0.5 { 1. } else { -1. });
         }
         if fray > 0.72 {
             self.ladder(mesh, point + along * (length * 0.45), -1.);
         }
+        true
     }
     fn ladder(&mut self, mesh: &Mesh, origin: Vec3, sign: f32) {
         let chance = hash(origin.x * 311. + origin.y * 173., origin.z * 257. + sign);
@@ -1159,20 +1128,6 @@ impl Patch {
                     * mesh.free(p, 0.015);
                 patch.active.push(i);
             }
-            for f in &mesh.fine {
-                let [a, b, c] = f.ids;
-                let [p, q, r] = f.ids.map(|i| mesh.vertices[i]);
-                let [du, dv] = [
-                    patch.weights[b] - patch.weights[a],
-                    patch.weights[c] - patch.weights[a],
-                ];
-                let cross = (q - p).cross(r - p);
-                if (du != 0. || dv != 0.) && cross.length_squared() > 1e-14 {
-                    patch
-                        .gradients
-                        .push((du * (r - p) - dv * (q - p)).cross(cross) / cross.length_squared());
-                }
-            }
         } else {
             let uvs = mesh.coarse[face].map(|i| mesh.uv[i]);
             let uv_point = uvs[0] * bary.x + uvs[1] * bary.y + uvs[2] * bary.z;
@@ -1198,9 +1153,7 @@ impl Patch {
                 let feed = (1. - d / reach).clamp(0., 1.);
                 patch.weights[i] = mesh.free(p, 0.03)
                     * if matches!(mode, Mode::Snag) {
-                        // A compliant fingertip-sized centre, surrounded by a
-                        // smooth annulus of stretched fabric, not a single spike.
-                        smooth(feed).powf(1.6)
+                        smooth(feed * feed)
                     } else {
                         smooth(feed)
                             * (-(d - point.distance(p)).max(0.) / (EDGE_GRAB * mesh.scale)).exp()
@@ -1218,11 +1171,24 @@ impl Patch {
                 }
             }
         }
+        // The falloff gradient bounds in-plane sliding before a triangle folds over.
+        for f in &mesh.fine {
+            let [a, b, c] = f.ids;
+            let du = patch.weights[b] - patch.weights[a];
+            let dv = patch.weights[c] - patch.weights[a];
+            if du == 0. && dv == 0. { continue; }
+            let [p, q, r] = f.ids.map(|i| mesh.vertices[i]);
+            let cross = (q - p).cross(r - p);
+            if cross.length_squared() > 1e-14 {
+                patch.gradients.push((du * (r - p) - dv * (q - p)).cross(cross) / cross.length_squared());
+            }
+        }
         for &i in &patch.active {
             for &v in &mesh.neighbours[i] {
-                if v > i
+                // Include links to the fixed boundary in either index order.
+                if (v > i || patch.weights[v] == 0.)
+                    && patch.weights[i] > 0.
                     && mesh.vertices[i] != mesh.vertices[v]
-                    && patch.weights[v] > 0.
                     && sheet
                         .chart
                         .as_ref()
@@ -1244,34 +1210,24 @@ impl Patch {
         mesh: &Mesh,
         pointer: Vec3,
         dt: f32,
-        palette: &[Mat4],
-        from_rest: Mat3,
-    ) {
+        frame: Mat3,
+    ) -> f32 {
         let coarse = mesh.coarse[self.face];
-        let [a, b, c] = coarse.map(|i| mesh.skin(i, palette, from_rest));
-        let frame = a * self.bary.x + b * self.bary.y + c * self.bary.z;
-        if frame.determinant().abs() < 1e-10 {
-            return;
-        }
-        let inverse = frame.inverse();
-        let frob = |m: Mat3| {
-            (m.x_axis.length_squared() + m.y_axis.length_squared() + m.z_axis.length_squared()).sqrt()
-        };
-        if !inverse.is_finite() || frob(frame) * frob(inverse) > 1e4 {
-            return;
-        }
+        let inverse = frame.transpose();
         let normal = blend(coarse.map(|i| mesh.normals[i]), self.bary).normalize_or_zero();
-        let outward = (inverse.transpose() * normal).normalize_or_zero();
+        let outward = frame * normal;
         // Measure the mouse gesture, not the avatar's motion underneath
         // a stationary pointer. The anchor itself follows the skinned mesh.
-        let across = pointer - self.pointer_start;
+        let gesture = pointer - self.pointer_start;
+        let across = gesture * 0.6;
         let side = across.dot(outward).max(0.);
         let snug = matches!(self.mode, Mode::Snag);
         let tangent = across - outward * across.dot(outward);
         let amount=across.length();
         let lift = if snug { 0.79 } else { 0.47 };
-        let pull=tangent.clamp_length_max(0.041*mesh.scale)
-            +outward*(0.003*mesh.scale+side.max(amount*lift));
+        let slide = if snug { 0.024 } else { 0.041 };
+        let pull=tangent.clamp_length_max(slide*mesh.scale)
+            +outward*side.max(amount*lift);
         let max=MAX_PULL*mesh.scale;
         let wanted=pull.normalize_or_zero()*(max*(1.-(-pull.length()/max).exp()));
         let mut rest_pull = inverse * wanted;
@@ -1286,19 +1242,12 @@ impl Patch {
                 slide += direction * (inward - 0.35 * width);
             }
             rest_pull = slide + n * rest_pull.dot(n).max(0.);
-            let compression = self
-                .gradients
-                .iter()
-                .map(|g| -g.dot(rest_pull))
-                .fold(0., f32::max);
-            if compression > 0.8 {
-                rest_pull *= 0.8 / compression;
-            }
         }
-        // Prevent tangential folding inside the pinched area.
-        let lateral=rest_pull-normal*rest_pull.dot(normal);
-        rest_pull=lateral.clamp_length_max(0.036*mesh.scale)+normal*rest_pull.dot(normal).max(0.);
+        let lateral = (rest_pull - normal * rest_pull.dot(normal)).clamp_length_max(0.036 * mesh.scale);
+        let compression = self.gradients.iter().map(|g| -g.dot(lateral)).fold(0., f32::max);
+        rest_pull = lateral / (compression / 0.8).max(1.) + normal * rest_pull.dot(normal).max(0.);
         self.pull = self.pull.lerp(rest_pull, 1. - (-FOLLOW * dt).exp());
+        gesture.length() / mesh.scale
     }
 
     fn apply(
@@ -1307,37 +1256,16 @@ impl Patch {
         posed: &[Vec3],
         collision: &Collision,
         dt: f32,
-        palette: &[Mat4],
-        from_rest: Mat3,
+        frame: Mat3,
+        travel: f32,
     ) -> (Vec<Vec3>, Option<(Vec3, Vec3, [usize; 2])>) {
         let mut points = posed.to_vec();
-        let mut inverses = Vec::with_capacity(self.active.len());
+        let stretch = self.pull.clamp_length_max(MAX_STRETCH * mesh.scale);
         let omega = if self.broken { 64. } else { 42. };
         let step = omega * dt;
         let decay = (1. + step + 0.48 * step * step + 0.235 * step * step * step).recip();
         for &i in &self.active {
-            let skin = mesh.skin(i, palette, from_rest);
-            let det = skin.determinant();
-            let valid_skin = det.is_finite()
-                && det.abs() >= 1e-10
-                && skin.x_axis.is_finite()
-                && skin.y_axis.is_finite()
-                && skin.z_axis.is_finite();
-            let inv = if valid_skin { skin.inverse() } else { Mat3::IDENTITY };
-            let inv_ok = valid_skin
-                && inv.x_axis.is_finite()
-                && inv.y_axis.is_finite()
-                && inv.z_axis.is_finite()
-                && (skin.x_axis.length_squared() + skin.y_axis.length_squared() + skin.z_axis.length_squared()).sqrt()
-                    * (inv.x_axis.length_squared() + inv.y_axis.length_squared() + inv.z_axis.length_squared()).sqrt()
-                    <= 1e5;
-            inverses.push(if inv_ok { inv } else { Mat3::IDENTITY });
-            if !inv_ok {
-                self.displaced[i] = Vec3::ZERO;
-                self.velocity[i] = Vec3::ZERO;
-                continue;
-            }
-            let target = self.pull * self.weights[i];
+            let target = stretch * self.weights[i];
             let error = self.displaced[i] - target;
             let spring = self.velocity[i] + error * omega;
             let next = (error + spring * dt) * decay;
@@ -1348,7 +1276,7 @@ impl Patch {
                 self.displaced[i] = target + next;
                 self.velocity[i] = (self.velocity[i] - omega * spring * dt) * decay;
             }
-            let displaced = points[i] + skin * self.displaced[i];
+            let displaced = points[i] + frame * self.displaced[i];
             if displaced.is_finite() {
                 points[i] = displaced;
             } else {
@@ -1358,21 +1286,13 @@ impl Patch {
         }
         // Limit edge stretch with a few local PBD sweeps. Pin the centre
         // and the unpulled boundary, distributing strain to neighbouring yarn.
-        let mut peak=0.;
-        let mut failure=None;
-        for sweep in 0..3 {
+        for _ in 0..4 {
             for &[a,b] in &self.links {
                 let base=posed[a].distance(posed[b]);
                 if base<0.00015*mesh.scale { continue; }
                 let span=points[b]-points[a];
                 let length=span.length();
-                let extension=(length-base).max(0.)/base.max(RIP_STEP*mesh.scale);
-                if sweep==0 && extension>peak && (self.weights[a]+self.weights[b])>0.18 {
-                    peak=extension;
-                    let normal=(mesh.normals[a]+mesh.normals[b]).normalize_or_zero();
-                    failure=Some(((mesh.vertices[a]+mesh.vertices[b])*0.5,normal,[a,b]));
-                }
-                let excess=length-1.11*base;
+                let excess=length-(1.+TEAR_STRAIN)*base;
                 if excess<=0. { continue; }
                 let mobility=|i:usize| self.weights[i]*(1.-self.weights[i]);
                 let (wa,wb)=(mobility(a),mobility(b));
@@ -1381,39 +1301,51 @@ impl Patch {
                 points[b]-=correction*wb;
             }
         }
-        for (&i,inverse) in self.active.iter().zip(&inverses) {
-            let normal=(inverse.transpose()*mesh.normals[i]).normalize_or_zero();
-            points[i]=collision.outside(posed[i],points[i],normal,mesh.scale);
+        for &i in &self.active {
+            let normal = frame * mesh.normals[i];
+            let outside = collision.outside(posed[i], points[i], normal, mesh.scale);
+            let limit = MAX_STRETCH * mesh.scale * self.weights[i].sqrt();
+            points[i] = posed[i] + (outside - posed[i]).clamp_length_max(limit);
         }
-        // Split UV vertices must end up at one physical location even after
-        // collision projection. Store that corrected position for the next step.
+        // Share displacement, never absolute coordinates: two UV copies may
+        // have different skinning in the current pose.
         for &(a,b) in &mesh.seams {
             if points[b].distance_squared(posed[b])>points[a].distance_squared(posed[a]) {
-                points[a]=points[b];
+                points[a]=posed[a]+(points[b]-posed[b]);
             }
         }
-        for &(a,b) in &mesh.seams { points[b]=points[a]; }
-        for (&i,inverse) in self.active.iter().zip(inverses) {
-            self.displaced[i]=inverse*(points[i]-posed[i]);
+        for &(a,b) in &mesh.seams { points[b]=posed[b]+(points[a]-posed[a]); }
+        let mut extension = 0.0_f32;
+        for &i in &self.active {
+            self.displaced[i] = frame.transpose() * (points[i] - posed[i]);
+            extension = extension.max(self.displaced[i].length() / mesh.scale);
         }
-        self.grip=mesh.grip_point(self.face,self.bary,&points);
-        let extension=self.pull.length()/mesh.scale;
-        let threshold=match self.mode {
-            Mode::Snag=>0.047,
-            Mode::Side=>0.053,
-            Mode::Lip{..}=>0.032,
-        };
-        // Loading has a duration. A quick flick recovers, a sustained pull
-        // first stretches the knit and only then breaks its most loaded edge.
-        let strain=peak.max(0.64*extension/REACH);
-        let load=inv(threshold,threshold+0.022,extension)
-            *inv(TEAR_STRAIN*0.73,TEAR_STRAIN*1.52,strain);
-        if load>0.02 && !self.broken {
-            self.stress=(self.stress+dt*(1.55+3.8*load)*load.sqrt()).min(1.);
-        } else {
-            self.stress=(self.stress-dt*3.1).max(0.);
+        self.grip = mesh.grip_point(self.face, self.bary, &points);
+        // Only a taut, visible edge can fail. Measure after constraints and collision.
+        let mut peak = 0.;
+        let mut failure = None;
+        for &[a, b] in &self.links {
+            let base = posed[a].distance(posed[b]);
+            if base < 0.00015 * mesh.scale || self.weights[a] + self.weights[b] <= 0.18 { continue; }
+            let strain = (points[a].distance(points[b]) - base) / base.max(RIP_STEP * mesh.scale);
+            if strain > peak {
+                peak = strain;
+                let normal = (mesh.normals[a] + mesh.normals[b]).normalize_or_zero();
+                failure = Some(((mesh.vertices[a] + mesh.vertices[b]) * 0.5, normal, [a,b]));
+            }
         }
-        if self.stress<1. || self.broken { failure=None; }
+        // A held stretch has a bounded equilibrium, even at a highly strained UV seam.
+        // Only pulling on beyond the elastic range can bring a taut stitch to failure.
+        let edge = matches!(self.mode, Mode::Lip { .. });
+        let limit = if edge { OVERPULL * 0.8 } else { OVERPULL };
+        let taut = inv(if edge { 0.014 } else { 0.022 }, 0.035, extension)
+            * inv(TEAR_STRAIN * 0.75, TEAR_STRAIN, peak);
+        let overload = smooth(inv(limit, limit + 0.065, travel)) * taut;
+        let elastic = 0.48 * inv(0., MAX_STRETCH, extension);
+        let target = elastic + (1.32 - elastic) * overload;
+        let rate = if target > self.stress { 5. } else { RETURN };
+        self.stress += (target - self.stress) * (1. - (-rate * dt).exp());
+        if self.stress < 1. || target < 1. || self.broken { failure = None; }
         (points, failure)
     }
 }
@@ -1661,8 +1593,6 @@ impl Simulator {
         mesh: &Mesh,
         corners: &[Vec3],
         collision: &Collision,
-        palette: &[Mat4],
-        from_rest: Mat3,
     ) -> (Option<Vec<Vec3>>, Option<Arc<Mask>>) {
         let Some(sheet) = self.sheets.get_mut(&part) else {
             return (None, None);
@@ -1677,11 +1607,16 @@ impl Simulator {
             }
             let posed = mesh.posed(corners);
             let holding=self.pointer.is_some() && !patch.broken;
-            if let Some(pointer)=self.pointer.filter(|_| holding) {
-                patch.draw(mesh,pointer,self.dt,palette,from_rest);
+            let ids = mesh.coarse[patch.face];
+            let rotation = triangle_frame(ids.map(|i| posed[i]))
+                .zip(triangle_frame(ids.map(|i| mesh.vertices[i])))
+                .map(|(now, rest)| now * rest.transpose());
+            let travel = if let (Some(pointer), Some(frame)) = (self.pointer.filter(|_| holding), rotation) {
+                patch.draw(mesh, pointer, self.dt, frame)
             } else {
                 patch.pull*=(-(if patch.broken { 28. } else { RETURN })*self.dt).exp();
-            }
+                0.
+            };
             // A collision margin can keep a relaxed stitch just outside LANDED.
             patch.release_age = if holding { 0. } else { patch.release_age + self.dt };
             let settled = patch.release_age >= 0.56 || (!holding && patch.pull.length()<LANDED*mesh.scale
@@ -1690,12 +1625,23 @@ impl Simulator {
                 self.patch=None;
             } else {
                 let (deformed, failure) =
-                    patch.apply(mesh, &posed, collision, self.dt, palette, from_rest);
-                if let Some((point,normal,seeds)) = failure.filter(|_| holding) {
-                    sheet.burst(mesh,point,&seeds,normal,patch.pull);
-                    patch.broken=true;
-                    self.pointer=None;
-                    self.ruptured=true;
+                    patch.apply(mesh, &posed, collision, self.dt, rotation.unwrap_or(Mat3::IDENTITY), travel);
+                if let Some((point,normal,seeds)) = failure.filter(|_| holding && rotation.is_some()) {
+                    if sheet.burst(mesh,point,&seeds,normal,patch.pull.clamp_length_max(MAX_STRETCH * mesh.scale)) {
+                        // Release the failed stitch first. The growing opening severs
+                        // neighbouring constraints as the two sides spring back.
+                        patch.links.retain(|link| *link != seeds);
+                        let [a,b] = seeds;
+                        let recoil = (mesh.vertices[b] - mesh.vertices[a]).normalize_or_zero()
+                            * (0.32 * mesh.scale);
+                        patch.velocity[a] -= recoil;
+                        patch.velocity[b] += recoil;
+                        patch.broken=true;
+                        self.pointer=None;
+                        self.ruptured=true;
+                    } else {
+                        patch.stress = 0.;
+                    }
                 }
                 points=Some(deformed);
             }

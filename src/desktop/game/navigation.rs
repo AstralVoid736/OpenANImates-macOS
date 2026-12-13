@@ -39,16 +39,34 @@ impl Floor {
         people[0]=(room.eye.xz(),if room.drink.service.is_some() { 0.48 } else { room.interactions.player_radius() });
         // Once both feet are in the tub the shared aisle is free again.
         if room.recline<0.25 && room.water.soak<0.78 && (room.seat.is_some() || room.sitting>0. ||
-            room.motion.as_ref().is_some_and(|m| matches!(m.object,Object::Bed|Object::Chair|Object::Beanbag(_)|Object::Sofa))) {
-            let feet=room.hips-Quat::from_rotation_y(room.seat_yaw())*Vec3::Z*0.47;
-            people[1]=(room.standing.xz(),0.55);
-            people[2]=(feet.xz(),0.51);
+            room.motion.as_ref().is_some_and(|m| matches!(m.object,Object::Bed|Object::Chair|Object::DiningChair(_)|Object::Beanbag(_)|Object::Sofa))) {
+            // The player has already vacated the aisle. Reserving the old
+            // standing point can block every stop beside the chosen cushion.
+            if !room.resident.rest.is_some_and(|s|s.sofa() && !s.leaving) {
+                people[1]=(room.standing.xz(),0.55);
+            }
+            // Dining feet are under the table. Reserve the player's side
+            // step instead so the companion can use the opposite aisle.
+            let clearance=if let Some(i)=room.dining_seat() {
+                super::dining::entry(i,room.standing).1
+            } else {
+                room.hips-Quat::from_rotation_y(room.seat_yaw())*Vec3::Z*0.47
+            };
+            people[2]=(clearance.xz(),0.51);
         }
         // Even when retracted, the handle side of a sliding leaf occupies
         // a few centimetres of the opening. Use that limit on planned paths.
         let mut obstacles:Vec<_>=room.volumes().filter(|(o,_,_)|obstacle(*o))
             .chain([super::home::door(0,1.),super::home::door(1,1.)]).collect();
-        for (obj,_,half) in &mut obstacles {
+        for (obj,centre,half) in &mut obstacles {
+            if let Object::DiningChair(i)=*obj {
+                if room.dining_seat()==Some(i) {
+                    // Keep the full slide clear for Space even after scooting in.
+                    let extra=super::dining::TRAVEL*0.5*(1.-room.dining[i]);
+                    *centre+=super::dining::back(i)*extra;
+                    half.z+=extra;
+                }
+            }
             let margin=if matches!(obj,Object::Chair|Object::Beanbag(_)) { 0.275 } else { 0.30 };
             *half+=Vec3::splat(margin);
         }
@@ -127,6 +145,29 @@ impl Floor {
             path.push_front(points[i]);
             i=parent[i];
         }
-        Some(path)
+        // Cut a bend only if the full swept path clears the same inflated
+        // furniture and player bounds as the original visibility graph.
+        let mut rounded=VecDeque::new();
+        let mut from=start;
+        while let Some(corner)=path.pop_front() {
+            let Some(&next)=path.front() else { rounded.push_back(corner); break; };
+            let incoming=corner-from;
+            let outgoing=next-corner;
+            let mut radius=0.46_f32.min(0.43*incoming.length().min(outgoing.length()));
+            let mut arc=None;
+            while radius>=0.05 {
+                let a=corner-incoming.normalize()*radius;
+                let b=corner+outgoing.normalize()*radius;
+                let samples=[0.,0.25,0.5,0.75,1.].map(|u|a.lerp(corner,u).lerp(corner.lerp(b,u),u));
+                if samples.windows(2).all(|s|self.clear(s[0],s[1])) {
+                    arc=Some(samples);
+                    break;
+                }
+                radius*=0.5;
+            }
+            if let Some(points)=arc {rounded.extend(points);} else {rounded.push_back(corner);}
+            from=corner;
+        }
+        Some(rounded)
     }
 }

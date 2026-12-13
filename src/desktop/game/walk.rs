@@ -6,6 +6,7 @@ use std::f32::consts::PI;
 // Clear floor positions, in metres. Only search on departure, never per frame.
 const GATE: Vec3 = vec3(super::BED.x+1.16,0.,super::BED.z-1.64);
 const FOOT: Vec3 = vec3(super::COMPANION_HIPS.x,0.,super::BED.z-1.616);
+const LOAD_TIME:f32=0.31;
 const SPOTS: [Vec3;11] = [
     vec3(1.142,0.,-1.34), vec3(0.61,0.,-0.18), vec3(1.36,0.,1.24),
     vec3(-0.74,0.,1.97), vec3(-0.91,0.,-0.16), vec3(0.59,0.,1.92),
@@ -33,10 +34,16 @@ pub(super) struct Resident {
     joining: bool,
     pause: f32,
     settled: f32,
+    windup: f32,
+    gaze: Vec3,
+    gaze_velocity: Vec3,
+    turn_rate: f32,
+    formal: f32,
     weight: f32,
     phase: f32,
     travel: Vec3,
     stride: f32,
+    plant: Option<(Vec3,f32)>,
     pivot: Option<(f32,f32)>,
 }
 
@@ -44,7 +51,8 @@ impl Default for Resident {
     fn default() -> Self {
         Self { position: SPOTS[0], dimensions:[0.9,0.635], yaw: -0.5, bed: 0., resting:false, destination: 0, departures: 0, attention_delay: 0., goal: None, joining: false,
                path:VecDeque::new(), retry:None, cup_target:None, focus:None, bag:None, sit:0., rest:None,
-               pause: 1.65, settled: 0., weight: 0., phase: 0.25, travel:Vec3::Z, stride: 1.01, pivot: None }
+               pause: 1.65, settled: 0., windup:0., gaze:Vec3::ZERO, gaze_velocity:Vec3::ZERO,
+               turn_rate:0., formal:0., weight: 0., phase: 0.25, travel:Vec3::Z, stride: 1.01, plant:None, pivot: None }
     }
 }
 
@@ -57,7 +65,9 @@ pub(super) fn rug(p: Vec3) -> f32 {
 }
 
 impl Resident {
-    pub fn wait_for_touch(&mut self) {
+    // Cancel the route, but let the gait and idle weights run down in the
+    // normal animation step. This also applies to a touch mid-stride.
+    pub fn stop_walking(&mut self) {
         self.redirect();
         self.pause = 1.65;
     }
@@ -69,6 +79,8 @@ impl Resident {
         self.cup_target=None;
         self.focus=None;
         self.pivot = None;
+        if self.weight<0.03 {self.turn_rate=0.;}
+        self.windup=0.;
         self.pause = 0.;
         self.attention_delay = 0.;
     }
@@ -80,10 +92,16 @@ impl Resident {
             length+=last.distance(p);
             last=p;
         }
-        let limit=self.dimensions[0]*1.36;
-        let steps=(length*2./stride).round().max((length*2./limit).ceil()).max(1.);
-        self.stride=(length*2./steps).clamp(0.10,limit);
-        if self.weight<0.03 { self.phase=0.25; }
+        // A redirect mid-stride must not move either ankle to a new phase or reach.
+        if self.weight<0.03 {
+            let limit=self.dimensions[0]*1.36;
+            let steps=(length*2./stride).round().max((length*2./limit).ceil()).max(1.);
+            self.stride=(length*2./steps).clamp(0.10,limit);
+            self.plant=None;
+            self.travel=Vec3::Z;
+            self.phase=if self.departures%2==0 {0.25} else {0.75};
+            self.windup=if length>0.09 {LOAD_TIME} else {0.};
+        }
         self.goal=path.pop_front();
         self.path=path;
         self.departures=self.departures.wrapping_add(1);
@@ -91,6 +109,23 @@ impl Resident {
 
     pub fn walking(&self) -> bool { self.goal.is_some() || self.retry.is_some() }
     pub fn focused(&self) -> bool { self.focus.is_some() }
+
+    // Sample by arc length. Small pieces of a bend must not cost a frame each.
+    fn ahead(&self, distance:f32)->(Vec3,f32,usize) {
+        let mut at=self.position;
+        let mut travel=0.;
+        let mut crossed=0;
+        for &p in self.goal.iter().chain(&self.path) {
+            let length=at.distance(p);
+            if length>0.00001 && travel+length>distance {
+                return (at.lerp(p,(distance-travel)/length),distance,crossed);
+            }
+            travel+=length;
+            crossed+=1;
+            at=p;
+        }
+        (at,travel,crossed)
+    }
 
     pub fn watch(&mut self, at:Option<Vec3>, pause:f32) {
         self.redirect();
@@ -106,7 +141,20 @@ impl Resident {
     pub fn facing_target(&self) -> bool {
         let Some(p)=self.focus else { return false; };
         let turn=(p.x-self.position.x).atan2(p.z-self.position.z)-self.yaw;
-        !self.walking() && self.pivot.is_none() && self.weight<0.03 && turn.cos()>0.985
+        !self.walking() && self.pivot.is_none() && self.weight<0.01 && turn.cos()>0.999
+    }
+
+    pub fn align(&mut self,delta:f32,rate:f32,dt:f32) {
+        let turn=delta.sin().atan2(delta.cos());
+        let target=(turn*7.5).clamp(-rate,rate);
+        self.turn_rate+=(target-self.turn_rate)*(1.-(-dt*14.).exp());
+        let step=self.turn_rate*dt;
+        if step*turn>=0. && step.abs()>=turn.abs() {
+            self.yaw+=turn;
+            self.turn_rate=0.;
+        } else {
+            self.yaw+=step;
+        }
     }
 
     fn pose(&self) -> RoomMotion {
@@ -119,15 +167,15 @@ impl Resident {
         });
         RoomMotion {
             phase:self.phase, travel:self.travel, stride:self.stride, weight:self.weight, bed:self.bed, pivot:self.pivot, perch,
+            formal:self.formal, bend:(self.turn_rate/3.6).clamp(-1.,1.),
+            plant:self.plant.map(|(at,yaw)|(Quat::from_rotation_y(-self.yaw)*(at-self.position),yaw-self.yaw)),
+            preload:if self.windup>0. && self.pivot.is_none() {
+                let foot=if self.departures%2==1 {1.} else {-1.};
+                foot*(PI*self.windup/LOAD_TIME).sin().powi(2)
+            } else {0.},
             relax:self.support(),
             ..Default::default()
         }
-    }
-
-    pub fn stop_walking(&mut self) {
-        self.wait_for_touch();
-        self.weight=0.;
-        self.settled=0.;
     }
 
     pub fn centre(&self) -> Vec3 {
@@ -222,14 +270,14 @@ impl Room {
         let playing=self.chess.active || moving_piece.is_some();
         if !playing && r.sit==0. {
             r.bag=None;
-            r.wait_for_touch();
+            r.stop_walking();
             return None;
         }
         if r.walking() || r.bed>0. || r.pivot.is_some() { return None; }
         let seat=Resident::bag_anchor(i);
         if r.position.distance(seat)>1.12 {
             r.bag=None;
-            r.wait_for_touch();
+            r.stop_walking();
             self.chess.exit();
             self.notice(if super::russian() { "Не получается подойти к пуфику" }
                 else { "The beanbag is out of reach" }.into());
@@ -239,11 +287,12 @@ impl Room {
         let delta=facing.x.atan2(facing.z)-r.yaw;
         let turn=delta.sin().atan2(delta.cos());
         r.weight=(r.weight-dt*6.4).max(0.);
-        if r.sit==0. && turn.abs()>0.44 {
-            if r.weight<0.01 { r.pivot=Some((turn.clamp(-1.57,1.57),0.)); }
+        if r.sit==0. && turn.abs()>1.18 {
+            if r.weight<0.01 { r.pivot=Some((turn.clamp(-1.98,1.98),0.)); }
             return Some(r.pose());
         }
-        r.yaw+=turn.clamp(-dt*3.1,dt*3.1);
+        r.align(turn,3.1,dt);
+        if r.sit==0. && (r.weight>0.001 || turn.abs()>0.02) {return Some(r.pose());}
         let prev=r.sit;
         r.sit=(r.sit+if playing { dt/1.65 } else { -dt/1.46 }).clamp(0.,1.);
         for contact in [0.235,0.44] {
@@ -369,7 +418,17 @@ impl Room {
                         else { "Service interrupted. The companion is busy." }.into());
         }
         if !can_lift && self.carry.is_some() { self.finish_carry(); }
-        if let Some(pose) = self.advance_carry(dt) { return pose; }
+        if let Some(pose) = self.advance_carry(dt) {
+            self.resident.weight=0.;
+            self.resident.settled=0.;
+            self.follow_gaze(dt,pose);
+            return pose;
+        }
+        // Paired scenes can own the pose while the other throw is moving.
+        if let Some(slot)=&mut self.resident.rest {
+            if slot.leaving {slot.covered=false;}
+            slot.blanket=(slot.blanket+if slot.covered {dt/1.16} else {-dt/0.82}).clamp(0.,1.);
+        }
         let free = free && !self.decor.visible && self.wheel!=Some(Object::Resident);
         self.chess.suspended=!(free && can_lift);
         let mut pose = if self.interactions.settled() {self.resident.pose()} else {self.step_resident(dt,free)};
@@ -383,7 +442,38 @@ impl Room {
         let ray = flat(self.eye-r.position).normalize_or_zero();
         pose.rear = (Quat::from_rotation_y(r.yaw+turn)*Vec3::Z).dot(ray) < -0.45
             && r.bed==0. && r.bag.is_none() && r.rest.is_none() && r.pivot.is_none();
+        self.follow_gaze(dt,pose);
         pose
+    }
+
+    // Keep the game player's camera, seat and controls parked during a call.
+    pub(super) fn portrait_walk(&mut self, dt:f32) -> RoomMotion {
+        if !self.dance_on_floor() || self.invite || self.resident.resting
+            || self.resident.focused() || self.apartment.holds_position()
+            || self.interactions.reserved() || self.motion.is_some() {
+            return RoomMotion::default();
+        }
+        let r=&mut self.resident;
+        if dt<=0. {return r.pose();}
+        if !r.walking() {
+            r.weight=(r.weight-dt*5.).max(0.);
+            r.pause-=dt;
+            if r.pause>0. {return r.pose();}
+            // Walk between existing photo spots, including the living room.
+            let from=r.position;
+            let next=(r.destination+1)%SPOTS.len();
+            let floor=Floor::new(self);
+            let path=floor.route(from,&[SPOTS[next]]);
+            let r=&mut self.resident;
+            r.destination=next;
+            if let Some(path)=path {
+                r.start_route(path,self.settings.agent_stride_m);
+            } else {
+                r.pause=1.;
+                return r.pose();
+            }
+        }
+        self.step_resident(dt,true)
     }
 
     fn step_resident(&mut self, dt: f32, free: bool) -> RoomMotion {
@@ -395,7 +485,10 @@ impl Room {
             return self.resident.pose();
         }
         if let Some(pose)=self.chess_seat(dt) { return pose; }
-        if self.rest_step(dt) { return self.resident.pose(); }
+        if self.rest_step(dt) {
+            self.resident.weight=(self.resident.weight-dt*5.6).max(0.);
+            return self.resident.pose();
+        }
         let on_order=self.drink.service.is_some();
         if on_order {
             self.resident.resting=false;
@@ -414,10 +507,11 @@ impl Room {
         }
         let directed=on_order || join || r.focus.is_some();
         if let Some((angle,t)) = r.pivot {
-            let duration=if directed || r.goal.is_some() { 0.172+0.133*angle.abs() }
-                else { 0.31+0.164*angle.abs() };
+            r.turn_rate=0.;
+            let duration=if directed || r.goal.is_some() { 0.27+0.165*angle.abs() }
+                else { 0.34+0.198*angle.abs() };
             let next = (t+dt/duration).min(1.);
-            r.yaw += angle*(smooth(next)-smooth(t));
+            r.yaw += angle*(RoomMotion::turn_progress(next)-RoomMotion::turn_progress(t));
             for (contact,sign) in [(0.465,1.),(0.965,-1.)] {
                 if t<contact && next>=contact {
                     let foot = r.position+Quat::from_rotation_y(r.yaw)*Vec3::X*(angle.signum()*sign*0.097);
@@ -432,11 +526,11 @@ impl Room {
             let turn = PI-r.yaw;
             let turn = turn.sin().atan2(turn.cos());
             r.weight = (r.weight-dt*5.).max(0.);
-            if turn.abs()>0.15 && r.bed==0. {
-                if r.weight<0.001 { r.pivot=Some((turn.clamp(-1.26,1.26),0.)); }
+            if turn.abs()>1.08 && r.bed==0. {
+                if r.weight<0.001 { r.pivot=Some((turn.clamp(-2.10,2.10),0.)); }
                 return r.pose();
             }
-            r.yaw += turn.clamp(-dt*2.,dt*2.);
+            r.align(turn,2.,dt);
             if turn.abs()<0.018 && r.weight<0.001 {
                 let old = r.bed;
                 r.bed = (old+if arrived { dt/3.92 } else { -dt/3.46 }).clamp(0.,1.);
@@ -463,7 +557,7 @@ impl Room {
                 r.retry=Some((end,attempts-1));
                 r.pause=0.27;
             } else {
-                r.wait_for_touch();
+                r.stop_walking();
                 self.apartment.blocked();
             }
             return r.pose();
@@ -478,57 +572,87 @@ impl Room {
                 else { r.focus=None; }
             }
         }
-        if let Some(goal)=self.resident.goal {
+        if self.resident.goal.is_some() {
+            let goal=self.resident.ahead(1.4).0;
             if self.wait_for_door(self.resident.position,goal) {
                 self.resident.weight=(self.resident.weight-dt*7.8).max(0.);
                 return self.resident.pose();
             }
         }
         let r = &self.resident;
-        let serving=r.goal.is_none() && on_order;
-        let delta = r.goal.map_or_else(|| if serving { flat(self.cup()-r.position) }
-            else { flat(r.focus.unwrap_or(self.eye)-r.position) },|to| to-r.position);
-        let distance = delta.length();
-        let moving = r.goal.is_some();
-        let mut heading=delta.normalize_or_zero();
-        if let (Some(goal),Some(&after))=(r.goal,r.path.front()) {
-            let lead=smooth((1.-distance/0.31).clamp(0.,1.));
-            heading=heading.lerp((after-goal).normalize_or_zero(),lead*0.52);
-        }
-        let angle = heading.x.atan2(heading.z)-r.yaw+if serving { 0.23 } else { 0. };
-        let turn = angle.sin().atan2(angle.cos());
-        let aligned=moving && (distance<0.001 || turn.abs()<0.94);
-        let brake=if r.path.is_empty() { (distance/(0.22*r.stride).max(0.08)).sqrt().clamp(0.32,1.) } else { 1. };
-        let target=if aligned { brake*(1.-0.36*turn.abs()) } else { 0. };
-        let weight=r.weight+(target-r.weight).clamp(-dt*7.8,dt*6.2);
-        let speed=(self.settings.agent_mps*if directed { 1.105 } else { 0.90 })
-            .min((1.55*r.stride).max(0.54));
-        let step=if aligned { (dt*speed*weight).min(distance) } else { 0. };
-        let next = r.position+delta.normalize_or_zero()*step;
-        let clear = step==0. || Floor::new(self).clear(r.position,next);
-        let r = &mut self.resident;
-        let threshold = if moving { 0.94 } else if directed { 0.66 } else { 0.82 };
-        if moving || turn.abs()<=threshold { r.attention_delay=0.; }
+        let moving=r.goal.is_some();
+        let preview=(0.68*r.stride).clamp(0.42,0.84);
+        let (ahead,distance,_)=r.ahead(preview);
+        let finish=r.path.back().copied().or(r.goal).unwrap_or(r.position);
+        let facing=if join { -Vec3::Z }
+            else if on_order { Quat::from_rotation_y(0.23)*flat(self.cup()-finish) }
+            else if let Some(i)=r.bag { flat(super::TABLE-Resident::bag_anchor(i)) }
+            else { flat(r.focus.unwrap_or(self.eye)-finish) };
+        let wrap=|a:f32|a.sin().atan2(a.cos());
+        let end_yaw=if facing.length_squared()>0.0001 {facing.x.atan2(facing.z)} else {r.yaw};
+        let path=ahead-r.position;
+        let heading=if path.length_squared()>0.00001 {path.x.atan2(path.z)} else {r.yaw};
+        let arrival=smooth(1.-(distance/preview).min(1.));
+        let desired=if !moving {end_yaw} else if directed {
+            heading+wrap(end_yaw-heading).clamp(-1.03,1.03)*arrival
+        } else {heading};
+        let turn=wrap(desired-r.yaw);
+        let r=&mut self.resident;
+        // Leave small changes of attention to the eyes and neck. Only a
+        // genuine about-face needs a planted turn before the first step.
+        let threshold=if moving {1.86} else if directed {1.16} else {1.72};
+        if moving || directed || turn.abs()<=threshold { r.attention_delay=0.; }
         else { r.attention_delay+=dt; }
-        if weight<0.001 && turn.abs()>threshold && (moving || directed || r.attention_delay>1.45) {
+        if r.weight<0.01 && turn.abs()>threshold && (moving || directed || r.attention_delay>2.2) {
             r.attention_delay=0.;
             r.weight=0.;
-            r.pivot=Some((turn.clamp(-1.58,1.58),0.));
+            let residual=if moving {0.72} else if directed {0.16} else {0.57};
+            r.pivot=Some((turn.signum()*(turn.abs()-residual).min(2.06),0.));
             return r.pose();
         }
-        if moving || directed { r.yaw += turn.clamp(-dt*4.65,dt*4.65); }
-        r.weight=weight;
+        if moving || directed {r.align(turn,if moving {3.85} else {2.65},dt);}
+        else {r.turn_rate=0.;}
+        if moving && r.windup>0. {
+            r.windup=(r.windup-dt).max(0.);
+            if r.windup>LOAD_TIME-0.12 || turn.abs()>1.14 {return r.pose();}
+        }
+        let brake=if moving {(distance/(0.27*r.stride).max(0.07)).sqrt().clamp(0.24,1.)} else {0.};
+        r.weight+=(brake-r.weight).clamp(-dt*4.8,dt*4.6);
         if moving {
+            let bend=smooth(((turn.abs()-0.38)/1.07).clamp(0.,1.));
+            let formal=if on_order {0.82} else if directed {0.18+0.57*arrival} else {0.08};
+            r.formal+=(formal-r.formal)*(1.-(-dt*5.2).exp());
+            let speed=(self.settings.agent_mps*if directed {1.105} else {0.90})
+                .min((1.35*r.stride).max(0.32))*(1.-0.72*bend);
+            let (mut next,mut step,mut crossed)=r.ahead(dt*speed*r.weight);
+            let from=r.position;
+            let floor=Floor::new(self);
+            let r=&mut self.resident;
+            let mut clear=step==0. || floor.clear(from,next);
+            // A long frame can span two arc segments. Don't cut across their obstacle.
+            if !clear && crossed>0 {
+                if let Some(corner)=r.goal {
+                    next=corner;
+                    step=from.distance(next);
+                    crossed=1;
+                    clear=step==0. || floor.clear(from,next);
+                }
+            }
             if clear {
                 r.position=next;
                 if step>0. {
-                    let local=Quat::from_rotation_y(-r.yaw)*delta.normalize_or_zero();
+                    let local=Quat::from_rotation_y(-r.yaw)*(next-from).normalize_or_zero();
                     r.travel=r.travel.lerp(local,1.-(-dt*17.).exp()).try_normalize().unwrap_or(Vec3::Z);
                 }
                 let phase=r.phase+step/r.stride;
                 if (r.phase*2.).floor() != (phase*2.).floor() {
-                    let side = if phase>=1. { 1. } else { -1. };
-                    let sole = next+Quat::from_rotation_y(r.yaw)*(vec3(side*0.09,0.015,0.)+r.travel*(r.stride*0.27));
+                    let side = if phase.fract()<0.5 { 1. } else { -1. };
+                    let facing=Quat::from_rotation_y(r.yaw);
+                    // Store the strike in room space. Each rig adds its own stance width.
+                    let over=(phase*2.).fract()*0.5;
+                    let at=next+facing*r.travel*(r.stride*(RoomMotion::HEEL-over));
+                    r.plant=Some((at,r.yaw));
+                    let sole=at+facing*vec3(side*0.09,0.015,0.);
                     if let Some(a) = &self.audio { a.play(if rug(sole)>0.5 { "RugStep" } else { "Footstep" },sole); }
                 }
                 r.phase=phase.fract();
@@ -544,28 +668,64 @@ impl Room {
                     r.redirect();
                 }
                 r.pause=0.16;
-            } else if distance-step<=0.001 {
-                r.goal=r.path.pop_front();
+            } else if crossed>0 {
+                for _ in 0..crossed {r.goal=r.path.pop_front();}
                 if r.goal.is_none() {
+                    r.windup=0.;
                     r.pause=if on_order || join || next.distance(GATE)<0.02 { 0. }
                         else if r.focus.is_some() { 5. }
                         else { self.settings.agent_pause_seconds+(r.destination%4) as f32*1.35 };
                 }
             }
         }
-        r.pose()
+        self.resident.pose()
+    }
+
+    fn follow_gaze(&mut self,dt:f32,pose:RoomMotion) {
+        let r=&self.resident;
+        let head=r.dimensions[1]+r.dimensions[0]+(r.bag_height()-r.dimensions[0])*r.bag_drop();
+        let to_local=|point:Vec3|Quat::from_rotation_y(-r.yaw)*(point-r.centre());
+        let mut aim=if r.goal.is_some() {
+                let (point,remaining,_)=r.ahead(0.96);
+                let mut along=to_local(point);
+                let focus=if self.drink.service.is_some() {Some(self.cup())} else {r.focus};
+                if let Some(target)=focus {
+                    let at=to_local(target);
+                    if at.y>0.08 {along.y=head-0.11*remaining;}
+                    along=along.lerp(at,smooth(((0.96-remaining)/0.82).clamp(0.,1.)));
+                }
+                along
+            }
+            else if let Some((grip,_,_))=pose.fixture {grip}
+            else if self.drink.service.is_some() {to_local(self.cup())}
+            else if let Some((at,_,_))=self.chess.hand_target() {to_local(at)}
+            else if self.interactions.running() {to_local(self.eye)}
+            else {to_local(r.focus.unwrap_or(self.eye))};
+        // A floor marker indicates direction, not a request to stare at the shoes.
+        let distance=aim.x.hypot(aim.z).max(0.25);
+        if aim.y<0.08 && (r.goal.is_some() || r.focus.is_some()) {aim.y=head-0.11*distance;}
+        let mut yaw=aim.x.atan2(aim.z.max(0.18));
+        if let Some((angle,t))=r.pivot {
+            // A wide turn can span two planted steps. Keep looking ahead
+            // through the foot change instead of recentring between steps.
+            let ahead=if r.goal.is_some() || r.focus.is_some() {
+                aim.x.atan2(aim.z)*angle.signum()
+            } else {0.};
+            let remaining=angle.abs()*(1.-RoomMotion::turn_progress(t));
+            yaw=angle.signum()*remaining.max(ahead);
+        }
+        let pitch=(aim.y-head).atan2(distance);
+        let rest=pose.relax.map_or(0.,|s|smooth((s.time/0.28).min(1.)));
+        let gain=(0.68+0.12*pose.preload.abs())*(1.-rest)*(1.-pose.carry.map_or(0.,|(_,w)|w));
+        let target=vec3(yaw.clamp(-0.75,0.75),pitch.clamp(-0.70,0.50),gain);
+        let r=&mut self.resident;
+        super::follow(&mut r.gaze,&mut r.gaze_velocity,target,if r.pivot.is_some(){22.}else{14.},dt);
     }
 
     pub(in crate::ui) fn look_at_player(&self) -> (Vec3,f32) {
-        let point=if self.drink.service.is_some() { self.cup() }
-            else if let Some((at,_,_))=self.chess.hand_target() { at }
-            // The navigation focus is a floor point, not the player's eye line.
-            else if self.interactions.running() { self.eye }
-            else { self.resident.focus.unwrap_or(self.eye) };
-        let mut local = Quat::from_rotation_y(-self.resident.yaw)*(point-self.resident.centre());
-        local.y+=(0.89-self.resident.bag_height())*self.resident.sit;
-        let attention = if self.carry.is_some() { 0. }
-            else { 0.68*(1.-self.resident.rest.map_or(0.,|s|s.seated())) };
-        (local, (1.-self.resident.weight)*(1.-self.resident.bed)*attention)
+        let r=&self.resident;
+        let (yaw,pitch)=(r.gaze.x,r.gaze.y);
+        let eye=r.dimensions[0]+r.dimensions[1];
+        (Vec3::Y*eye+2.*vec3(yaw.sin(),pitch.tan(),yaw.cos()),r.gaze.z.clamp(0.,1.))
     }
 }

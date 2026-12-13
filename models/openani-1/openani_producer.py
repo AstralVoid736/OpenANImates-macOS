@@ -862,9 +862,8 @@ def main():
                 limit = {"calm": 0., "lively": 0.32, "weight-shift": 0.45}[preset]
                 pose["support"] = limit * math.tanh(roll * 10.)
                 pose["hem_contact"] = hem
-            if state.get("room"):
-                # Absolute rotations stay in the rig's original basis. Only
-                # relax low arms between phrases and commanded gestures.
+            if state.get("room") or preset == "weight-shift":
+                # The host also needs the gesture envelope for standing footwork outside the room.
                 active = max(body.audio.speech_envelope(int(at)), body.gestures_tl.envelope(at))
                 pose["room_idle"] = round(1.0 - active, 4)
             face_dict = {}

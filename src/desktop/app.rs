@@ -824,10 +824,10 @@ struct App {
     nylon_contact: bool,
     nylon_epoch: u64,
     nylon_applied: usize,
-    window_press: Option<(Pos2, bool)>,
+    window_press: Option<Pos2>,
     /// Stage offset for dragging the character inside a fullscreen transparent overlay.
     stage_offset: egui::Vec2,
-    /// Last pointer sample during an active torso / framed-window drag (no OS StartDrag).
+    /// Last pointer sample during a desktop torso drag.
     torso_drag_last: Option<Pos2>,
     /// `(window_origin, global_cursor_origin)` captured at drag start for 1:1 compositor window moves.
     drag_win_origin: Option<(Pos2, Pos2)>,
@@ -2126,7 +2126,7 @@ impl App {
         if cfg!(target_os = "android") || mode == self.window_mode {
             return;
         }
-        if let Some(c)=self.state.contact.as_mut().filter(|c|c.deferred_back) {
+        if let Some(c)=self.state.contact.as_mut().filter(|c|c.deferred_back || mode == WindowMode::Framed) {
             c.tap_possible=false;
             let _=self.state.release();
             self.contact=None;
@@ -2143,7 +2143,28 @@ impl App {
             }
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
+        if mode == WindowMode::Framed {
+            self.end_contact();
+            self.releasing = None;
+            self.state.foot_grip = None;
+            self.state.torso_intent = 0.;
+            self.breast_grab = None;
+            self.head_press_origin = None;
+            self.stroke_sample = None;
+            self.hover_stroke = None;
+            self.state.stop_head_stroke();
+            self.nylon.release();
+        }
         self.window_mode = mode;
+        if let Some(Resource::Animated(r))=&mut self.mesh {
+            r.selfie=None;
+        }
+        self.window_press = None;
+        self.torso_drag_last = None;
+        self.drag_win_origin = None;
+        self.panel_drag = None;
+        self.panel_press = None;
+        self.wayland_drag_started = None;
         #[cfg(all(feature="desktop",not(target_os="android")))]
         self.chat.set_apartment(mode==WindowMode::Game);
         self.spanned = None;
@@ -3238,7 +3259,8 @@ impl App {
             // Wayland does not always report the monitor size; the overlay is fullscreen there.
             None => cfg!(target_os = "linux"),
         };
-        let move_os_window = self.window_mode != WindowMode::Transparent || !covers_monitor;
+        let move_os_window = self.window_mode != WindowMode::Framed
+            && (self.window_mode != WindowMode::Transparent || !covers_monitor);
         // Interactive widgets inside the title strip (EN/RU switcher, search box) keep their own
         // clicks: the OS-window drag never starts under them.
         let mut drag_blockers: Vec<egui::Rect> = Vec::new();
@@ -3370,6 +3392,16 @@ impl App {
                                             if !cfg!(target_os = "android") {
                                                 theme::card_title(ui, "Предпросмотр и фон");
                                                 theme::card(ui, |ui| {
+                                                    #[cfg(feature = "desktop")]
+                                                    {
+                                                        theme::segmented_modes(ui, "portrait_source",
+                                                            &mut this.frame_settings.room_background,
+                                                            &[(false, "Фон", true, ""), (true, "Комната", true, "")]);
+                                                        if this.frame_settings.room_background {
+                                                            theme::note(ui, "Камера следует за компаньоном по квартире. Ракурс меняется автоматически.");
+                                                            return;
+                                                        }
+                                                    }
                                                     ui.horizontal_top(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 18.;
                                                         ui.vertical(|ui| {
@@ -3486,6 +3518,7 @@ impl App {
                                                     let bg = this.frame_settings.background_image.clone();
                                                     let col = this.frame_settings.background_color;
                                                     this.frame_settings = FrameSettings {
+                                                        room_background: this.frame_settings.room_background,
                                                         background_image: bg,
                                                         background_color: col,
                                                         ..FrameSettings::default()
@@ -5858,11 +5891,16 @@ impl eframe::App for App {
                     return;
                 }
                 let rect = if self.window_mode == WindowMode::Framed && self.overlay_framed() {
-                    backdrop::card_rect(screen_rect, &self.frame_settings)
+                    backdrop::card_rect(self.visible_screen(ctx).intersect(screen_rect), &self.frame_settings)
                 } else {
                     screen_rect
                 };
-                if self.window_mode == WindowMode::Framed {
+                let room_card = cfg!(feature = "desktop") && self.window_mode == WindowMode::Framed
+                    && self.frame_settings.room_background;
+                if room_card {
+                    ui.painter().rect_filled(rect, egui::CornerRadius::same(backdrop::FRAME_RADIUS),
+                        egui::Color32::from_rgb(112,160,197));
+                } else if self.window_mode == WindowMode::Framed {
                     self.backdrop.paint(ctx, ui, rect, &self.frame_settings);
                 }
                 let menu_rect = Rect::from_min_size(
@@ -5951,6 +5989,9 @@ impl eframe::App for App {
                     over_button
                 };
                 let clear = !blocked && !over_button && self.avatar_change.is_none();
+                let touch_enabled = self.window_mode != WindowMode::Framed;
+                let press = press.filter(|_| touch_enabled);
+                let hit_pointer = press.or(pointer).filter(|_| touch_enabled);
                 if bridge_ready && !clear && bridge_wheel != 0 {
                     // The compositor hands the wheel over apart from the pointer: an open list takes it.
                     ctx.input_mut(|i| i.smooth_scroll_delta.y += bridge_wheel as f32 * MENU_ROW);
@@ -5997,6 +6038,26 @@ impl eframe::App for App {
                     }
                     view.center += self.stage_offset;
                 }
+                #[cfg(feature="desktop")]
+                let portrait_camera=room_card.then(|| {
+                    let face=if let Some(Resource::Animated(r))=&self.mesh {
+                        self.game.size_resident(r.room_dimensions());
+                        r.selfie_anchor()
+                    } else {None};
+                    if let Some((_,metre))=face {
+                        let settings=&self.frame_settings;
+                        let zoom=settings.zoom.clamp(0.5,2.5);
+                        view.scale=(rect.height()/0.57).min(rect.width()/0.38)*zoom/metre;
+                        view.center=rect.center()+egui::vec2(
+                            settings.offset_x.clamp(-1.,1.)*rect.width()*0.5,
+                            (settings.offset_y.clamp(-1.,1.)*0.5-0.105)*rect.height());
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                    let active=self.contact.is_none() && self.playback.is_none()
+                        && self.performing.is_none() && self.state.activity()==Activity::Idle;
+                    let dt=if active {(ms as f32*0.001).min(0.06)} else {0.};
+                    self.game.portrait_camera(_frame,dt,&mut view,rect,face.map(|(p,_)|p))
+                });
                 let pivot = match &self.mesh {
                     Some(Resource::Animated(rig)) => rig.turn_pivot(&self.state),
                     Some(Resource::Static(model)) => model.turn_pivot,
@@ -6019,6 +6080,7 @@ impl eframe::App for App {
                 let shoji_top = self.shoji.as_ref().and_then(shoji::Bridge::window_rect).map(|r| r.top());
                 #[cfg(not(all(feature = "desktop", target_os = "linux")))]
                 let shoji_top: Option<f32> = None;
+                let knock_close = knock_close && self.window_mode == WindowMode::Transparent;
                 if knock_close && !self.knock_lowered && self.knock_lowering <= 0. {
                     if let Some(top) = shoji_top {
                         self.knock_from_y = top;
@@ -6143,7 +6205,19 @@ impl eframe::App for App {
                     }
                     r.speech = speech;
                     r.look = (self.look.1 > 0.).then_some(self.look);
-                    r.hide_shadow = close > 0.;
+                    r.hide_shadow = room_card || close > 0.;
+                    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+                    {
+                        let window = self.ledge.window_clip().filter(|_| {
+                            self.state.ledge_seated && !self.state.ledge_style.is_some_and(LedgeStyle::lying)
+                        });
+                        if r.ledge_window.map(|(_, bounds)| bounds) != window
+                            || (window.is_some() && self.state.ledge_seat_blend < 1.)
+                        {
+                            self.last_input_region = None;
+                        }
+                        r.ledge_window = window.map(|bounds| (view, bounds));
+                    }
                     r.dance_index = self.playback.as_ref().map(|p| p.index);
                 }
                 let clip = (self.state.activity() == Activity::Dance
@@ -6159,25 +6233,39 @@ impl eframe::App for App {
                     }
                 }
                 let reach = self.interaction_reach(ms,clip,sample.as_ref());
-                let nylon_pointer = pointer.filter(|_| clear && self.nylon_contact
-                    && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released()));
-                self.nylon.input(nylon_pointer.map(|p| view.world(p)), ms);
+                let nylon_pointer = pointer.filter(|_| touch_enabled && clear && self.nylon_contact
+                    && ctx.input(|i| i.pointer.primary_down()));
+                // Project both ends with the same view so a moving seat or camera cannot pull the fabric.
+                self.nylon.input(nylon_pointer.map(|p| {
+                    let start = ctx.input(|i| i.pointer.press_origin()).unwrap_or(p);
+                    view.world(p) - view.world(start)
+                }), ms);
                 #[cfg(feature="desktop")]
                 if let Some(Resource::Animated(r))=&mut self.mesh {
                     let grip=self.contact.map(|(target,at)|(target,if self.nylon_contact {
                         self.nylon.grip().map_or_else(||nylon_pointer.map_or(at,|p|view.world(p)),|g|g.0)
                     } else {at}));
                     r.interaction=self.game.interaction_pose(r,grip,(ms as f32*0.001).min(0.06),
-                        sample.is_none() && clip.is_none() && self.avatar_change.is_none()
+                        touch_enabled && sample.is_none() && clip.is_none() && self.avatar_change.is_none()
                         && self.switching.is_none() && !self.state.hammer && r.act.is_none() && r.warmup.is_none());
+                    r.selfie=room_card.then(|| {
+                        let free=r.interaction.is_none() && r.warmup.is_none() && r.act.is_none()
+                            && r.knock_time.is_none() && sample.is_none() && clip.is_none()
+                            && self.avatar_change.is_none() && self.state.effect().is_none()
+                            && !matches!(grip,Some((Target::RightHand,_)));
+                        let target=if free {(1.-self.state.turn_fraction()*2.).max(0.)} else {0.};
+                        let prev=r.selfie.map_or(0.,|(_,weight)|weight);
+                        let weight=prev+(target-prev).clamp(-seconds*6.,seconds*2.7);
+                        (view.rot().inverse(),weight)
+                    });
                 }
-                if !clear || !primary_down || self.state.hammer {
+                if !touch_enabled || !clear || !primary_down || self.state.hammer {
                     self.breast_grab = None;
                 }
                 if let Some(Resource::Animated(r)) = &self.mesh {
                     let over_ui = self.menu.is_some()
                         || (blocked && pointer.is_some_and(|p| self.ui_rects.iter().any(|r| r.contains(p))));
-                    if over_ui || matches!(self.state.effect(), Some((crate::Effect::Spray, _))) {
+                    if !touch_enabled || over_ui || matches!(self.state.effect(), Some((crate::Effect::Spray, _))) {
                         self.frame.pause_stir(r);
                         self.frame.hold_chest(r, view, None, None);
                     } else {
@@ -6202,7 +6290,7 @@ impl eframe::App for App {
                         reach,
                         sample.as_ref(),
                         view,
-                        press.or(pointer),
+                        hit_pointer,
                         Some(&mut self.nylon),
                     );
                     #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
@@ -6239,7 +6327,7 @@ impl eframe::App for App {
                         let p = view.rot() * cue.at;
                         launch_anchor = Some((cue, view.center + egui::vec2(p.x, -p.y) * view.scale, frame.model.metre * view.scale));
                     }
-                    let on_head = press.or(pointer).zip(head_circle).is_some_and(|(p, (center, radius))| {
+                    let on_head = hit_pointer.zip(head_circle).is_some_and(|(p, (center, radius))| {
                         let d = (p - center) / radius;
                         (d.x / 1.2).powi(2) + (d.y / 1.55).powi(2) <= 1.
                     });
@@ -6254,6 +6342,10 @@ impl eframe::App for App {
                         }
                     };
                     let stage_painter = ui.painter().with_clip_rect(rect);
+                    #[cfg(feature="desktop")]
+                    if let Some(camera)=portrait_camera {
+                        self.game.paint_portrait(&stage_painter,rect,camera,&frame.model);
+                    }
                     if let Some(change) = &mut self.avatar_change {
                         change.update_geometry(&frame.model, view, &frame.faces);
                     }
@@ -6304,14 +6396,24 @@ impl eframe::App for App {
                     let foot_grip: Option<FootGrip> = None;
                     let nylon_hit = press.filter(|_| self.physics.stockings_tear && clear && foot_grip.is_none() && hand.is_none())
                         .and_then(|p| input_mask::nylon_hit(&frame.faces, &frame.model, r, p, view, ctx.pixels_per_point(), &self.nylon));
-                    let hit = if hand.is_some() { hit } else { nylon_hit.map_or(hit, |(target, _)| Some(Some(target))) };
+                    // A missed fabric pick must not drag a whole legacy stocking sector.
+                    let hit = if hand.is_some() { hit } else {
+                        nylon_hit.map_or_else(|| match hit {
+                            Some(Some(Target::Stocking { .. })) => Some(None),
+                            other => other,
+                        }, |(target, _)| Some(Some(target)))
+                    };
                     let hit = foot_grip.map_or(hit, |grip| Some(Some(grip.target)));
                     let anchor = foot_grip.map(|grip| grip.start)
                         .or_else(|| hit.flatten().and_then(|t| frame.model.anchor(t)));
                     (hit, anchor, nylon_hit, foot_grip)
                 } else if let Some(Resource::Static(model)) = &self.mesh {
                     let stage_painter = ui.painter().with_clip_rect(rect);
-                    stage_painter.add(egui::Shape::mesh(view.shadow_mesh(model)));
+                    #[cfg(feature="desktop")]
+                    if let Some(camera)=portrait_camera {
+                        self.game.paint_portrait(&stage_painter,rect,camera,model);
+                    }
+                    if !room_card { stage_painter.add(egui::Shape::mesh(view.shadow_mesh(model))); }
                     let faces = view.project(model);
                     #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
                     if let Some(point) = model.anchor(Target::Backside) {
@@ -6322,9 +6424,11 @@ impl eframe::App for App {
                     if let Some(change) = &mut self.avatar_change {
                         change.update_geometry(model, view, &faces);
                     }
-                    let hit = view.paint(&stage_painter, model, &faces, press.or(pointer));
+                    let hit = view.paint(&stage_painter, model, &faces, hit_pointer);
                     #[cfg(feature = "desktop")]
-                    if !drag && self.input_native.enabled() {
+                    if self.window_mode == WindowMode::Framed {
+                        body = std::sync::Arc::from([rect]);
+                    } else if !drag && self.input_native.enabled() {
                         body = self.frame.static_region(
                             &self.state,
                             view,
@@ -6354,7 +6458,7 @@ impl eframe::App for App {
                     let _ = self.state.release();
                     self.end_contact();
                 }
-                if self.state.hammer && clear {
+                if touch_enabled && self.state.hammer && clear {
                     if let Some(p) = pointer {
                         hammer::paint(ui.painter(), p, self.state.effect());
                     }
@@ -6412,9 +6516,10 @@ impl eframe::App for App {
                                 }
                             }
                             (_, Some(Some(_))) if self.state.hammer => {}
-                            (Some(p), Some(Some(Target::Torso))) if !self.state.hammer && !ctx.input(|i| i.any_touches())
+                            (Some(p), Some(Some(Target::Torso))) if self.window_mode == WindowMode::Transparent
+                                && !self.state.hammer && !ctx.input(|i| i.any_touches())
                                 && self.state.press(Target::Torso).is_ok() => {
-                                self.window_press = Some((p, true));
+                                self.window_press = Some(p);
                                 self.contact = Some((Target::Torso, Vec3::ZERO));
                                 self.releasing = None;
                             }
@@ -6439,14 +6544,11 @@ impl eframe::App for App {
                             }
                             (Some(p), Some(Some(part))) => {
                                 let imported_stocking = matches!(part, Target::Stocking { .. })
-                                    && matches!(
-                                        (&self.mesh, nylon_hit),
-                                        (Some(Resource::Animated(rig)), Some((_, hit))) if rig.nylon(hit.part).is_some()
-                                    );
+                                    && matches!(&self.mesh, Some(Resource::Animated(_)));
                                 let nylon = if let (Some(Resource::Animated(rig)), Some((_, hit)), None) =
                                     (&self.mesh, nylon_hit, &self.state.contact)
                                 {
-                                    rig.nylon(hit.part).is_some_and(|mesh| self.nylon.grab(mesh, hit, view.world(p)))
+                                    rig.nylon(hit.part).is_some_and(|mesh| self.nylon.grab(mesh, hit, Vec3::ZERO))
                                 } else { false };
                                 if part == Target::Head {
                                     self.state.head_impact.side = head_circle.map_or(0., |(center, radius)| ((p.x - center.x) / radius).clamp(-1., 1.));
@@ -6476,19 +6578,13 @@ impl eframe::App for App {
                                     self.grab_velocity = Vec3::ZERO;
                                 }
                             }
-                            (Some(p), None)
-                                if self.window_mode == WindowMode::Framed && !ctx.input(|i| i.any_touches()) =>
-                            {
-                                self.window_press = Some((p, false));
-                            }
                             _ => {}
                         }
                     }
                 }
                 let drag_allowed = clear && self.contact.is_none_or(|(t, _)| t == Target::Torso);
-                if let Some((start, torso)) = self.window_press.filter(|_| drag_allowed) {
-                    let seeking = torso && self.window_mode == WindowMode::Transparent
-                        && self.ledge_settings.enabled && self.ledges_available();
+                if let Some(start) = self.window_press.filter(|_| drag_allowed) {
+                    let seeking = self.ledge_settings.enabled && self.ledges_available();
                     #[cfg(feature = "desktop")]
                     let root_cursor = self.input_native.global_cursor_root(ctx.pixels_per_point());
                     #[cfg(not(feature = "desktop"))]
@@ -6536,7 +6632,7 @@ impl eframe::App for App {
                         let total = cursor - first;
                         if self.torso_drag_last.is_some() || total.length() >= 4. {
                             let step = cursor - self.torso_drag_last.replace(cursor).unwrap_or(first);
-                            if torso && step.x != 0. {
+                            if step.x != 0. {
                                 self.state.torso_intent = (step.x / 18.).clamp(-1., 1.);
                             }
                             let target = origin + total;
@@ -6558,11 +6654,11 @@ impl eframe::App for App {
                         let delta = now - self.torso_drag_last.unwrap_or(start);
                         if self.torso_drag_last.is_some() || start.distance(now) >= 4. {
                             self.torso_drag_last = Some(now);
-                            if torso && delta.x != 0. {
+                            if delta.x != 0. {
                                 self.state.torso_intent = (delta.x / 18.).clamp(-1., 1.);
                             }
                             if delta.length_sq() > 0.01 {
-                                if self.window_mode == WindowMode::Transparent && shoji_full {
+                                if shoji_full {
                                     let max_x = (screen_rect.width() * 0.50).max(80.);
                                     let max_y = (screen_rect.height() * 0.48).max(80.);
                                     self.stage_offset.x = (self.stage_offset.x + delta.x).clamp(-max_x, max_x);
@@ -6593,7 +6689,7 @@ impl eframe::App for App {
                 // Allow head petting only while holding LMB (dragging her hand over her head
                 // or sweeping across her crown with LMB held).
                 let hand_held = self.contact.is_some_and(|(t, _)| matches!(t, Target::LeftHand | Target::RightHand));
-                self.hover_pet(primary_down,clear,hand_held,pointer,head_circle);
+                self.hover_pet(primary_down,clear && touch_enabled,hand_held,pointer,head_circle);
                 self.handle_grab_events();
                 if self.contact.is_some_and(|(t, _)| t == Target::Head) && pointer.is_none() {
                     self.stroke_sample = None;
@@ -6749,14 +6845,16 @@ impl eframe::App for App {
                 let target = snap.as_ref().map(|s| s.target_pos - egui::vec2(0., ledge_contact_y * scale.y))
                     .or(desired)?;
                 let delta = target - window.min;
-                if movable {
+                let origin = if movable {
                     self.stage_offset = egui::Vec2::ZERO;
                     if delta.length_sq() > 1. {
-                        bridge.request_move(target);
-                    }
+                        bridge.request_move(target)
+                    } else { window.min }
                 } else {
                     self.stage_offset = delta / scale;
-                }
+                    window.min
+                };
+                self.ledge.place_overlay(origin, screen.min, scale);
                 snap
             }
             #[cfg(target_os = "windows")]
@@ -6793,6 +6891,10 @@ impl eframe::App for App {
                 let target = snap.as_ref().map(|s| s.target_pos - egui::vec2(0., ledge_contact_y))
                     .or(desired)?;
                 if !overlay.move_to(target) { return None; }
+                let origin = if (target - overlay.origin).length_sq() <= 1. {
+                    overlay.origin
+                } else { (target * scale).round() / scale };
+                self.ledge.place_overlay(origin + overlay.client_offset, ctx.screen_rect().min, egui::vec2(1., 1.));
                 snap
             }
         })();
@@ -6800,7 +6902,7 @@ impl eframe::App for App {
         if let Some(bridge) = &self.shoji {
             bridge.set_seat(snap.as_ref().map(|s| s.surface_id.clone()), snap.as_ref().map(|s| s.probe));
             let l = self.knock_lowering.clamp(0., 1.);
-            let knock_lower = l * l * (3. - 2. * l);
+            let knock_lower = if self.window_mode == WindowMode::Framed { 0. } else { l * l * (3. - 2. * l) };
             let solid_input = self.window_mode == WindowMode::Game || drag
                 || self.contact.is_some()
                 || self.window_press.is_some()

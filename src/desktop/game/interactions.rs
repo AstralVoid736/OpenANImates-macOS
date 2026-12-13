@@ -24,6 +24,7 @@ pub(super) struct Controller {
     model:String,
     generation:u64,
     ready:bool,
+    pub(super) recline_rig:bool,
     compatible:Vec<bool>,
     active:Option<Active>,
     offer:Option<Offer>,
@@ -42,6 +43,7 @@ fn flat(p:Vec3)->Vec3 {vec3(p.x,0.,p.z)}
 
 impl Controller {
     pub fn running(&self)->bool {self.active.is_some()}
+    pub fn sofa_ready(&self)->bool {self.ready && self.recline_rig}
     pub fn reserved(&self)->bool {self.running() || self.offer.is_some()}
     pub fn settled(&self)->bool {self.active.as_ref().is_some_and(|a|a.started)}
     pub fn upright_bath(&self)->bool {self.active.as_ref().is_some_and(|a|a.time.scene.upright)}
@@ -64,6 +66,7 @@ impl Room {
 
     pub(in crate::ui) fn refresh_interactions(&mut self,model:&str,rig:Option<&Rig>,force:bool)->Option<String> {
         let c=&mut self.interactions;
+        c.recline_rig=rig.is_some_and(Rig::can_recline);
         let loaded=c.library.refresh(force,self.wheel.is_some());
         let id=if rig.is_some() {model} else {""};
         let changed=c.model!=id;
@@ -115,7 +118,8 @@ impl Room {
             || self.pointer.panel().is_some() || self.airtime>0. || self.stand_requested
             || self.panel_open() || self.displays.choosing() || self.task_lamp.dragging {return false;}
         if scene.paired {
-            return self.can_lift && !self.busy_hand() && self.together(scene.anchor);
+            let supported=if scene.anchor==Anchor::Sofa {c.recline_rig} else {self.can_lift};
+            return supported && !self.busy_hand() && self.together(scene.anchor);
         }
         if self.invite || !self.resident_available() {return false;}
         match scene.anchor {
@@ -123,7 +127,7 @@ impl Room {
             Anchor::Player|Anchor::Floor=>self.seat.is_none(),
             Anchor::Chair=>self.seat==Some(Object::Chair),
             Anchor::Bed=>self.can_lift && self.seat==Some(Object::Bed) && self.recline>=0.999,
-            Anchor::Sofa|Anchor::SofaLap=>self.can_lift && self.seat==Some(Object::Sofa) && self.recline==0.,
+            Anchor::Sofa|Anchor::SofaLap=>c.recline_rig && self.seat==Some(Object::Sofa) && self.recline==0.,
             Anchor::Bath=>self.can_lift && self.seat.is_none() && self.around_bath(),
         }
     }

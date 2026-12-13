@@ -115,6 +115,25 @@ impl Rig {
         }
     }
 
+    pub(super) fn selfie_arm(&self,local:&mut [Trs],world:&mut Vec<Mat4>,camera:Quat,weight:f32) {
+        let [Some(a),Some(b),Some(c)]=["rightUpperArm","rightLowerArm","rightHand"]
+            .map(|name|self.bones.get(name).copied()) else {return};
+        let [shoulder,elbow,wrist]=[a,b,c].map(|i|world[i].w_axis.truncate());
+        let span=shoulder.distance(elbow)+elbow.distance(wrist);
+        if span<0.001 || weight<=0. {return;}
+        // The portrait is orthographic. Let the forearm exit below the lens
+        // instead of projecting the phone grip over the face.
+        let aim=camera*Vec3::new(-0.15,-0.36,0.92).normalize();
+        let pole=camera*Vec3::new(-0.52,-0.85,-0.18);
+        let target=wrist.lerp(shoulder+aim*(0.958*span),weight);
+        self.solve_end_pole(local,world,[a,b,c],target,pole,weight);
+        if let Some(hand)=self.hands.iter().find(|h|h.side=="right") {
+            hand.orient(self,local,world,camera*Vec3::new(0.,0.46,0.89),camera*Vec3::X,weight);
+            hand.grip_edge(self,local,weight);
+            self.world_into(local,world);
+        }
+    }
+
     pub(super) fn reach_fixture(&self,local:&mut [Trs],world:&mut Vec<Mat4>,
         point:Vec3,weight:f32,press:bool) {
         let [Some(a),Some(b),Some(c)]=["rightUpperArm","rightLowerArm","rightHand"]

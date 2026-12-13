@@ -32,13 +32,17 @@ You can ask for more coffee or tea from the mug wheel. The companion approaches 
 
 Press **E** on the sliding door beside the light switch. The kitchen and dining table are behind the sofa. To the left of the TV are the recessed front door and the sliding bathroom door. The street exit stays locked.
 
+Aim at either dining chair’s seat or backrest and press **E**. The player steps to the side, pulls out the chair, sits down and slides up to the table. Press **S** to move back or **W** to move closer. You can bring the mug or remote and set it down on its marker. Press **Space** to stand and push the chair back in.
+
 All lamps and RGB lighting start off. Press **E** at the switches flanking the bedroom door on the living room side for the living room and kitchen. The entry and bathroom each have a separate switch. Aim at either curtain beside the panoramic window and press **E** to open or close both panels. The living room curtains (`living_curtains`) and bedroom curtains (`curtains`) work independently. Street sounds from the open bedroom window fade with distance and through closed doors.
 
 Press **E** at the bed or on the TV side of the sofa and choose **Lie down together**. You can also invite a free companion while seated or lying alone. On the sofa, the player puts the throw aside and both lie lengthwise. Once both are in place, choose **E → Scenes → Cuddle → Start**. Use **E → Change phase** to turn towards each other, rest a head on your shoulder or **Stroke each other**. Both keep their places when the scene ends.
 
-To sit, choose **Sit** at the sofa. Press **E** again to open the TV or choose a blanket. Cover your legs, pull the throw up to your shoulders, or choose **Cocoon**. Switch throws or uncover from the same wheel. **Space** removes the throw before standing.
+Approach the sofa from the TV side. **E → Invite to relax** lets you stay seated while your companion joins you. Choose **Head on shoulder** or **Lie at my feet**. Both **Invite to relax** and **Lie down together** are available before and after sitting. If your companion is busy, selecting an invitation explains why. With **Lie down together** or **Lie at my feet**, the companion can rest their feet on the floor or on the cushion until they get up. Use **Ask to get up** to free their place. If you remain lying down, **Invite to relax** brings them back beside you.
 
-From the sofa, use **E** to invite a free companion to lean on your shoulder or lie at your feet. Ask them to get up from the same wheel or stand up yourself. With **Lie down together** or **Invite · lie at feet**, the companion randomly rests their feet on the floor or on the cushion. This choice lasts until they get up.
+Choose **Sit** at the sofa, then press **E** to open the TV or choose a blanket. **Cover legs** drapes the throw over your knees. **To shoulders** wraps it around your torso. **Cocoon** drapes the upper edge over your head like a shawl. The corners overlap across your chest and leave your face clear.
+
+Once your companion settles on the sofa, choose **E → Cover companion**. This works in all three poses and during a shared scene. Each of you has a separate throw. Choose **Uncover companion** to return theirs to the armrest. You can switch throws when the other one is free. Getting up puts the throws away automatically.
 
 Press **E** at the long side of the tub to sit on the rim, soak or invite a companion. Choose **Face each other** or **Lie down together** to share the tub. In the second position, the companion leans back against you. Hold the left mouse button and drag to stroke them. Choose **E → Scenes → Hug from behind → Start** to wrap your arms around them. Dragging moves one hand while the other holds the hug. For **Wash their back**, the companion sits up so you can wash their back, then settles against you again. Both stay in the water when the scene ends. Use the same wheel to change positions. If the companion is already in the water, select **Join in**. You can also invite them from the bathroom door. The bath temporarily uses the model's own base body preset if available. Otherwise the outfit stays unchanged. Press **E** at the toilet to sit. Press **Space** to stand.
 
@@ -80,11 +84,13 @@ The development build watches [src/desktop/game](../src/desktop/game/) while Gam
 | --- | --- |
 | Time of day, lights and movement | In [room.json](../src/desktop/game/room.json), set `hour` to `12` for noon, `2` for night or `null` for local time. |
 | Action timing and audio cues | In [actions/mug.json](../src/desktop/game/actions/mug.json), each step gives a motion and duration in seconds. Each sound pairs an offset within the step with a WAV key. Reopen the wheel after editing. |
-| Materials and lighting | Edit `room.vert`, `room.frag` or the three PNG atlases in `assets/`. Changes to the shared `living.glsl` functions require rebuilding the app. |
+| Materials and lighting | Edit `room.vert`, `room.frag` or the four PNG atlases in `assets/`. `kitchen.png` contains quartz, glazed tile, embroidered fabric and painted porcelain. Changes to the shared `living.glsl` functions require rebuilding the app. |
 | Furniture variants | Map slot IDs to style names in [furniture.json](../src/desktop/game/furniture.json). |
 | Meshes and baked occlusion | Edit [tools/apartment](../tools/apartment/). The generator below replaces `assets/studio.glb`. Keep moving part names in sync with [interior.rs](../src/desktop/game/interior.rs). |
 
 [Furniture slots](../src/desktop/game/furniture.rs) own the object ID, type, collision volume and mesh names. The default mapping is `{}`. Add a mesh named `Bed@oak` to the GLB and set `{"bed":"oak"}` to select it. For `{"desk":"oak"}`, supply all four meshes `Desk@oak`, `Drawer0@oak`, `Drawer1@oak`, and `Drawer2@oak`. Use the same metre-space footprint, moving part locations and contact points. Incomplete selections leave the last valid scene active during development. Remove a mapping to restore that slot. The in-game workbench currently edits wallpaper only.
+
+The dining chair nearest the bedroom uses slot `dining_chair_0` (mesh `DiningChair0`). The opposite chair uses `dining_chair_1` (mesh `DiningChair1`). Replace each independently and export it tucked in. The engine slides it out by 39.6 cm.
 
 ```sh
 blender -b --factory-startup --python-exit-code 1 --python tools/apartment/model.py
@@ -93,6 +99,7 @@ blender -b --factory-startup --python-exit-code 1 --python tools/apartment/model
 ## Optional integrations
 
 * **Sound effects.** Set `OPENANIMATES_AUDIO_DIR` to a directory of your own WAV files, or place an `audio` folder next to the executable. For example, `Footstep_01.wav` and `Footstep_02.wav` supply two takes for walking. Press **F5** to rescan. Commercial recordings are excluded.
+* **Strokes.** Put short, softly faded mono takes in `audio/Room/Strokes`. Use `StrokeHair_01.wav`, `StrokeCloth_01.wav` and `StrokeSkin_01.wav` and increment the number for each variation. The mixer preserves their envelopes. A missing series stays silent.
 * **Bathroom.** Place edited WAVs in `audio/Room/Bathroom`. Clips with the `Bath` prefix and the two duck squeaks retain their full attack and decay. Use 1.76 s for `BathFill` and 2.62 s for `BathDrain` so playback can follow a partially filled tub. `BathFoam` plays once when the tub fills. Time the sliding door stop at 0.85 s. Water and toy sounds require external recordings.
 
 | Bathroom action | WAV keys |

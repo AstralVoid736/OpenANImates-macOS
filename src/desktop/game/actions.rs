@@ -79,6 +79,7 @@ pub(super) struct Script {
 
 #[derive(Clone, Copy)]
 pub(super) struct Choice {
+    object: Object,
     pub action: Action,
     index: Option<usize>,
 }
@@ -86,6 +87,9 @@ pub(super) struct Choice {
 impl Choice {
     pub fn label(self, room: &Room) -> &str {
         if let Action::Scene(c)=self.action {return room.interactions.label(c);}
+        if self.action==Action::Lie && room.seat==Some(Object::Sofa) && room.recline>=1. {
+            return room.interactions.label(super::interactions::Command::SofaInvite);
+        }
         if self.action==Action::Soak && room.resident.rest.is_some_and(|s|s.bath()) {
             return if russian() {"Присоединиться"} else {"Join in"};
         }
@@ -143,7 +147,7 @@ pub(super) fn initial() -> Vec<Script> { Vec::new() }
 impl Room {
     pub(super) fn actions(&self, obj: Object) -> Vec<Choice> {
         let (exclusive,scene)=self.scene_actions(obj);
-        let scene=scene.into_iter().map(|action|Choice{action,index:None});
+        let scene=scene.into_iter().map(|action|Choice{object:obj,action,index:None});
         if exclusive {return scene.collect();}
         let allowed = self.available(obj);
         let mut choices = Vec::new();
@@ -152,21 +156,30 @@ impl Room {
                 continue;
             }
             if s.target.matches(obj) && (s.first==Action::Wait || allowed.contains(&s.first)) {
-                choices.push(Choice { action:s.first,index:Some(i) });
+                choices.push(Choice { object:obj,action:s.first,index:Some(i) });
             }
         }
         // Native controls (including all monitor operations) stay available when
         // a pack has no definition for them. Space always has a safe stand-up.
         for action in allowed {
             if !choices.iter().any(|c| c.action==action) {
-                choices.push(Choice { action,index:None });
+                choices.push(Choice { object:obj,action,index:None });
             }
         }
         choices.extend(scene);
+        // A seat and the item in the player's hand share one wheel, but
+        // each motion still targets its own object and uses its own hand.
+        if self.seat==Some(obj) {
+            if let Some(item)=self.held_item() {
+                choices.extend(self.available(item).into_iter().map(|action|
+                    Choice {object:item,action,index:None}));
+            }
+        }
         choices
     }
 
-    pub(super) fn choose(&mut self, obj: Object, choice: Choice) {
+    pub(super) fn choose(&mut self, choice: Choice) {
+        let obj=choice.object;
         if let Action::Scene(c)=choice.action {self.scene_command(obj,c);return;}
         self.steps.clear();
         if let Some(i) = choice.index {

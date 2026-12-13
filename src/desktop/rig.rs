@@ -14,6 +14,8 @@ mod hands;
 mod arm_stance;
 #[path = "leg.rs"]
 mod leg;
+#[path = "walk_cycle.rs"]
+mod gait;
 #[path = "seat_motion.rs"]
 mod seat_motion;
 #[cfg(feature="desktop")]
@@ -84,8 +86,11 @@ struct Primitive {
     tags: Tags,
     skin_material_rank: u8,
     cloth: Cloth,
+    skirt_faces: Vec<bool>,
+    // Only the skirt panel of an automatically bound VRM, in neutral pelvis axes.
+    seat_panel: Vec<(usize, Vec3)>,
     nylon: Option<super::nylon::Mesh>,
-    nylon_obstacle: bool,
+    leg_bound: bool,
     node: usize,
     skin: Option<usize>,
     positions: Arc<[Vec3]>,
@@ -98,6 +103,13 @@ struct Primitive {
     uv: Vec<Pos2>,
 }
 impl Primitive {
+    // Combined meshes share a material across the skirt and other body parts.
+    fn mark_skirt_faces(&mut self, paint: &[bool]) {
+        self.skirt_faces = self.indices.chunks_exact(3)
+            .map(|tri| tri.iter().any(|&i| paint[i as usize]))
+            .collect();
+    }
+
     fn joint_weights(&self, vi: usize) -> impl Iterator<Item = (u16, f32)> + '_ {
         std::iter::once(&self.influences[vi])
             .chain(self.extra_influences.get(vi))
@@ -157,6 +169,9 @@ pub(super) struct RelaxPose {
     pub pivot:Vec3,
     pub yaw:f32,
     pub aisle:Vec3,
+    pub check:f32,
+    pub ground:f32,
+    pub blanket:f32,
     pub sit:f32,
     pub swing:f32,
     pub tilt:f32,
@@ -183,13 +198,34 @@ pub(super) struct RoomMotion {
     pub serving: Option<KettleGrip>,
     pub fixture: Option<(Vec3,f32,bool)>,
     pub idle: f32,
+    pub preload: f32,
     pub rear: bool,
     pub phase: f32,
     pub travel:Vec3,
     pub stride: f32,
+    pub plant: Option<(Vec3,f32)>,
+    pub formal: f32,
+    pub bend: f32,
     pub weight: f32,
     pub bed: f32,
     pub pivot: Option<(f32,f32)>,
+}
+
+impl RoomMotion {
+    // Forward ankle offset at heel strike, as a fraction of the full stride.
+    pub(super) const HEEL: f32=0.303/1.30;
+
+    // Let the eyes and shoulders lead. The same turn must be subtracted
+    // from a planted ankle as the apartment applies to the whole rig.
+    pub(super) fn turn_progress(t:f32)->f32 {
+        let u=((t-0.09)/0.82).clamp(0.,1.);
+        u*u*(3.-2.*u)
+    }
+
+    fn prop_weight(self)->f32 {
+        self.carry.map_or(0.,|(_,w)|w).max(self.serving.map_or(0.,|g|g.weight))
+            .max(self.fixture.map_or(0.,|(_,w,_)|w)).clamp(0.,1.)
+    }
 }
 
 pub(super) const BONE_ALIASES:&[(&str,&[&str])]=&[
@@ -226,6 +262,7 @@ pub struct Rig {
     pub(super) live_blend: f32,
     /// Smooth blend weight (0..1) for the procedural standing weight-shift layer.
     pub(super) live_weight_shift: f32,
+    pub(super) live_step_mix: f32,
     pub(super) live_support: f32,
     pub(super) room_pose: Option<RoomMotion>,
     #[cfg(feature="desktop")]
@@ -273,6 +310,8 @@ pub struct Rig {
     center: Vec3,
     rest_hips: Vec3,
     rest_torso:f32,
+    rest_head: Option<Vec3>,
+    pub(super) selfie: Option<(Quat, f32)>,
     turn_pivots: [Vec3; 2],
     scale: f32,
     ground_y: f32,
@@ -300,6 +339,7 @@ pub struct Rig {
     pub(super) knock_time: Option<f32>,
     /// Hide floor/wall shadow catcher (e.g. during close-up knock).
     pub(super) hide_shadow: bool,
+    pub(super) ledge_window: Option<(super::scene::View, egui::Rect)>,
     /// Active external dance index (for smooth Dance A -> Dance B crossfades in `Grab::transition`).
     pub(super) dance_index: Option<usize>,
     /// What her eyes follow when nothing holds her attention: a point of the view's space and how
@@ -2589,8 +2629,10 @@ impl Rig {
                     tags,
                     skin_material_rank: true_skin_material_rank(mat.name()),
                     cloth: Cloth::default(),
+                    skirt_faces: Vec::new(),
+                    seat_panel: Vec::new(),
                     nylon: None,
-                    nylon_obstacle: false,
+                    leg_bound: false,
                     node: n.index(),
                     skin,
                     positions,
@@ -2694,8 +2736,10 @@ impl Rig {
                         tags: inner_tags,
                         skin_material_rank: 3,
                         cloth: Cloth::default(),
+                        skirt_faces: Vec::new(),
+                        seat_panel: Vec::new(),
                         nylon: None,
-                        nylon_obstacle: true,
+                        leg_bound: true,
                         node: parts[pi].node,
                         skin: parts[pi].skin,
                         positions: parts[pi].positions.clone(),
@@ -3214,8 +3258,7 @@ impl Rig {
                 });
             hit_nodes[n] = primary.or(chest).or(inherited).or_else(|| torso.contains(&n).then_some(Target::Torso));
         }
-        // Mark lower-body skin/plain meshes skinned to leg bones as nylon collision obstacles generically
-        // (without hardcoding any avatar-specific mesh or material names).
+        // Leg attachments follow the legs over a ledge. Only plain ones also block nylon.
         let leg_nodes: std::collections::HashSet<usize> = [
             "leftUpperLeg",
             "rightUpperLeg",
@@ -3227,7 +3270,7 @@ impl Rig {
         .collect();
         if !leg_nodes.is_empty() {
             for part in &mut parts {
-                if part.tags.role != Role::Plain {
+                if !matches!(part.tags.role, Role::Plain | Role::Garment) {
                     continue;
                 }
                 let Some(s) = part.skin else { continue };
@@ -3246,14 +3289,12 @@ impl Rig {
                         None
                     })
                     .collect();
-                if !leg_slots.is_empty()
-                    && part.influences.iter().chain(&part.extra_influences).any(|(j, w)| {
-                        j.iter()
-                            .zip(w)
-                            .any(|(slot, &wt)| wt > 0.2 && leg_slots.contains(slot))
-                    })
+                // VRM primitives can share the entire mesh's JOINTS/WEIGHTS buffers.
+                if !leg_slots.is_empty() && !part.influences.is_empty()
+                    && part.indices.iter().any(|&i| part.joint_weights(i as usize)
+                        .any(|(slot,wt)| wt>0.2 && leg_slots.contains(&slot)))
                 {
-                    part.nylon_obstacle = true;
+                    part.leg_bound = true;
                 }
             }
         }
@@ -3262,6 +3303,7 @@ impl Rig {
             live_pose:None,
             live_blend: 1.0,
             live_weight_shift: 0.0,
+            live_step_mix: 0.0,
             live_support: 0.0,
             room_pose: None,
             #[cfg(feature="desktop")]
@@ -3307,6 +3349,8 @@ impl Rig {
             center: Vec3::ZERO,
             rest_hips: Vec3::ZERO,
             rest_torso:0.635,
+            rest_head:None,
+            selfie:None,
             turn_pivots: [Vec3::ZERO; 2],
             scale: 1.,
             ground_y: 0.,
@@ -3325,6 +3369,7 @@ impl Rig {
             act: None,
             knock_time: None,
             hide_shadow: false,
+            ledge_window: None,
             dance_index: None,
             look: None,
             launch_left: None,
@@ -3368,6 +3413,7 @@ impl Rig {
             .map_or(rig.center, |&hips| neutral_pre[hips].w_axis.truncate());
         rig.scale = 2. / norm_extent;
         if let Some(&head)=rig.bones.get("head") {
+            rig.rest_head=Some(neutral_pre[head].w_axis.truncate());
             rig.rest_torso=(neutral_pre[head].w_axis.y-rig.rest_hips.y).clamp(0.38,0.92);
         }
         rig.turn_pivots = [("leftToes", "leftFoot"), ("rightToes", "rightFoot")].map(|(toe, foot)| {
@@ -4263,6 +4309,10 @@ impl Rig {
                 let paint = skirt_paints.get(&part.vertex_group).map(|p| p.as_slice());
                 if matches!(part.tags.role, Role::Skirt | Role::Stockings) {
                     part.cloth = Cloth::bind(part.tags.role, &rest, &part.indices, feet, paint, rig.scale);
+                } else if let Some(paint) = paint.filter(|_| {
+                    own_cloths.get(&part.vertex_group).is_some_and(|name| is_lower_garment_name(name))
+                }) {
+                    part.mark_skirt_faces(paint);
                 }
                 // Keep hem lift, but don't add automatic mesh simulation over lower-cloth chains.
                 let chain_driven = part.tags.role == Role::Skirt
@@ -4290,10 +4340,8 @@ impl Rig {
                 }
                 if part.tags.role == Role::Stockings {
                     let size = part.texture.map_or([512, 512], |i| rig.textures[i].size.map(|n| n.min(1024)));
-                    let rest = part.positions.iter().map(|&p| (rig.basis.transform_point3(p) - rig.center) * rig.scale)
-                        .collect::<Vec<_>>();
-                    let normals = part.normals.iter().map(|&n| rig.basis.transform_vector3(n)).collect::<Vec<_>>();
-                    part.nylon = super::nylon::Mesh::bind(&rest, &normals, &part.influences, &part.extra_influences, &part.uv,
+                    // Measure fabric in the assembled neutral pose, just like the hit targets.
+                    part.nylon = super::nylon::Mesh::bind(&rest, &part.uv,
                         &part.indices, rig.scale, size, feet);
                 }
             } else if !has_authored_skirt && !vrm_spring.skirt_nodes.is_empty() {
@@ -4355,10 +4403,20 @@ impl Rig {
                             let paint: Vec<bool> = (0..part.positions.len())
                                 .map(|vi| skirt_w[vi] > 0.25 && rest[vi].y < pin_y)
                                 .collect();
+                            part.mark_skirt_faces(&paint);
+                            if let Some((body, _)) = garment_frame {
+                                let center = (body.center - rig.center) * rig.scale;
+                                part.seat_panel = paint.iter().enumerate().filter_map(|(i, &movable)| {
+                                    if !movable { return None; }
+                                    let d = rest[i] - center;
+                                    Some((i, Vec3::new(d.dot(body.side), d.dot(body.up), d.dot(body.front))))
+                                }).collect();
+                            }
                             let skirt_tris: Vec<u32> = part
                                 .indices
                                 .chunks_exact(3)
-                                .filter(|tri| tri.iter().any(|&vi| paint[vi as usize]))
+                                .zip(&part.skirt_faces)
+                                .filter_map(|(tri, &skirt)| skirt.then_some(tri))
                                 .flatten()
                                 .copied()
                                 .collect();
@@ -5612,10 +5670,14 @@ impl Rig {
     }
 
     #[cfg(feature = "desktop")]
-    pub(super) fn can_carry(&self) -> bool {
+    pub(super) fn can_recline(&self) -> bool {
         self.bones.contains_key("hips") && self.rest_ankles.iter().all(Option::is_some)
-            && ["leftUpperArm","rightUpperArm","leftHand","rightHand"].iter()
-                .all(|&name| self.bones.contains_key(name))
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn can_carry(&self) -> bool {
+        self.can_recline() && ["leftUpperArm","rightUpperArm","leftHand","rightHand"].iter()
+            .all(|&name| self.bones.contains_key(name))
     }
 
     #[cfg(feature = "desktop")]
@@ -5628,6 +5690,11 @@ impl Rig {
         let mut origin = self.middle();
         origin.y = self.ground_y;
         (self.scaled(origin+point),weight)
+    }
+
+    // Frame the neutral face so live nods and weight shifts remain visible.
+    pub(super) fn selfie_anchor(&self) -> Option<(Vec3,f32)> {
+        Some((self.scaled(self.rest_head?+Vec3::Y*0.08),self.scale))
     }
 
     /// The middle of her body at rest, in the rig's own space.
@@ -6018,7 +6085,7 @@ impl Rig {
                 && state.contact.as_ref().is_some_and(|c| c.target == Target::Head);
             if (self.live_weight_shift > 1e-4 || self.live_support.abs() > 1e-4)
                 && state.activity() == Activity::Idle
-                && self.room_pose.is_none_or(|r| r.idle>0.001 && r.carry.is_none() && r.bed==0.)
+                && self.room_pose.is_none_or(|r| r.idle>0.001 && r.carry.is_none())
                 && !turn.active()
                 && (room_pat || (reach.is_none() && state.contact.is_none()))
                 && state.avatar_swap_time.is_none()
@@ -6026,9 +6093,11 @@ impl Rig {
                 && warmup_active.is_none()
                 && task_frame.is_none()
             {
-                let standing = self.room_pose.map_or(1.,|r| r.idle);
+                let standing = self.room_pose.map_or(1., |r| {
+                    r.idle * (1. - r.preload.abs()) * (1. - r.prop_weight()) * (1. - r.weight)
+                });
                 let ws = self.live_weight_shift * body_mix * standing;
-                self.weight_shift(&mut local, &mut world, state.now() as f32 * 0.001, ws, self.live_support * body_mix * standing);
+                self.weight_shift(&mut local, &mut world, pose.time_ms as f32 * 0.001, ws, self.live_support * body_mix * standing);
             }
             if !pose.face.is_empty() && live_mix > 1e-3 {
                 let gaze_override = self
@@ -6067,32 +6136,38 @@ impl Rig {
         });
         // A touch starts from the same low shoulders as the preceding idle
         // frame. Correct the base before posing either arm, never after IK.
-        let room_rest = self.room_pose.filter(|r| r.carry.is_none() && r.serving.is_none() && r.fixture.is_none())
-            .filter(|_| state.activity() == Activity::Idle && !turn.active()
-                && state.avatar_swap_time.is_none() && warmup_active.is_none() && task_frame.is_none())
-            .map_or(0., |_| live.map_or(0., |p| body_mix * p.room_idle.unwrap_or(1.)));
+        // Share the room's idle layer without switching portrait picking to the game camera.
+        let room_motion=self.room_pose.or_else(||self.selfie.map(|_|RoomMotion::default()))
+            .filter(|_|state.activity()==Activity::Idle && !turn.active()
+            && motion.is_none() && clip.is_none() && self.act.is_none() && self.knock_time.is_none()
+            && state.avatar_swap_time.is_none() && warmup_active.is_none() && task_frame.is_none());
+        let room_rest = room_motion
+            .map_or(0., |r| live.map_or(0., |p| body_mix * p.room_idle.unwrap_or(1.))*(1.-r.prop_weight()));
         if let Some(bands) = garment.as_ref().filter(|_| room_rest > 0.001
             && !live.is_some_and(|pose| pose.hem_contact)) {
             self.relax_room_arms(&mut local, &mut world, bands, room_rest);
         }
         // The silent layer uses expression shapes only, so it cannot invent lip sync.
-        let quiet_room = if state.contact.is_none() && reach.is_none()
-            && !grab.as_deref().is_some_and(|g| g.active()) {
-            room_rest * (1. - state.affection)
-        } else { 0. };
-        if quiet_room>0.001 && state.reaction()==Reaction::Neutral
-            && self.speech==super::SpeechPose::default() && !live_mouth
-        {
+        let quiet_room=room_motion.filter(|_|state.contact.is_none() && reach.is_none()
+            && !grab.as_deref().is_some_and(|g|g.active()) && state.reaction()==Reaction::Neutral
+            && self.speech==super::SpeechPose::default() && !live_mouth);
+        if let Some(action)=quiet_room {
             let time = state.now() as f32 * 0.001;
             let pulse = |period:f32, offset:f32, span:f32| {
                 let t = (time+offset).rem_euclid(period)/span;
                 let x = (1.-(2.*t-1.).abs()).clamp(0.,1.);
                 x*x*(3.-2.*x)
             };
-            let strength = quiet_room * (self.live_weight_shift*1.12).clamp(0.,1.);
-            let warmth = (0.32*pulse(10.73,0.6,3.8)+0.15*pulse(16.16,7.2,3.2))*strength;
-            let interest = 0.21*pulse(12.37,7.3,1.93)*strength;
-            let relax = 0.16*pulse(8.31,5.6,2.4)*strength;
+            let free=(1.-state.affection).clamp(0.,1.);
+            let strength = free*room_rest*(self.live_weight_shift*1.12).clamp(0.,1.);
+            let beat=|t:f32| (std::f32::consts::PI*t).sin().powi(2);
+            let glance=action.preload.abs()+action.pivot.map_or(0.,|(_,t)|beat((t*1.66).min(1.)));
+            let settle=action.relax.map_or(0.,|s|beat(s.sit)+beat(((s.time-0.60)/0.40).clamp(0.,1.))
+                +0.74*beat(s.blanket))
+                +action.perch.map_or(0.,|s|beat(s.drop));
+            let warmth = (0.32*pulse(10.73,0.6,3.8)+0.15*pulse(16.16,7.2,3.2))*strength+0.086*settle*free;
+            let interest = 0.21*pulse(12.37,7.3,1.93)*strength+0.105*glance*free;
+            let relax = 0.16*pulse(8.31,5.6,2.4)*strength+0.178*settle*free;
             for (name,value) in [("happy",warmth),("surprised",interest),("relaxed",relax),
                 ("mouthSmileLeft",warmth),("mouthSmileRight",warmth*0.91),
                 ("browOuterUpLeft",interest),("browOuterUpRight",interest*0.75),
@@ -6605,6 +6680,9 @@ impl Rig {
         // previous frame and the release blend must share this same space.
         if let Some(pose) = self.room_pose.filter(|p| motion.is_none() && clip.is_none()
             && p.carry.is_none() && state.avatar_swap_time.is_none()) {
+            if pose.preload.abs()>0.001 {
+                self.weight_shift(&mut local,&mut world,0.,0.,0.54*pose.preload);
+            }
             if let Some(relax)=pose.relax {
                 self.relax_pose(&mut local,&mut world,relax);
             } else if let Some(perch)=pose.perch {
@@ -6768,6 +6846,10 @@ impl Rig {
             }
         }
         if let Some(grab) = grab.as_deref_mut() {
+            #[cfg(feature="desktop")]
+            let room_motion=room_motion.filter(|_|self.interaction.is_none());
+            grab.settle_room(self,room_motion.filter(|_|self.selfie.is_none() && reach.is_none() && state.contact.is_none()),
+                state.now(),&mut local,&mut world);
             if motion.is_some() {
                 grab.remember_pose(&local, &weights);
             } else {
@@ -6805,6 +6887,13 @@ impl Rig {
             } else if let Some((point,weight,press))=pose.fixture {
                 self.reach_fixture(&mut local,&mut world,point,weight,press);
             }
+        }
+        if let Some((camera,weight))=self.selfie.filter(|_| self.room_pose.is_none()
+            && motion.is_none() && clip.is_none() && !intro_spin && task_frame.is_none()
+            && self.act.is_none() && self.knock_time.is_none() && state.avatar_swap_time.is_none()
+            && state.effect().is_none() && state.activity()!=Activity::Dance
+            && !state.contact.as_ref().is_some_and(|c|c.target==Target::RightHand)) {
+            self.selfie_arm(&mut local,&mut world,camera,weight);
         }
         if !self.correctives.is_empty() || !self.twists.is_empty() {
             // The limbs wind along their length first; the corrective bones then shape the joints.
@@ -6859,6 +6948,11 @@ impl Rig {
         }
         let mut model = Model::default();
         model.feet = self.foot_segments(&world);
+        if self.room_pose.and_then(|r|r.relax).is_some_and(|s|!s.bed && !s.bath) {
+            let point=|name:&str|self.bones.get(name).map(|&i|self.scaled(world[i].w_axis.truncate()));
+            model.blanket_joints=[("leftUpperArm","rightUpperArm"),("leftLowerArm","rightLowerArm"),
+                ("leftLowerLeg","rightLowerLeg")].map(|(l,r)|Some([point(l)?,point(r)?]));
+        }
         if let Some((kind,_))=self.room_pose.and_then(|r| r.carry) {
             model.carry_points=self.carry_points(&world,kind);
         }
@@ -6960,7 +7054,14 @@ impl Rig {
         let anatomy = self.body(&world);
         let pelvis = anatomy.filter(|_| ledge_motion && state.ledge_seat_blend > 0.5)
             .map(|body| (self.scaled(body.center), body.length * self.scale, body.front));
+        let seat_joints = pelvis.map(|_| ["hips","leftUpperLeg","rightUpperLeg"]
+            .map(|name|self.bones.get(name).copied()));
         let lying = state.ledge_style.is_some_and(super::LedgeStyle::lying);
+        let lap = anatomy.filter(|_| ledge_motion && !lying)
+            .and_then(|body| self.seated_lap(body, &world, state, reach.map(|(t, _)| t)));
+        let mut seat_samples = Vec::new();
+        let mut window_clip = pelvis.zip(self.ledge_window)
+            .map(|((center, _, _), (view, window))| super::ledge::WindowClip::new(view, window, center));
         let chest = self.bones.get("upperChest").or_else(|| self.bones.get("chest"))
             .map(|&n| world[n].w_axis.truncate());
         let permits_breast = state.permits_target(Target::Breast { left: true });
@@ -7003,6 +7104,7 @@ impl Rig {
             && state.contact.as_ref().is_some_and(|c|c.target==Target::Backside);
         let mut remaining = vec![0usize; group_count];
         let visible = |part: &Primitive| !self.bound || part.tags.visible(state);
+        let auto_seat = lap.is_some() && self.parts.iter().any(|p| !p.seat_panel.is_empty() && visible(p));
         let mut capacity = 0;
         for part in self.parts.iter().filter(|p| visible(p)) {
             remaining[part.vertex_group] += 1;
@@ -7101,7 +7203,6 @@ impl Rig {
             model.draw_faces.reserve(capacity);
         }
         model.indexed.reserve(capacity);
-        let from_rest = glam::Mat3::from_mat4(self.basis.inverse());
         // The skirt rests on the colliders its settings list; a package without them keeps the leg capsules.
         let skirt_bodies = if skirt.is_none() || self.fabric.1.is_empty() {
             std::borrow::Cow::Borrowed(leg_colliders.as_slice())
@@ -7136,7 +7237,7 @@ impl Rig {
         };
         let nylon_contact = if let Some(active_leg) = active_nylon {
             let obstacles = self.parts.iter().filter(|p| {
-                visible(p) && (p.tags.role == Role::Skin || p.nylon_obstacle)
+                visible(p) && (p.tags.role == Role::Skin || (p.tags.role == Role::Plain && p.leg_bound))
             });
             let mut faces = Vec::with_capacity(obstacles.clone().map(|p| p.indices.len() / 3).sum());
             for part in obstacles {
@@ -7223,6 +7324,7 @@ impl Rig {
             let cloth_enabled = dynamic
                 .map(|m| skirt.as_deref().map_or(true, |s| s.enabled_for(m.kind)))
                 .unwrap_or_else(|| fit_enabled(part));
+            let anchor_start = model.anchors.len();
             let skirt_posed = if let (Some(mesh), Some(simulation)) = (
                 dynamic,
                 skirt.as_deref_mut().filter(|_| cloth_enabled),
@@ -7283,7 +7385,7 @@ impl Rig {
             let panel = self.panel_edges.get(&part_index).filter(|_| panel_enabled)
                 .and_then(|edges| edges.fit(skirt_posed));
             let fabric_points = panel.as_deref().unwrap_or(skirt_posed);
-            let fitted_garment = if part.tags.role == Role::Skirt && fit_lower {
+            let mut fitted_garment = if part.tags.role == Role::Skirt && fit_lower {
                 let run_skin = torso_pose.is_some()
                     && has_hip_tris
                     && garment_fit::GarmentFit::wants_skirt_skin_guard(&part.indices);
@@ -7309,6 +7411,12 @@ impl Rig {
                 torso_pose.as_ref().filter(|_| fit_enabled(part))
                     .and_then(|tp| self.garment_fit.apply(part_index, tp, fabric_points))
             };
+            if let Some(lap) = lap.as_ref().filter(|_| !part.seat_panel.is_empty()) {
+                let points = fitted_garment.get_or_insert_with(|| fabric_points.to_vec());
+                lap.drape(&part.seat_panel, points);
+                model.anchors.truncate(anchor_start);
+                part.cloth.append_anchors(points, state, &mut model.anchors);
+            }
             let garment_deformed = fitted_garment.is_some() || panel.is_some();
             let points: &[Vec3] = fitted_garment.as_deref().unwrap_or(fabric_points);
             if let Some(book) = model.notebook.as_mut() {
@@ -7319,8 +7427,7 @@ impl Rig {
                 || nylon.as_deref().is_some_and(super::nylon::Simulator::active);
             let ((nylon_points, nylon_mask), nylon_reached)=match (nylon.as_deref_mut(), part.nylon.as_ref()) {
                 (Some(simulator),Some(mesh)) if state.has_stockings() && allow_nylon => {
-                    let palette = part.skin.map_or_else(|| std::slice::from_ref(&world[part.node]), |s| palettes[s].as_slice());
-                    let posed = simulator.frame(part_index,mesh,points,&nylon_contact,palette,from_rest);
+                    let posed = simulator.frame(part_index,mesh,points,&nylon_contact);
                     let reached = posed.0.as_ref().and_then(|_| simulator.reached(part_index, mesh));
                     (posed, reached)
                 }
@@ -7478,7 +7585,27 @@ impl Rig {
                     .fragments
                     .as_ref()
                     .is_some_and(|assets| assets.skin_bias(part_index));
-            let support = pelvis.filter(|_| part_skin_bias || matches!(part.tags.role, Role::Plain | Role::Garment));
+            let support = pelvis.filter(|_| part_skin_bias ||
+                matches!(part.tags.role, Role::Plain | Role::Garment | Role::Stockings));
+            if auto_seat && (part_skin_bias || part.leg_bound || part.tags.role == Role::Stockings) {
+                if let (Some(lap), Some(joints), Some(skin)) = (&lap, seat_joints, part.skin) {
+                    if !part.influences.is_empty() {
+                        for &vi in &part.indices {
+                            let i = vi as usize;
+                            let p = points[i];
+                            if !lap.supports(p) { continue; }
+                            let attached = part.joint_weights(i)
+                                .filter(|&(slot, _)| self.skins[skin].joints.get(slot as usize)
+                                    .is_some_and(|&bone| joints.contains(&Some(bone))))
+                                .map(|(_, weight)| weight).sum::<f32>();
+                            if attached >= 0.6 { seat_samples.push(p); }
+                        }
+                    }
+                }
+            }
+            // Bows and cords are often separate, untagged meshes attached to the spine.
+            let trim = matches!(part.tags.role, Role::Plain | Role::Garment)
+                && !part_skin_bias && part.skin_material_rank == 0 && !part.leg_bound;
             for (fi, t) in part.indices.chunks_exact(3).enumerate() {
                 let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
                 let target = if targets[a] == targets[b] || targets[a] == targets[c] {
@@ -7502,11 +7629,22 @@ impl Rig {
                     let stride = mesh.fine_per_face();
                     &mesh.fine[fi * stride..(fi + 1) * stride]
                 });
-                let count = fine.map_or(1, |faces| faces.len());
+                let hanging = window_clip.as_mut().filter(|_| {
+                    part.nylon.is_none()
+                        && (part.tags.role == Role::Skirt
+                            || part.skirt_faces.get(fi) == Some(&true)
+                            || (trim && matches!(target, None | Some(Target::Torso))))
+                });
+                // Hanging geometry must not lower its own clipping edge.
+                let seat_support = support.filter(|_| hanging.is_none());
+                let clipped = hanging.and_then(|clip| clip.clip([points[a], points[b], points[c]]));
+                let count = clipped.map_or_else(|| fine.map_or(1, |faces| faces.len()), |faces| faces.len());
                 for i in 0..count {
                     let child=fine.map(|faces|faces[i]);
-                    let bary = child.map_or([Vec3::X, Vec3::Y, Vec3::Z], |face| face.bary);
-                    let split = child.is_some();
+                    let bary = clipped.map(|faces| faces[i])
+                        .or_else(|| child.map(|face| face.bary))
+                        .unwrap_or([Vec3::X, Vec3::Y, Vec3::Z]);
+                    let split = child.is_some() || clipped.is_some();
                     let vertices = if let (Some(child),Some(posed))=(child,&nylon_points) {
                         child.ids.map(|i|posed[i])
                     } else if split {
@@ -7569,7 +7707,8 @@ impl Rig {
                         if let Some((child, normals)) = child.zip(nylon_normals.as_deref()) {
                             corners = child.ids.map(|i| normals[i]);
                         }
-                        model.fragment_faces.push(super::surface_gl::Face{part:part_index,ids:[a,b,c],blend:split.then_some(bary),normals:corners,double_sided:part_double_sided,skin:part_skin_bias});
+                        model.fragment_faces.push(super::surface_gl::Face{part:part_index,ids:[a,b,c],blend:split.then_some(bary),
+                            normals:corners,double_sided:part_double_sided,skin:part_skin_bias,hair:part.tags.role==Role::Hair});
                     }
                     if has_lighting {
                         model.lighting.push((!part.lighting.is_empty()).then(|| {
@@ -7610,16 +7749,25 @@ impl Rig {
                             }
                         }));
                     }
-                    if let Some((center, length, front)) = support {
+                    if let Some((center, length, front)) = seat_support {
                         // Hanging shins, hems and hair must never define the seat height.
                         for p in vertices {
                             if p.y >= model.ledge_support.map_or(center.y, |low| low.y) { continue; }
                             let d = p - center;
-                            if d.length_squared() <= (0.29 * length).powi(2)
-                                && (lying || d.dot(front) <= 0.08 * length)
-                            {
-                                model.ledge_support = Some(p);
+                            if d.length_squared() > (0.29 * length).powi(2)
+                                || (!lying && d.dot(front) > 0.08 * length) {continue;}
+                            // A mixed material can contain both the seat and loose panels.
+                            // Use the original triangle's skinning even after UV/cloth subdivision.
+                            if !lying {
+                                let (Some(joints),Some(skin))=(seat_joints,part.skin) else {continue};
+                                if part.influences.is_empty() || d.y < -0.19*length {continue;}
+                                let attached = [a,b,c].map(|vi|part.joint_weights(vi)
+                                    .filter(|&(slot,_)| self.skins[skin].joints.get(slot as usize)
+                                        .is_some_and(|&bone|joints.contains(&Some(bone))))
+                                    .map(|(_,weight)|weight).sum::<f32>());
+                                if attached.iter().sum::<f32>() < 1.8 {continue;}
                             }
+                            model.ledge_support = Some(p);
                         }
                     }
                     let cloth_below_waist = cloth.filter(|t| {
@@ -7792,6 +7940,12 @@ impl Rig {
             ];
             model.censor = Some([upper_anchor, lower_anchor]);
             model.censor_sizes = Some([upper_size, lower_size]);
+        }
+        if !seat_samples.is_empty() {
+            // A stray weighted vertex must not lift the entire seated avatar.
+            let low = seat_samples.len() / 25;
+            let (_, support, _) = seat_samples.select_nth_unstable_by(low, |a,b| a.y.total_cmp(&b.y));
+            model.ledge_support = Some(*support);
         }
         if motion.is_none() {
             model.animate_props(state);

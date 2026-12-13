@@ -17,6 +17,8 @@ struct Casters {
     drawers: [f32;4],
     lounge: [f32;4],
     opponent: [f32;4],
+    worn_throws: [bool;2],
+    dining: [f32;2],
     door: f32,
     shade: Mat4,
     cup: Option<Mat4>,
@@ -32,12 +34,14 @@ impl Casters {
     fn new(frame: &Frame) -> Self {
         let p=&frame.pose;
         let l=&frame.light;
+        let hall=l.sources[0]>0.015 && l.hall_curtain<0.992 && frame.visible_wings & super::interior::LIVING!=0;
         Self {
-            enabled:[l.sources[0]>0.015 && l.sources[3]<0.991, l.ceiling>0.01, l.sources[1]>0.01,
-                l.sources[0]>0.015 && l.hall_curtain<0.992 && frame.visible_wings & super::interior::LIVING!=0],
+            enabled:[l.sources[0]>0.015 && l.sources[3]<0.991, l.ceiling>0.01, l.sources[1]>0.01,hall],
             // The analytic drape aperture changes every frame without re-baking the room.
             slope:l.slope, joints:[p.joints[0],p.joints[2],p.joints[3]], drawers:p.drawers, lounge:p.lounge,
             opponent:p.opponent, door:p.home[0], shade:l.desk_lamp, cup:(!frame.carried[0]).then_some(p.cup),
+            worn_throws:[0.,1.].map(|i|if i==p.home[3] {p.home[2]>0.} else {p.guest_drape[0][3]>0.}),
+            dining:if hall {[p.dining[0],p.dining[1]]} else {[0.;2]},
             remote:(!frame.carried[1]).then_some(p.remote), accessories:p.accessories,
             hinges:[p.pack_fold,p.smoking[2]],
             games:p.games, books:p.books, chess:(p.chess.lid,p.chess.pieces.clone()),

@@ -9,13 +9,13 @@ use std::{
 
 type Stamp = (SystemTime, u64);
 const MODEL: &str = "assets/studio.glb";
-const ATLASES: [&str;3] = ["assets/studio.png","assets/finishes.png","assets/editions.png"];
+const ATLASES: [&str;4] = ["assets/studio.png","assets/finishes.png","assets/editions.png","assets/kitchen.png"];
 
 #[derive(Clone, PartialEq)]
 struct Snapshot {
     model: Stamp,
     furniture: Option<Stamp>,
-    atlases: [Stamp;3],
+    atlases: [Stamp;4],
     shaders: [Stamp; 2],
     settings: Stamp,
     actions: Vec<(PathBuf, Stamp)>,
@@ -37,9 +37,9 @@ impl Snapshot {
             }
         }
         actions.sort();
-        let [studio,finishes,editions]=ATLASES.map(|file| stamp(Path::new(file)));
+        let [studio,finishes,editions,kitchen]=ATLASES.map(|file| stamp(Path::new(file)));
         Ok(Self {
-            model: stamp(Path::new(MODEL))?, atlases: [studio?,finishes?,editions?],
+            model: stamp(Path::new(MODEL))?, atlases: [studio?,finishes?,editions?,kitchen?],
             furniture:root.join("furniture.json").exists().then(||stamp(Path::new("furniture.json"))).transpose()?,
             shaders: [stamp(Path::new("room.vert"))?, stamp(Path::new("room.frag"))?],
             settings: stamp(Path::new("room.json"))?, actions,

@@ -11,19 +11,6 @@ for y,h,m in ((.659,1.318,"tile.c4dad8"),(1.347,.059,ivory),(2.188,1.624,bath)):
 box((4.034,2.615,5.46),(.052,.77,1.08),bath)
 box((5.3,-.03,5.82),(2.6,.06,2.36),"tile.ece8d9")
 
-# Careful contact profiles. Heights and semiaxes are in metres.
-def vessel(x,z,rows,mat,exponent=.64,segments=72):
-    def point(u,v):
-        row=rows[round(v*(len(rows)-1))]
-        y,w,d=row[:3]
-        offset=row[3] if len(row)>3 else 0
-        return (x+w*signed_pow(cos(tau*u),exponent),y,z+offset+d*signed_pow(sin(tau*u),exponent))
-    grid(segments,len(rows)-1,point,mat,True)
-
-def welt(x,y,z,w,d,r,mat,e=.64):
-    tube([(x+w*signed_pow(cos(tau*i/96),e),y,z+d*signed_pow(sin(tau*i/96),e))
-          for i in range(97)],r,mat,8)
-
 def bottle(x,y,z,height,tone,pump=True):
     h=height
     lathe((x,y,z),[(h*a,h*b) for a,b in [(0,.011),(0,.169),(.013,.19),(.06,.206),(.593,.201),

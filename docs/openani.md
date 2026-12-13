@@ -53,6 +53,8 @@ Two optional pose fields default to zero and false. A signed `support` in [−1,
 
 A producer that advertises `"room_context": true` in `ready` receives `state.room = true` during game mode. The bundled producer returns a `room_idle` weight in [0, 1] that fades during speech and scheduled gestures. In pauses, the host relaxes low arms within the current clothing clearance and animates available expression channels. Planted weight shifts fade in after the last step. Their strength follows the idle preset and amplitude. Room navigation, turns, footsteps and drink service are controlled by the game.
 
+With `weight-shift`, the bundled producer also sends `room_idle` on the desktop and in portrait mode. The legs follow the timestamp of the upper-body pose. Speech and gestures ease the step and pelvis shift back towards a balanced stance.
+
 ### Timing & Lifecycle
 
 The host holds one in-flight request and the latest pending sample. Startup allows 60 seconds and each sample allows 2 seconds. The desktop accepts replies up to 500 ms old, holds the last displayed base during a delay, and blends into the resumed stream. On stop it sends `{"type":"stop"}`, closes stdin, and reaps the process. Producers should exit promptly on stop or EOF.

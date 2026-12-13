@@ -1,5 +1,6 @@
 use crate::profile::LedgeSettings;
 use eframe::egui::{Pos2, Rect, Vec2};
+use glam::{Quat, Vec3};
 
 /// Maximum distance between the unsnapped hip anchor and an edge while dragging.
 const PROBE_RADIUS: f32 = 56.;
@@ -22,13 +23,15 @@ pub(super) struct Surface {
 }
 
 impl Surface {
-    fn available(&self, settings: LedgeSettings) -> bool {
+    fn available(&self, settings: LedgeSettings, wake_dock: bool) -> bool {
         let enabled = if self.is_dock { settings.snap_to_dock } else { settings.snap_to_windows };
         #[cfg(target_os = "windows")]
         if self.rect.width() < 80. || self.rect.height() < (if self.is_dock { 8. } else { 30. }) {
             return false;
         }
-        enabled && self.visible && !self.is_self && !self.fullscreen
+        // Shoji publishes the dock's resting rectangle even during its slide out of view.
+        let visible = self.visible || (wake_dock && self.is_dock && self.id.starts_with("dock:"));
+        enabled && visible && !self.is_self && !self.fullscreen
             && self.rect.width() >= EDGE_INSET * 2. && self.rect.height() > 0.
     }
 
@@ -95,6 +98,83 @@ impl LedgeStyle {
     }
 }
 
+/// Subtract fabric and hanging accessories behind the window. Keeping the visible
+/// triangles in barycentric coordinates lets the rig reuse its UV/normal split.
+pub(super) struct WindowClip {
+    rotation: Quat,
+    bounds: Rect,
+    depth: f32,
+    polygon: Vec<Vec3>,
+    inside: Vec<Vec3>,
+    outside: Vec<Vec3>,
+    visible: Vec<[Vec3; 3]>,
+}
+
+impl WindowClip {
+    pub fn new(view: super::scene::View, window: Rect, hips: Vec3) -> Self {
+        let rotation = view.rot();
+        let local = |p: Pos2| ((p - view.center) / view.scale).to_pos2();
+        Self {
+            rotation,
+            bounds: Rect::from_min_max(local(window.min), local(window.max)),
+            depth: (rotation * hips).z,
+            polygon: Vec::new(), inside: Vec::new(), outside: Vec::new(), visible: Vec::new(),
+        }
+    }
+
+    /// None keeps the original indexed face. An empty slice hides it entirely.
+    pub fn clip(&mut self, vertices: [Vec3; 3]) -> Option<&[[Vec3; 3]]> {
+        let [a, b, c] = vertices.map(|p| self.rotation * p);
+        let x = Vec3::new(a.x, b.x, c.x);
+        let y = -Vec3::new(a.y, b.y, c.y);
+        let z = Vec3::new(a.z, b.z, c.z);
+        // Positive distances are inside the occluder. Its front goes through
+        // the hips, leaving folds draped over the lap in front of the window.
+        let planes = [
+            y - Vec3::splat(self.bounds.top()), Vec3::splat(self.depth) - z,
+            x - Vec3::splat(self.bounds.left()), Vec3::splat(self.bounds.right()) - x,
+            Vec3::splat(self.bounds.bottom()) - y,
+        ];
+        if planes.iter().any(|d| d.max_element() <= 0.) { return None; }
+        self.visible.clear();
+        if planes.iter().all(|d| d.min_element() >= 0.) { return Some(&[]); }
+
+        self.polygon.clear();
+        self.polygon.extend([Vec3::X, Vec3::Y, Vec3::Z]);
+        for plane in planes {
+            if plane.min_element() >= 0. { continue; }
+            // Emit the outside once. Only the inside can be hidden by the
+            // remaining planes, even when a triangle straddles a window corner.
+            self.inside.clear();
+            self.outside.clear();
+            let mut prev = *self.polygon.last()?;
+            let mut from = plane.dot(prev);
+            for &point in &self.polygon {
+                let to = plane.dot(point);
+                if (from < 0. && to > 0.) || (from > 0. && to < 0.) {
+                    let cut = prev.lerp(point, from / (from - to));
+                    self.inside.push(cut);
+                    self.outside.push(cut);
+                }
+                if to >= 0. { self.inside.push(point); }
+                if to <= 0. { self.outside.push(point); }
+                prev = point;
+                from = to;
+            }
+            for i in 2..self.outside.len() {
+                self.visible.push([self.outside[0], self.outside[i - 1], self.outside[i]]);
+            }
+            if self.inside.len() < 3 { break; }
+            std::mem::swap(&mut self.polygon, &mut self.inside);
+        }
+        debug_assert!(self.visible.iter().all(|face| planes.iter().any(|d| {
+            let tolerance = 8. * f32::EPSILON * d.abs().max_element().max(1.);
+            face.iter().all(|&bary| d.dot(bary) <= tolerance)
+        })));
+        Some(&self.visible)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct LedgeSnap {
     pub surface_id: String,
@@ -152,6 +232,8 @@ pub(super) struct LedgeTracker {
 #[derive(Clone, Debug)]
 struct ActiveLedge {
     snap: LedgeSnap,
+    surface_rect: Rect,
+    window_clip: Option<Rect>,
     offset_x: f32,
     #[cfg(target_os = "linux")]
     seen: std::time::Instant,
@@ -160,6 +242,19 @@ struct ActiveLedge {
 impl LedgeTracker {
     pub fn active_id(&self) -> Option<&str> {
         self.active.as_ref().map(|a| a.snap.surface_id.as_str())
+    }
+
+    // Keep the last client-space bounds through a brief compositor reconnect.
+    pub fn place_overlay(&mut self, origin: Pos2, screen_min: Pos2, scale: Vec2) {
+        let Some(active) = self.active.as_mut().filter(|a| a.snap.posture == LedgePosture::Sit) else { return };
+        let rect = active.surface_rect;
+        active.window_clip = Some(Rect::from_min_size(
+            screen_min + (rect.min - origin) / scale, rect.size() / scale,
+        ));
+    }
+
+    pub fn window_clip(&self) -> Option<Rect> {
+        self.active.as_ref()?.window_clip
     }
 
     pub fn clear(&mut self) {
@@ -191,7 +286,7 @@ impl LedgeTracker {
             let rect = surface.rect;
             let dy = (y - rect.top()).abs();
             let tolerance = if surface.is_dock { 64. } else { 48. };
-            if !settings.enabled || !surface.available(settings)
+            if !settings.enabled || !surface.available(settings, false)
                 || x < rect.left() + EDGE_INSET * 0.5 || x > rect.right() - EDGE_INSET * 0.5
                 || dy > tolerance
                 || surface.exposed_room(surface.contact_x(x), surfaces).is_none()
@@ -229,16 +324,18 @@ impl LedgeTracker {
 
         let (surface, x) = if seeking {
             let anchor = origin + probe_offset;
-            let closest = |point: Pos2, radius: f32| {
+            let closest = |point: Pos2, radius: f32, pointing: bool| {
                 surfaces.iter().filter_map(|s| {
                     let y = s.rect.top();
-                    let distance = (point.y - y).abs();
+                    // Dropping on an icon or the bottom reveal strip still lands on the upper edge.
+                    let on_bar = pointing && s.is_dock && point.y >= y;
+                    let distance = if on_bar { (point.y - s.rect.bottom()).max(0.) } else { (point.y - y).abs() };
                     let current = previous.as_ref().is_some_and(|p| p.snap.surface_id == s.id);
                     let limit = if current { radius + EXIT_MARGIN } else { radius };
                     // A high torso grip can leave a gap between the hip and pointer radii.
                     let between = current && cursor.is_some_and(|p| (p.y - y) * (anchor.y - y) <= 0.);
                     if (distance > limit && !between) || point.x < s.rect.left() || point.x >= s.rect.right()
-                        || !s.available(settings)
+                        || !s.available(settings, current || on_bar)
                     {
                         return None;
                     }
@@ -250,12 +347,12 @@ impl LedgeTracker {
                 }).min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| b.z.cmp(&a.z)))
                     .map(|(surface, _)| surface)
             };
-            let surface = cursor.and_then(|cursor| closest(cursor, POINTER_RADIUS))
-                .or_else(|| closest(anchor, PROBE_RADIUS))?;
+            let surface = cursor.and_then(|cursor| closest(cursor, POINTER_RADIUS, true))
+                .or_else(|| closest(anchor, PROBE_RADIUS, false))?;
             (surface, anchor.x)
         } else {
             let current = previous.as_ref()?;
-            let surface = surfaces.iter().find(|s| s.id == current.snap.surface_id && s.available(settings))?;
+            let surface = surfaces.iter().find(|s| s.id == current.snap.surface_id && s.available(settings, true))?;
             (surface, surface.rect.left() + current.offset_x)
         };
         let changed = previous.is_none_or(|p| p.snap.surface_id != surface.id);
@@ -279,6 +376,8 @@ impl LedgeTracker {
         };
         self.active = Some(ActiveLedge {
             snap: snap.clone(),
+            surface_rect: surface.rect,
+            window_clip: None,
             offset_x: x - surface.rect.left(),
             #[cfg(target_os = "linux")]
             seen: std::time::Instant::now(),

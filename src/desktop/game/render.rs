@@ -76,20 +76,22 @@ pub(super) fn avatar_transform(m: &Model, r: &walk::Resident, turn: f32) -> Mat4
         (vec3(mid.x, lo.y, mid.z), 1.65 / (hi.y-lo.y).max(0.01))
     };
     let facing = Mat4::from_rotation_y(turn)*Mat4::from_scale(Vec3::splat(scale));
-    if let Some(s)=r.support() {
+    let (base,standing)=if let Some(s)=r.support() {
         let hips=m.ground.map_or(origin+Vec3::Y*(0.89/scale),|g|g.0);
         let rotation=glam::Quat::from_rotation_y(turn-r.yaw)*s.rotation();
-        return Mat4::from_scale_rotation_translation(Vec3::splat(scale),rotation,s.pivot)
+        let placed=Mat4::from_scale_rotation_translation(Vec3::splat(scale),rotation,s.pivot)
             *Mat4::from_translation(-hips);
-    }
-    if r.sit>0. {
+        (placed,1.-smooth((s.time/0.15).min(1.)))
+    } else if r.sit>0. {
         let hips=m.ground.map_or(origin+Vec3::Y*(0.89/scale),|g| g.0);
         let drop=r.bag_drop();
         let height=(hips.y-origin.y)*scale;
         let at=r.centre()+Vec3::Y*(height+(r.bag_height()-height)*drop);
-        return Mat4::from_translation(at)*facing*Mat4::from_translation(-hips);
-    }
-    let base = Mat4::from_translation(position)*facing*Mat4::from_translation(-origin);
+        (Mat4::from_translation(at)*facing*Mat4::from_translation(-hips),1.-drop)
+    } else {
+        (Mat4::from_translation(position)*facing*Mat4::from_translation(-origin),1.)
+    };
+    if standing<=0. {return base;}
     // Measure rendered boot soles in world space. Keep the highest support
     // under either foot when straddling the rug, without cancelling jumps.
     let floor = (0..2).filter_map(|i| {
@@ -107,10 +109,13 @@ pub(super) fn avatar_transform(m: &Model, r: &walk::Resident, turn: f32) -> Mat4
             let weight = 1. - smooth(((base_floor - dy - 0.012) / 0.04).clamp(0., 1.));
             base_floor + (dy - base_floor).min(0.095)*weight
         }
-        Some(dy) if dy.abs()<0.095 => dy,
+        Some(dy) => {
+            let error=dy-base_floor;
+            base_floor+error*(1.-smooth(((error.abs()-0.068)/0.043).clamp(0.,1.)))
+        }
         _ => base_floor,
     };
-    Mat4::from_translation(Vec3::Y*floor)*base
+    Mat4::from_translation(Vec3::Y*(floor*standing))*base
 }
 
 pub(super) fn censor(p: &egui::Painter, rect: egui::Rect, m: &Model, matrix: Mat4) {
@@ -134,7 +139,7 @@ pub(super) struct Renderer(Arc<Mutex<Pipeline>>);
 #[derive(Default)]
 pub(super) struct Update {
     pub scene: Option<interior::Scene>,
-    pub atlases: [Option<image::RgbaImage>;3],
+    pub atlases: [Option<image::RgbaImage>;4],
     pub shaders: Option<(String,String)>,
 }
 
@@ -151,6 +156,7 @@ impl Update {
                 Some(Self::texture(include_bytes!("assets/studio.png"))?),
                 Some(Self::texture(include_bytes!("assets/finishes.png"))?),
                 Some(Self::texture(include_bytes!("assets/editions.png"))?),
+                Some(Self::texture(include_bytes!("assets/kitchen.png"))?),
             ],
             shaders: Some((include_str!("room.vert").into(),include_str!("room.frag").into())),
         })
@@ -163,7 +169,7 @@ struct Pipeline {
     initialized: bool,
     program: Option<glow::Program>,
     mesh: Option<Mesh>,
-    atlases: [Option<glow::Texture>;3],
+    atlases: [Option<glow::Texture>;4],
     shadows: shadows::Cache,
     monitors: [Option<(glow::Texture, std::sync::Weak<Vec<u8>>)>;3],
 }
@@ -194,7 +200,7 @@ struct Frame {
 
 impl Renderer {
     pub fn paint(&self, p: &egui::Painter, rect: egui::Rect, room: &Room, view_eye:Vec3, matrix: Mat4,
-                 model: &Model, transform: Mat4, visible: bool, surface: Option<Surface<'_>>) -> bool {
+                 model: &Model, transform: Mat4, visible: bool, surface: Option<Surface<'_>>, portrait:bool) -> bool {
         let state = self.0.clone();
         let light=Lighting::new(room,model,transform);
         let actor=surface.filter(|_|visible).map(|(renderer,assets,view,lighting)| {
@@ -229,7 +235,7 @@ impl Renderer {
         };
         p.add(egui::PaintCallback {
             rect,
-            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, painter| unsafe {
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| unsafe {
                 let gl = painter.gl();
                 let mut pipe = state.lock().unwrap();
                 #[cfg(not(feature = "room-dev"))]
@@ -238,6 +244,15 @@ impl Renderer {
                     if let Err(e) = Update::embedded().and_then(|assets| pipe.install(gl,assets)) {
                         eprintln!("Room GL: {e}");
                     }
+                }
+                if let Some(program)=pipe.program {
+                    gl.use_program(Some(program));
+                    let v=info.viewport_in_pixels();
+                    let radius=if portrait {super::super::backdrop::FRAME_RADIUS as f32*info.pixels_per_point} else {0.};
+                    gl.uniform_4_f32(gl.get_uniform_location(program,"cardViewport").as_ref(),
+                        v.left_px as f32,v.from_bottom_px as f32,v.width_px as f32,v.height_px as f32);
+                    gl.uniform_1_f32(gl.get_uniform_location(program,"cardRadius").as_ref(),radius);
+                    gl.use_program(None);
                 }
                 if let Some((renderer,assets,geometry))=&actor {
                     renderer.draw(gl,geometry,assets,rect,0.,Some(&mut |depth| pipe.draw(gl,&frame,depth)));
@@ -493,7 +508,7 @@ impl Pipeline {
                    actor: Option<(glow::Texture,Mat4)>) -> Option<surface_gl::RoomAtlas> {
         self.upload(gl,frame);
         let (program,mesh)=(self.program?,self.mesh.as_ref()?);
-        let [Some(atlas),Some(finishes),Some(editions)]=self.atlases else { return None };
+        let [Some(atlas),Some(finishes),Some(editions),Some(kitchen)]=self.atlases else { return None };
         let screens = self.monitors.each_ref().map(|s| s.as_ref().map(|t| t.0));
         gl.use_program(Some(program));
         let uniform = |key| gl.get_uniform_location(program,key);
@@ -520,6 +535,7 @@ impl Pipeline {
         gl.uniform_4_f32_slice(uniform("papers[0]").as_ref(),frame.pose.papers.as_flattened());
         gl.uniform_4_f32_slice(uniform("landing[0]").as_ref(),frame.pose.landing.as_flattened());
         gl.uniform_4_f32_slice(uniform("splashes[0]").as_ref(),frame.pose.ripples.as_flattened());
+        gl.uniform_4_f32_slice(uniform("guestRows[0]").as_ref(),frame.pose.guest_drape.as_flattened());
         gl.uniform_4_f32_slice(uniform("editBounds").as_ref(),&frame.pose.edit_bounds);
         gl.uniform_1_i32(uniform("chessCheck").as_ref(),chess.check);
         gl.uniform_2_f32(uniform("carried").as_ref(),frame.carried[0] as u8 as f32,frame.carried[1] as u8 as f32);
@@ -528,8 +544,11 @@ impl Pipeline {
         gl.uniform_2_f32_slice(uniform("soleLengths").as_ref(),&frame.light.sole_lengths);
         gl.uniform_2_f32_slice(uniform("windowSlope").as_ref(),&frame.light.slope);
         for (name,v) in [("lights",frame.light.sources),("joints",frame.pose.joints),("contact",frame.pose.contact),
+                         ("freeContact",frame.pose.free_contact),
                          ("drawers",frame.pose.drawers),("seated",frame.pose.seated),
                          ("lounge",frame.pose.lounge),("opponent",frame.pose.opponent),("home",frame.pose.home),
+                         ("throwMotion",frame.pose.throw_motion),
+                         ("dining",frame.pose.dining),
                          ("water",frame.pose.water),
                          ("liquid",frame.pose.liquid),("serving",frame.pose.service.1),
                          ("smoking",frame.pose.smoking),("props",frame.pose.props),
@@ -555,7 +574,7 @@ impl Pipeline {
         if let Some((_,view))=actor {
             gl.uniform_matrix_4_f32_slice(uniform("actorView").as_ref(),false,&view.to_cols_array());
         }
-        let textures=[("atlas",atlas),("finishes",finishes),("editions",editions),
+        let textures=[("atlas",atlas),("finishes",finishes),("editions",editions),("kitchenAtlas",kitchen),
             ("displayA",screens[0].unwrap_or(atlas)),("displayB",screens[1].unwrap_or(atlas)),
             ("television",screens[2].unwrap_or(atlas)),
             ("occluders",depth.as_ref().map_or(atlas,|d|d.depth)),

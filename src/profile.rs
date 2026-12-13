@@ -59,6 +59,7 @@ fn default_frame_height() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FrameSettings {
+    pub room_background: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_image: Option<PathBuf>,
     #[serde(default = "default_frame_color")]
@@ -94,6 +95,7 @@ impl Default for FrameSettings {
     fn default() -> Self {
         Self {
             background_image: None,
+            room_background: false,
             background_color: default_frame_color(),
             bg_zoom: default_bg_zoom(),
             bg_offset_x: 0.,

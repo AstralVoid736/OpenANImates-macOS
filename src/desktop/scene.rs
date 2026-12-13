@@ -29,6 +29,8 @@ pub struct Model {
     pub(super) ground: Option<(Vec3, f32)>,
     /// Two support points on the animated skeleton in the same units as the mesh.
     pub(super) carry_points: Option<[Vec3;2]>,
+    /// Shoulder, elbow and knee pairs after the final sofa IK, in mesh space.
+    pub(super) blanket_joints: [Option<[Vec3;2]>;3],
     /// Lowest point of the posed pelvis, in the same space as the rendered vertices.
     pub(super) ledge_support: Option<Vec3>,
     pub(super) kettle_grip: Option<(Vec3, Quat)>,

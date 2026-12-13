@@ -135,6 +135,7 @@
       },
       "stroke": {
         "name":{"ru":"Гладить друг друга","en":"Stroke each other"},"loop":true,"blend":0.85,"grip":0.16,"links":["idle","other_side","closer"],
+        "sounds":[[0.17,"StrokeCloth"],[0.67,"StrokeCloth"]],
         "clip":{
           "version":1,"duration":3.32,
           "rotations":{
@@ -262,6 +263,7 @@
       },
       "stroke": {
         "name":{"ru":"Гладить друг друга","en":"Stroke each other"},"loop":true,"blend":0.85,"grip":0.13,"links":["hold","other_side"],
+        "sounds":[[0.17,"StrokeCloth"],[0.67,"StrokeCloth"]],
         "clip":{
           "version":1,"duration":3.54,
           "rotations":{
@@ -334,6 +336,7 @@
       },
       "stroke": {
         "name":{"ru":"Гладить друг друга","en":"Stroke each other"},"loop":true,"blend":0.85,"grip":0.12,"links":["hold","shoulder"],
+        "sounds":[[0.17,"StrokeCloth"],[0.67,"StrokeCloth"]],
         "clip":{
           "version":1,"duration":3.35,
           "rotations":{
@@ -392,6 +395,7 @@
       },
       "stroke": {
         "name":{"ru":"Гладить друг друга","en":"Stroke each other"},"loop":true,"blend":0.85,"grip":0.12,"links":["hold","shoulder"],
+        "sounds":[[0.17,"StrokeCloth"],[0.67,"StrokeCloth"]],
         "clip":{
           "version":1,"duration":3.35,
           "rotations":{
@@ -462,7 +466,7 @@
       },
       "stroke": {
         "name":{"ru":"Гладить друг друга","en":"Stroke each other"},"loop":true,"blend":0.85,"grip":0.13,"links":["hold","other_side"],
-        "sounds":[[0.09,"BathStroke"]],
+        "sounds":[[0.17,"StrokeSkin"],[0.67,"StrokeSkin"]],
         "clip":{
           "version":1,"duration":3.54,
           "rotations":{

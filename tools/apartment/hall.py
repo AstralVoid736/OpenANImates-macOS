@@ -13,12 +13,17 @@ def pocket(bath):
             board(side*.531,1.107,.097*s,.009,2.214,.01,gold,.002)
         board(0,2.237,.066*s,1.184,.084,.066,walnut,.011)
         board(0,2.257,.102*s,1.19,.018,.011,ash)
-    board(.535,1.113,0,.026,2.226,.115,walnut)
-    board(0,2.224,0,1.08,.031,.12,ink)
-    board(0,.004,0,1.08,.008,.155,ash,.003)
+    # Rebated jamb and continuous guides. The adjacent room is culled
+    # when shut, so even a grazing ray must end inside the pocket.
+    board(.539,1.117,0,.036,2.234,.115,walnut)
+    board(0,2.228,0,1.125,.054,.12,ink)
+    board(0,.004,0,1.125,.008,.155,ash,.002)
     board(0,.008,0,1.07,.004,.014,gold,.001)
+    for s in (-1,1):
+        board(-.576,1.115,.029*s,.034,2.23,.023,walnut,.002)
+    board(-1.596,1.115,0,.03,2.23,.11,walnut)
     part(name)
-    board(0,1.106,0,1.063,2.19,.038,walnut,.009)
+    board(-.031,1.107,0,1.125,2.204,.038,walnut,.004)
     for s in (-1,1):
         board(0,1.115,.021*s,.985,2.08,.01,"wood.e1b589")
         for y,h in ((.489,.722),(1.524,1.207)):

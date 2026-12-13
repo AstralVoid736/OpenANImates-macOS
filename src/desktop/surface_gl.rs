@@ -1372,7 +1372,7 @@ pub(super) fn load(doc:&gltf::Document,p:&gltf::Primitive,buffers:&[Vec<u8>],dir
         }})
 }
 #[derive(Clone,Copy)]
-pub(super) struct Face {pub part:usize,pub ids:[usize;3],pub blend:Option<[Vec3;3]>,pub normals:[Vec3;3],pub double_sided:bool,pub skin:bool}
+pub(super) struct Face {pub part:usize,pub ids:[usize;3],pub blend:Option<[Vec3;3]>,pub normals:[Vec3;3],pub double_sided:bool,pub skin:bool,pub hair:bool}
 // Sub-surface depth bias for a body skin underlay beneath closely fitted garments/skirts.
 pub(super) const SKIN_DEPTH_BIAS:f32=0.0012;
 struct Range {material:usize,start:i32,count:i32}
@@ -1451,6 +1451,7 @@ fn indexed_geometry_reuses_equal_corners_and_preserves_a_normal_seam() {
             normals: [Vec3::Z; 3],
             double_sided: false,
             skin: false,
+            hair: false,
         });
     }
     let assets = Assets::new(vec![Material::default()], HashMap::new(), None);
@@ -1510,18 +1511,28 @@ impl Geometry{
             let mut energy=warm+window+amber;
             if centre.z>=3. {
                 let [living,kitchen,entry,bath]=viewport.zones;
-                let (at,power)=if centre.x>4. {
-                    if centre.z>4.59 { (Vec3::new(5.218,2.69,5.84),bath) }
-                    else { (Vec3::new(4.468,2.78,3.83),entry) }
-                } else if centre.x< -0.45 {
-                    if centre.z>8.1 { (Vec3::new(-2.51,2.52,9.06),kitchen) }
-                    else { (Vec3::new(-1.568,2.23,6.252),kitchen) }
-                } else if centre.z<4.96 { (Vec3::new(0.09,2.68,4.423),living) }
-                else { (Vec3::new(1.81,2.44,7.44),living) };
                 let sky=if centre.x<4. { (0.11+day*0.78)*(1.-viewport.hall_curtain) } else { 0. };
-                key=Vec3::new(0.26-viewport.slope[1],viewport.slope[0],1.).normalize()*sky
-                    +(at-centre).normalize_or_zero()*power+Vec3::Y*0.055;
-                energy=power+sky;
+                key=Vec3::new(0.26-viewport.slope[1],viewport.slope[0],1.).normalize()*sky+Vec3::Y*0.055;
+                energy=sky;
+                if centre.x>4. {
+                    let (at,power)=if centre.z>4.59 { (Vec3::new(5.218,2.69,5.84),bath) }
+                        else { (Vec3::new(4.468,2.78,3.83),entry) };
+                    key+=(at-centre).normalize_or_zero()*power;
+                    energy+=power;
+                } else {
+                    // The open kitchen shares all four fixtures with the lounge.
+                    for (at,power) in [
+                        (Vec3::new(1.81,2.44,7.44),1.34*living),
+                        (Vec3::new(0.09,2.68,4.423),0.81*living),
+                        (Vec3::new(-1.568,2.23,6.252),1.08*kitchen),
+                        (Vec3::new(-2.51,2.52,9.06),0.76*kitchen),
+                    ] {
+                        let d=at-centre;
+                        let strength=power/(1.+0.32*d.length_squared());
+                        key+=d.normalize_or_zero()*strength;
+                        energy+=strength;
+                    }
+                }
             }
             light_direction=viewport.world.inverse().transform_vector3(key).try_normalize().unwrap_or(Vec3::Y);
             shadow_direction=light_direction;

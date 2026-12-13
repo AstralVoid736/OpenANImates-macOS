@@ -14,6 +14,7 @@ impl Room {
 
     pub(super) fn seat_yaw(&self) -> f32 {
         if let Some(i)=self.bag() { BAG_YAW[i] }
+        else if let Some(i)=self.dining_seat() { if i==0 { PI } else { 0. } }
         else if self.at_fixture(Object::Toilet) { PI }
         else if self.at_fixture(Object::Bath) { FRAC_PI_2*(1.-self.tub_turn()) }
         else if self.on_sofa() || (self.on_bed && !self.foot_seat()) { -FRAC_PI_2 } else { 0. }

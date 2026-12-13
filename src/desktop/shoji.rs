@@ -89,6 +89,9 @@ impl Bridge {
     ) {
         let mut state = self.0.lock().unwrap();
         state.mode = mode;
+        if mode == WindowMode::Framed {
+            state.pending_move = None;
+        }
         state.ptt_enabled = ptt_enabled;
         state.lower = lower.clamp(0., 1.);
         state.follow_cursor = follow_cursor;
@@ -163,8 +166,10 @@ impl Bridge {
         state.seat_probe = probe.map(|p| [p.x, p.y]);
     }
 
-    pub fn request_move(&self, pos: Pos2) {
+    pub fn request_move(&self, pos: Pos2) -> Pos2 {
+        let pos = pos.round();
         self.0.lock().unwrap().pending_move = Some([pos.x, pos.y]);
+        pos
     }
 
     /// Global compositor pointer mapped into local window logical coordinates (unclamped across all monitors).
@@ -379,9 +384,9 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
             let state = shared.lock().unwrap();
             let key = if state.ptt_enabled { "Alt_R" } else { "Super+Ctrl+Alt+Shift+F30" };
             let mode = match state.mode {
-                WindowMode::Transparent => "enlarged",
+                // The card is anchored inside the output, not the last floating window.
+                WindowMode::Transparent | WindowMode::Framed => "enlarged",
                 WindowMode::Game => "game",
-                WindowMode::Framed => "transparent",
             };
             let mut params = json!({"enabled":true,"key":key,"after":sequence,"mode":mode,"lower":state.lower});
             if let Some(target) = &state.seat_target {
@@ -399,7 +404,7 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
             }
         }
         if let Some([mx, my]) = shared.lock().unwrap().pending_move.take() {
-            serde_json::to_writer(&mut stream, &json!({"id":3,"method":"animates.move","params":{"x":mx.round(),"y":my.round()}}))?;
+            serde_json::to_writer(&mut stream, &json!({"id":3,"method":"animates.move","params":{"x":mx,"y":my}}))?;
             stream.write_all(b"\n")?;
         }
         let request = json!({"id":1,"method":"animates.input","params":parameters});
@@ -510,7 +515,8 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
 
 fn parse_surfaces(items: &[Value], window_id: Option<&str>) -> Vec<super::ledge::Surface> {
     let mut out = Vec::with_capacity(items.len());
-    for item in items.iter().take(64) {
+    // mateengine.state lists surfaces back-to-front, with the docks last.
+    for item in items.iter().rev().take(64) {
         let Some(id) = item["id"].as_str() else { continue };
         let rect_val = item.get("visualRect").filter(|v| v.is_object()).unwrap_or(&item["rect"]);
         let (Some(x), Some(y), Some(w), Some(h)) = (

@@ -223,6 +223,7 @@ impl FrameCache {
                 || reach.is_some()
                 || sample.is_some()
                 || rig.live_pose.is_some()
+                || rig.selfie.is_some()
                 || rig.room_pose.is_some()
                 || rig.warmup.is_some()
                 || nylon.as_deref().is_some_and(super::nylon::Simulator::active)

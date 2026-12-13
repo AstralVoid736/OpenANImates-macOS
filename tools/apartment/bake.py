@@ -14,7 +14,7 @@ FIXED = {
     "Desk", "Tower", "DeskSpeaker", "Wastebasket", "Ceiling",
     "HallShell", "HallFloor", "Roof", "DoorTrim", "EntryShell", "Entrance",
     "Sofa", "MediaUnit", "Television", "Console", "HallRug", "Workbench",
-    "Kitchen", "DiningTable", "DiningChairs", "BathShell", "Bath", "Toilet", "Vanity",
+    "Kitchen", "DiningTable", "BathShell", "Bath", "Toilet", "Vanity",
 }
 SKIP = {
     "Stage", "Sun", "Track", "Liquid", "Stream", "Smoke", "Flame", "Ember",

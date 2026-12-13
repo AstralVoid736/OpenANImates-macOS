@@ -182,7 +182,8 @@ impl Room {
         let side=self.kit.hand.sign();
         let rest=vec3(0.144*side,-0.123+0.004*(2.*self.clock).sin(),-0.357);
         let lip=if light>0. { vec3(0.026*side,-0.112,-0.212) } else { vec3(0.008*side,-0.083,-0.121) };
-        let mut stick=self.eye+camera*rest.lerp(lip,bring);
+        let lowered=self.above_throw(self.eye+camera*rest);
+        let mut stick=lowered.lerp(self.eye+camera*lip,bring);
         let mut rot=camera*Quat::from_rotation_y(0.47*side)*Quat::from_rotation_x(-0.12-0.13*bring)
             *Quat::from_rotation_z(-0.19*side);
         let taking=phase(TakeStick);

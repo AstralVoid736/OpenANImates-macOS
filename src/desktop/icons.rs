@@ -82,6 +82,8 @@ pub(in crate::ui) enum Icon {
     Feet,
     BlanketLap,
     BlanketShoulders,
+    CoverGuest,
+    UncoverGuest,
     Cocoon,
     Uncover,
     Swap,
@@ -342,6 +344,12 @@ impl Icon {
                 Circle(12., 5., 2.8), Path("M6 13v-1a3 3 0 0 1 3-2h6a3 3 0 0 1 3 2v1M3 21l2-7h14l2 7ZM9 18v3M15 18v3"),
             ]),
             Self::BlanketShoulders => (24., &[Circle(12., 5.5, 3.3), Path("M3 21l2-10 7 3 7-3 2 10ZM12 14l-2 7M15 17l1 4")]),
+            Self::CoverGuest => (24., &[
+                Circle(17.5, 8., 3.2), Path("M2 18l3-8 9 2 6 6ZM14 12l-3 6M2 21h20M7 2v5M4 4l3 3 3-3"),
+            ]),
+            Self::UncoverGuest => (24., &[
+                Circle(17.5, 8., 3.2), Path("M2 18l3-8 7 2-4 6ZM11 15l4-1 5 4M2 21h20M7 7V2M4 5l3-3 3 3"),
+            ]),
             Self::Cocoon => (24., &[Path("M2 20l5-13a5.5 5.5 0 0 1 10 0l5 13ZM9 16l5 4M15 16l-3 2"), Circle(12., 10., 3.)]),
             Self::Uncover => (24., &[Path("M3 7h9v6h6v8H3ZM12 7l6 6M18 10V2M14.5 5.5L18 2l3.5 3.5")]),
             Self::Swap => (24., &[Path("M3 10a9 9 0 0 1 15-4l3 3M21 3v6h-6M21 14a9 9 0 0 1-15 4l-3-3M3 21v-6h6")]),

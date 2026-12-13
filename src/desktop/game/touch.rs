@@ -11,6 +11,7 @@ use std::time::{Duration,Instant};
 #[derive(Default)]
 pub(super) struct Foley {
     last: Option<Instant>,
+    last_move: Option<Instant>,
     travel: f32,
     pulled: bool,
     reaction: bool,
@@ -18,42 +19,44 @@ pub(super) struct Foley {
 }
 
 impl Foley {
-    pub fn begin(&mut self, target: Target, brush:bool) -> Option<&'static str> {
+    pub fn begin(&mut self, target: Target) -> Option<&'static str> {
         self.travel=0.;
+        self.last_move=None;
         self.pulled=false;
         self.reaction=target.is_limb();
-        if target!=Target::Backside && self.last.is_some_and(|t| t.elapsed()<Duration::from_millis(330)) {
-            return None;
-        }
-        self.last=Some(Instant::now());
-        Some(match target {
-            Target::Backside=>return None, // Resolved on release or after the hold threshold.
+        let cue=match target {
             Target::Stocking{..}=>"NylonPinch",
             Target::Hem(_)=>"ClothGrip",
-            Target::Breast{..}=>"HumanTouch",
-            Target::Torso if brush=>"HumanTouch",
-            Target::Head=>"HairTouch",
-            _=>"HumanGrip",
-        })
-    }
-
-    pub fn motion(&mut self, target: Target, metres: f32, brush:bool) -> Option<&'static str> {
-        let (cue,travel,delay)=match target {
-            Target::Head=>("HairStroke",0.125,740),
-            Target::Backside=>("HumanTouch",0.148,840),
-            Target::Torso if brush=>("HumanTouch",0.148,840),
-            Target::Hem(_) if !self.pulled=>("ClothPull",0.096,360),
-            Target::Stocking{..} if !self.pulled=>("NylonStretch",0.083,360),
+            t if t.is_limb()=>"HumanGrip",
             _=>return None,
         };
-        if metres<0.0005 { return None; }
-        self.travel+=metres;
-        if self.travel<travel || self.last.is_some_and(|t| t.elapsed()<Duration::from_millis(delay)) {
+        if self.last.is_some_and(|t| t.elapsed()<Duration::from_millis(330)) {
             return None;
         }
         self.last=Some(Instant::now());
+        Some(cue)
+    }
+
+    fn motion(&mut self, hand: &Hand, metres: f32) -> Option<&'static str> {
+        let (cue,travel,delay)=match hand.target {
+            Target::Head=>("StrokeHair",0.045,760),
+            t if t.is_limb() && hand.last_brush.is_some()=>("StrokeHair",0.045,760),
+            Target::Torso|Target::Backside|Target::Breast{..}=>(hand.stroke,0.053,810),
+            Target::Hem(_)|Target::Stocking{..} if !self.pulled=>("StrokeCloth",0.085,290),
+            _=>return None,
+        };
+        if metres<0.00012 { return None; }
+        let now=Instant::now();
+        if self.last_move.replace(now).is_some_and(|t| now.duration_since(t)>Duration::from_millis(190)) {
+            self.travel=0.;
+        }
+        self.travel+=metres;
+        if self.travel<travel || self.last.is_some_and(|t| now.duration_since(t)<Duration::from_millis(delay)) {
+            return None;
+        }
+        self.last=Some(now);
         self.travel=0.;
-        self.pulled=matches!(target,Target::Hem(_)|Target::Stocking{..});
+        self.pulled=hand.pinch();
         Some(cue)
     }
 }
@@ -151,9 +154,19 @@ impl Brush {
     }
 }
 
+fn stroke_sound(model:&Model, face:Option<usize>, bath:bool)->&'static str {
+    let tag=face.and_then(|i|model.fragment_faces.get(i));
+    if tag.is_some_and(|f|f.hair) {"StrokeHair"}
+    else if tag.is_some_and(|f|f.skin) {"StrokeSkin"}
+    else if face.and_then(|i|model.faces.get(i)).is_some_and(|f|f.target==Some(Target::Head)) {"StrokeHair"}
+    else if bath && tag.is_none() {"StrokeSkin"}
+    else {"StrokeCloth"}
+}
+
 pub(super) struct Hand {
     side: super::HandSide,
     target: Target,
+    stroke: &'static str,
     hit: Vec3,
     hit_normal: Vec3,
     normal: Vec3,
@@ -196,12 +209,12 @@ impl Hand {
         Some((point, turn * self.hit_normal))
     }
 
-    fn surface_contact(&self,model:&Model,origin:Vec3,faces:&[usize])->(Vec3,Vec3) {
+    fn surface_contact(&self,model:&Model,origin:Vec3,faces:&[usize])->(Vec3,Vec3,Option<usize>) {
         let n=self.hit_normal;
         let drag=self.delta-n*n.dot(self.delta);
         let aim=origin+drag.clamp_length_max(0.103*self.metres);
         let mut best=(0.088*self.metres).powi(2);
-        let mut contact=(origin,n);
+        let mut contact=(origin,n,None);
         for &i in faces {
             let Some(face)=model.faces.get(i) else {continue;};
             let [a,b,c]=face.vertices;
@@ -212,7 +225,7 @@ impl Hand {
             let d=point.distance_squared(aim);
             if d<best {
                 best=d;
-                contact=(point,n.lerp(normal,0.65).normalize_or_zero());
+                contact=(point,n.lerp(normal,0.65).normalize_or_zero(),Some(i));
             }
         }
         contact
@@ -306,7 +319,8 @@ impl Hand {
                 } else {
                     (self.hit+shift.unwrap_or_default(),&model.rear_faces)
                 };
-                let (point,n)=self.surface_contact(model,origin,faces);
+                let (point,n,face)=self.surface_contact(model,origin,faces);
+                if face.is_some() {self.stroke=stroke_sound(model,face,self.brushing());}
                 normal=n;
                 point
             }
@@ -468,7 +482,8 @@ impl App {
             crown(model,view).and_then(|(p,r)| (at.distance(p)<1.36*r).then_some(Target::Head))
         })?;
         if (!bath && target==Target::Torso) || !self.state.permits_target(target) || (self.state.hammer && target!=Target::Head) { return None; }
-        if matches!(target,Target::Stocking{..}) && !self.physics.stockings_tear { return None; }
+        if matches!(target,Target::Stocking{..})
+            && (!self.physics.stockings_tear || (rig.is_some() && nylon.is_none())) { return None; }
         if target==Target::Backside && self.state.back_tap.is_some() { return None; }
         let hit_normal=face.4.and_then(|s| model.faces.get(s.source)).and_then(|f| {
             let [a,b,c]=f.vertices;
@@ -488,6 +503,7 @@ impl App {
             room.rotation() * vec3(0.64*side.sign(),-0.44,0.76)
         };
         let hand = Hand {
+            stroke:stroke_sound(model,face.4.map(|s|s.source),bath),
             side, hit_normal, normal, start_axes, crown:surface, brush, last_brush:None, tangent, release_pending:false,
             fabric:None,stress:0.,stroking:false,
             grab_view:view,look_origin:egui::vec2(room.yaw,room.pitch),look_offset:Vec2::ZERO,
@@ -532,7 +548,7 @@ impl App {
             if target==Target::Head && self.state.hammer {
                 self.game.hammer=Some((hand.point,1.,0.));
                 self.game.sound("ToyHammer",hand.point);
-                self.game.resident.wait_for_touch();
+                self.game.resident.stop_walking();
                 let _=self.state.release();
                 return;
             }
@@ -545,7 +561,7 @@ impl App {
             self.head_press_origin = self.stroke_sample;
         }
         self.releasing = None;
-        self.game.resident.wait_for_touch();
+        self.game.resident.stop_walking();
         self.game.hand=Some(hand);
     }
 
@@ -602,21 +618,23 @@ impl App {
         if crown.direction.y >= 0.12 { travel } else { 0. }
     }
 
-    fn brush_with_hand(&mut self, hand: &mut Hand) {
+    fn brush_with_hand(&mut self, hand: &mut Hand) -> f32 {
         let Some(ray) = self.frame.last_model().and_then(|m| hand.brush_point(m)) else {
             if hand.last_brush.take().is_some() { self.state.stop_head_stroke(); }
-            return;
+            return 0.;
         };
         let now = self.state.now();
         let Some((last, travel, _)) = hand.last_brush.filter(|&(_, _, at)| now.saturating_sub(at) <= 450) else {
             hand.last_brush = Some((ray, 0., now));
-            return;
+            return 0.;
         };
         let step = ray.distance(last);
         if step >= 0.032 {
             hand.last_brush = Some((ray, travel + step, now));
             self.state.stroke_head(travel + step, ray.x);
+            return step*0.105;
         }
+        0.
     }
 
     pub(in crate::ui) fn room_touch_input(&mut self, ctx: &egui::Context, rect: Rect, blocked: bool, ms: u64) {
@@ -688,16 +706,17 @@ impl App {
                 } else if t==Target::Backside && !hand.release_pending {
                     if self.state.back_motion(movement,hand.delta.x/hand.metres) {
                         hand.stroking=true;
-                        if hand.reached { self.game.sound("HumanTouch",hand.point); }
                     }
                 } else if t.is_limb() && movement>0.0004 {
                     self.state.hand_moved();
                     if hand.reached && matches!(t,Target::LeftHand|Target::RightHand) {
-                        self.brush_with_hand(&mut hand);
+                        movement=self.brush_with_hand(&mut hand);
                     }
                 }
-                if self.nylon_contact { nylon_pointer=Some(hand.hit+hand.delta); }
-                else if let Some((_,point))=self.contact.as_mut().filter(|(t,_)|*t!=Target::Backside) {
+                if self.nylon_contact {
+                    // Keep the grab alive during approach, then feed in the buffered gesture.
+                    nylon_pointer = Some(hand.hit + if hand.reached { hand.delta } else { Vec3::ZERO });
+                } else if let Some((_,point))=self.contact.as_mut().filter(|(t,_)|*t!=Target::Backside) {
                     // Keep the first drag delta, but transfer it to the limb
                     // gradually as the player's palm reaches the grip.
                     let grip = if t.is_limb() { super::smooth(hand.amount) } else { 1. };
@@ -705,7 +724,7 @@ impl App {
                     if matches!(t,Target::Stocking{..}) { input_mask::pull_stocking(&mut self.state,t,hand.delta.length()); }
                 }
                 if hand.reached && (t!=Target::Backside || hand.stroking) {
-                    if let Some(cue)=self.game.foley.motion(t,movement,hand.brushing()) { self.game.sound(cue,hand.point); }
+                    if let Some(cue)=self.game.foley.motion(&hand,movement) { self.game.sound(cue,hand.point); }
                 }
             }
             self.game.hand=Some(hand);

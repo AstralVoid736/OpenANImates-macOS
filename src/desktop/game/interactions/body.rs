@@ -18,7 +18,8 @@ impl Player {
     pub fn capture(room:&Room)->Self {
         if let Some(seat)=room.seat {
             let at=room.body_pose();
-            let height=match seat {Object::Bed=>0.72,Object::Sofa=>0.583,Object::Bath=>0.712,_=>0.608};
+            let height=match seat {Object::Bed=>0.72,Object::Sofa=>0.583,Object::Bath=>0.712,
+                Object::DiningChair(_)=>super::super::dining::HIP_HEIGHT,_=>0.608};
             let yaw=Quat::from_mat4(&at);
             let tilt=if seat==Object::Bath {room.tub_tilt()} else {1.48*room.recline};
             return Self {hips:at.transform_point3(Vec3::Y*height),
@@ -101,12 +102,17 @@ impl Room {
         let player=&a.player;
         let mut hands=[Mat4::IDENTITY;2];
         let mut weights=[0.;2];
+        // A crossfade can temporarily have two different targets for one
+        // palm. Keep its reach and opacity while moving between the targets.
+        let reach=[Source::PlayerRight,Source::PlayerLeft].map(|s|frame.contacts.iter()
+            .filter(|c|c.source==s).map(|c|c.position_weight).sum::<f32>().clamp(0.,1.));
         let at=|key|m.anchor(key).map(|p|transform.transform_point3(p));
         let orientation=self.avatar_rotation(0.);
         for goal in &frame.contacts {
             let (i,side,name)=match goal.source {
                 Source::PlayerLeft=>(1,-1.,"leftHand"),Source::PlayerRight=>(0,1.,"rightHand"),_=>continue,
             };
+            if goal.position_weight<=0. {continue;}
             let mut basis=orientation;
             let mut surface=None;
             let target=match goal.target.as_str() {
@@ -130,8 +136,8 @@ impl Room {
             let start=player.point(name);
             let shoulder=player.point(if i==1 {"leftShoulder"} else {"rightShoulder"});
             let limited=shoulder+(target-shoulder).clamp_length_max(0.72*player.size);
-            let weight=goal.position_weight.clamp(0.,1.);
-            let center=start.lerp(limited,weight)+player.body*Vec3::X*side*(0.092*(weight*std::f32::consts::PI).sin());
+            let weight=reach[i];
+            let mut center=start.lerp(limited,weight)+player.body*Vec3::X*side*(0.092*(weight*std::f32::consts::PI).sin());
             let relaxed=wrist_frame(shoulder-start,player.body*Vec3::Y);
             let aim=if let Some(normal)=surface {
                 // On the near side the fingers face up. A hug reaches around
@@ -144,11 +150,18 @@ impl Room {
                 wrist_frame(shoulder-center,player.body*Vec3::Y)
             };
             let authored=basis*Quat::from_array(goal.rotation).normalize();
-            let rotation=relaxed.slerp(aim,super::super::smooth((weight/0.85).min(1.)))
-                .slerp(authored,goal.rotation_weight.clamp(0.,1.));
-            hands[i]=Mat4::from_scale_rotation_translation(vec3(side,1.,1.),rotation,
-                center-rotation*vec3(0.022*side,-0.018,0.077));
-            weights[i]=weight;
+            let mut rotation=relaxed.slerp(aim,super::super::smooth((weight/0.85).min(1.)))
+                .slerp(authored,(goal.rotation_weight*weight/goal.position_weight).clamp(0.,1.));
+            let scale=vec3(side,1.,1.);
+            let pad=vec3(0.022,-0.018,0.077);
+            if weights[i]>0. {
+                let share=goal.position_weight/(weights[i]+goal.position_weight);
+                center=hands[i].transform_point3(pad).lerp(center,share);
+                let from=Quat::from_mat4(&(hands[i]*Mat4::from_scale(scale)));
+                rotation=from.slerp(rotation,share).normalize();
+            }
+            hands[i]=Mat4::from_scale_rotation_translation(scale,rotation,center-rotation*(scale*pad));
+            weights[i]=(weights[i]+goal.position_weight).min(1.);
         }
         // A manual stroke takes over just the near palm. Undo its mirror before
         // interpolating rotations, then hand the wrist back to the hug on release.

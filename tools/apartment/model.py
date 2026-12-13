@@ -201,6 +201,22 @@ def lathe(at,profile,mat,n=32):
         return V(at)+V((r*cos(u*tau),h,r*sin(u*tau)))
     grid(n,len(profile)-1,point,mat,True)
 
+def signed_pow(x,p): return abs(x)**p*(1 if x>=0 else -1)
+
+# Careful contact profiles. Heights and semiaxes are in metres.
+def vessel(x,z,rows,mat,exponent=.64,segments=72):
+    def point(u,v):
+        row=rows[round(v*(len(rows)-1))]
+        y,w,d=row[:3]
+        dz=row[3] if len(row)>3 else 0
+        dx=row[4] if len(row)>4 else 0
+        return (x+dx+w*signed_pow(cos(tau*u),exponent),y,z+dz+d*signed_pow(sin(tau*u),exponent))
+    grid(segments,len(rows)-1,point,mat,True)
+
+def welt(x,y,z,w,d,r,mat,e=.64):
+    tube([(x+w*signed_pow(cos(tau*i/96),e),y,z+d*signed_pow(sin(tau*i/96),e))
+          for i in range(97)],r,mat,8)
+
 def ring(at,r,rad,mat,n=36):
     tube([V(at)+V((r*cos(i*tau/n),0,r*sin(i*tau/n))) for i in range(n+1)],rad,mat,7)
 

@@ -4,7 +4,7 @@ in vec3 localPoint;
 flat in int kind;
 flat in int assembly;
 flat in float opacity;
-uniform sampler2D atlas, finishes, editions, displayA, displayB;
+uniform sampler2D atlas, finishes, editions, kitchenAtlas, displayA, displayB;
 uniform sampler2D television;
 uniform bool tvBgra;
 vec3 tvColor(vec2 at) {
@@ -21,6 +21,8 @@ uniform vec4 shadowMask;
 uniform bool southStage;
 uniform vec2 windowSlope;
 uniform int shadowPass;
+uniform vec4 cardViewport;
+uniform float cardRadius;
 uniform vec2 activeScreen;
 uniform vec3 eye;
 uniform mat4 body,cup,ashtray,lighter,packBox,remoteModel;
@@ -33,6 +35,8 @@ uniform int chessTargets[8],chessCheck;
 uniform vec4 chessMarks;
 uniform float roomTime;
 uniform vec4 lights, contact, seated, joints;
+uniform vec4 home;
+uniform vec4 dining;
 uniform vec4 water;
 uniform mat4 bathToys[2];
 uniform vec2 soleLengths;
@@ -48,6 +52,10 @@ vec3 tile(vec2 cell,vec2 coord){
 vec3 finishTile(vec2 cell,vec2 coord){
     vec2 st=1.-abs(mod(coord,2.)-1.);
     return textureGrad(finishes,.5*cell+.016+.468*st,.468*dFdx(coord),.468*dFdy(coord)).rgb;
+}
+vec3 kitchenTile(vec2 cell,vec2 coord){
+    vec2 st=1.-abs(mod(coord,2.)-1.);
+    return textureGrad(kitchenAtlas,.5*cell+.012+.476*st,.476*dFdx(coord),.476*dFdy(coord)).rgb;
 }
 float valueOf(vec3 c){return dot(c,vec3(.27,.64,.09));}
 float linen(vec2 coord){
@@ -137,9 +145,15 @@ float furnitureContact(vec2 p){
     if(p.y>3.){
         shade=.19*footprint(p-vec2(.78,7.45),vec2(.51,1.58),.21);
         shade=max(shade,.17*footprint(p-vec2(3.66,7.45),vec2(.182,1.238),.14));
-        vec2 legs=abs(p-vec2(-1.568,6.252))-vec2(.441,.554);
+        vec2 table=p-vec2(-1.568,6.252);
+        vec2 legs=abs(table)-vec2(.441,.554);
         shade=max(shade,.21*footprint(legs,vec2(.026),.057));
-        shade=max(shade,.16*footprint(p-vec2(-3.554,6.532),vec2(.276,1.83),.124));
+        if(abs(table.x)<.28){
+            table.y-=table.y<0.?-.884+dining.x:.884+dining.y;
+            shade=max(shade,.23*footprint(abs(table)-vec2(.208,.209),vec2(.014),.033));
+        }
+        shade=max(shade,.16*footprint(p-vec2(-3.637,6.531),vec2(.263,1.808),.124));
+        shade=max(shade,.17*footprint(p-vec2(-3.48,4.217),vec2(.343,.374),.091));
         shade=max(shade,.18*footprint(p-vec2(6.052,5.808),vec2(.374,.865),.136));
         return shade;
     }
@@ -179,6 +193,10 @@ float glint(vec3 normal,vec3 viewDir,vec3 lightDir){
     vec3 halfVector=viewDir+lightDir;
     float shine=dot(normal,halfVector)*inversesqrt(max(dot(halfVector,halfVector),1.e-6));
     return (.24*smoothstep(.952,.965,shine)+.26*smoothstep(.99,.996,shine))*smoothstep(-.03,.12,dot(normal,lightDir));
+}
+float fixtureGlint(vec3 n,vec3 view,vec3 d){
+    float r2=dot(d,d);
+    return glint(n,view,d*inversesqrt(max(r2,.0001)))/(1.+.22*r2);
 }
 // Jittered cells at two physical scales. Fade the thin film before it
 // becomes a subpixel grid. The bright crescent sits on the lit side.
@@ -236,6 +254,11 @@ vec4 bathSurface(vec3 n,vec3 view){
 }
 void main(){
     if(shadowPass!=0){ result=vec4(0.); return; }
+    if(cardRadius>0.){
+        vec2 halfSize=cardViewport.zw*.5;
+        vec2 q=abs(gl_FragCoord.xy-cardViewport.xy-halfSize)-halfSize+cardRadius;
+        if(length(max(q,vec2(0.)))>cardRadius) discard;
+    }
     bool editing=editBounds.z>editBounds.x;
     if(editing){
         if(assembly==72 || assembly==73 || assembly==18 || assembly==74 || world.y>2.82
@@ -248,7 +271,7 @@ void main(){
     }
     float day=clamp(lights.x,0.,1.), lamp=lights.y, ceiling=overhead.x;
     bool hall=world.z>=3.;
-    if(hall){ lamp=0.; ceiling=circuit(world); }
+    if(hall){ lamp=0.; ceiling=kind==55?circuit(world):roomPower(world); }
     // Both drapes extend 1.159 m from rails 1.15 m off centre and overlap at closure.
     float gap=max(1.15-1.159*mix(.22,1.,lights.w),0.);
     float aperture=hall?0.:gap/.89502;
@@ -389,8 +412,10 @@ void main(){
         result=vec4(color*(overhead.y > 0. ? .16 : 1.),1.);
         return;
     }
+    bool galley=assembly==86 || assembly==87;
     bool wood=kind==1 || kind==46;
-    bool fabric=kind==3 || kind==4 || kind==6 || kind==12 || kind==24 || kind==29 || kind==48 || kind==56;
+    bool blanket=kind==56 || kind==61;
+    bool fabric=kind==3 || kind==4 || kind==6 || kind==12 || kind==24 || kind==29 || kind==48 || blanket;
     if(kind==1){
         vec3 grain=tile(vec2(0),uv);
         float streak=clamp(valueOf(grain)/.65,.72,1.26);
@@ -399,6 +424,13 @@ void main(){
     }else if(kind==46){
         vec3 grain=finishTile(vec2(0,1),uv);
         color=mix(color,grain*vec3(1.05,1.19,1.29),.66);
+    }else if(galley && kind==5){
+        // Continuous flecks across the sink cutout and the rolled front edge.
+        color*=kitchenTile(vec2(0),vec2(localPoint.z,localPoint.x+localPoint.y)*1.46);
+    }else if(galley && kind==3){
+        color*=kitchenTile(vec2(0,1),uv*vec2(1.,assembly==87?4.6:1.55));
+    }else if(galley && kind==49){
+        color*=.932+.077*valueOf(kitchenTile(vec2(1,0),uv));
     }else if(kind==4){
         color=tile(vec2(0,1),uv*vec2(2.4,2.86));
         vec2 seam=abs(fract(uv*vec2(5.,6.)+.5)-.5);
@@ -422,13 +454,18 @@ void main(){
         float threads=max(line(woven.x,.163),line(woven.y,.14));
         if(threads<.2 && max(fwidth(woven.x),fwidth(woven.y))<.8) discard;
         color*=.71+.48*threads+.083*cos(uv.x*25.13);
-    }else if(kind==56){
+    }else if(blanket){
+        float hood=kind==61 && float(assembly-70)==home.w?smoothstep(2.,3.,home.z):0.;
         vec2 hem=min(uv,1.-uv);
-        float band=min(hem.x,hem.y*1.54);
-        float stitch=smoothstep(.011,.013,band)*(1.-smoothstep(.015,.017,band));
-        float binding=1.-smoothstep(.018,.021,band);
-        color*=.88+.149*linen(uv*vec2(4.2,6.1));
-        color=mix(color,vec3(.99,.88,.68),.61*stitch+.13*binding);
+        // A visible binding on both corners makes the overlapping layers legible.
+        float band=min(hem.x,hem.y*(kind==61?.31:1.54));
+        float aa=clamp(fwidth(band),.0006,.009);
+        float stitch=1.-smoothstep(.0009,.002+aa,abs(band-.013));
+        float binding=1.-smoothstep(.018-aa,.021+aa,band);
+        float thread=line(hem.y<hem.x*3.2?uv.x*96.:uv.y*32.,.31);
+        color*=.88+.149*linen(uv*vec2(4.2,kind==61?1.54:6.1));
+        color*=1.-hood*(.19*smoothstep(.01,.13,hem.y)+.11*(1.-smoothstep(.0,.008,abs(band-.024))));
+        color=mix(color,vec3(.99,.88,.68),.61*stitch*mix(.54,1.,thread)+.13*binding);
     }else if(kind==58){
         float ribbon=sin(7.*atan(n.z,n.x)+.46*sin(world.y*39.+roomTime*13.));
         color=mix(vec3(.409,.762,.846),color,.47+.51*smoothstep(.64,.79,ribbon));
@@ -455,11 +492,23 @@ void main(){
         color+=vec3(.135)*(1.-smoothstep(.026,.11,abs(stripe+.13)));
         color+=vec3(.076)*(1.-smoothstep(.011,.026,abs(stripe+.26)));
     }else if(kind==57){
-        vec2 st=abs(n.y)>.6?world.xz/.29:vec2(abs(n.z)>.5?world.x:world.z,world.y)/vec2(.204,.112);
-        st.x+=mod(floor(st.y),2.)*(abs(n.y)>.6?0.:.5);
-        vec2 edge=min(fract(st),1.-fract(st));
-        vec2 joint=smoothstep(vec2(.003),vec2(.009)+fwidth(st)*.55,edge);
-        color=mix(vec3(.942,.92,.865),color,min(joint.x,joint.y));
+        if(galley){
+            vec2 p=localPoint.zy-vec2(4.66,.928);
+            vec2 st=p/vec2(.0985,.219);
+            vec2 edge=min(fract(st),1.-fract(st))*vec2(.0985,.219);
+            float d=min(edge.x,edge.y);
+            float aa=max(.0004,.48*max(fwidth(p.x),fwidth(p.y)));
+            vec3 glaze=kitchenTile(vec2(1,0),p*2.15);
+            float batch=fract(dot(floor(st),vec2(.618,.377)));
+            glaze*=.92+.135*batch+.083*(1.-smoothstep(.001,.006,d));
+            color=mix(vec3(.927,.902,.824),glaze*color,smoothstep(.0012-aa,.0012+aa,d));
+        }else{
+            vec2 st=abs(n.y)>.6?world.xz/.29:vec2(abs(n.z)>.5?world.x:world.z,world.y)/vec2(.204,.112);
+            st.x+=mod(floor(st.y),2.)*(abs(n.y)>.6?0.:.5);
+            vec2 edge=min(fract(st),1.-fract(st));
+            vec2 joint=smoothstep(vec2(.003),vec2(.009)+fwidth(st)*.55,edge);
+            color=mix(vec3(.942,.92,.865),color,min(joint.x,joint.y));
+        }
     }else if(kind==14 || kind==47 || (kind>=51 && kind<=53)){
         vec2 p=kind==47?world.xz:vec2(abs(n.z)>.5?world.x:world.z,world.y);
         vec4 paper=papers[clamp(kind-50,0,3)];
@@ -496,7 +545,7 @@ void main(){
         color*=mix(vec3(1.),paper/vec3(.81,.58,.36),.94);
         if(kind==18) color*=.66+.36*cos(uv.y*144.+sin(uv.x*6.28));
     }else if(kind==42){
-        color=texture(editions,uv).rgb;
+        color=galley?kitchenTile(vec2(1),uv*vec2(2.,1.)):texture(editions,uv).rgb;
     }else if(kind==43){
         float sheets=line(uv.x+.032*sin(uv.y*8.),.078);
         color*=1.-.118*sheets;
@@ -515,6 +564,7 @@ void main(){
         // The weave stays attached to its rest pose when the seat or hem moves.
         vec2 yarn=vec2(localPoint.x+localPoint.z,localPoint.y+.53*localPoint.z);
         if(kind==4 || kind==6 || kind==56) yarn=uv*vec2(1.49,1.86);
+        if(kind==61) yarn=uv*vec2(1.49,.46);
         if(kind==12) yarn=world.xz;
         color*=mix(1.,linen(yarn*(kind==12?2.36:4.44)),kind==48?.43:.29);
     }
@@ -550,7 +600,7 @@ void main(){
     fill+=vec3(.09,.048,.022)*max(-n.y,0.)*min(1.,windowLight+ceiling);
     float coating=0.;
     if(kind==2) coating=.84;
-    else if(kind==5 || kind==49 || kind==57) coating=.67;
+    else if(kind==5 || kind==49 || kind==57 || (galley && kind==42)) coating=.67;
     else if(kind==27 || kind==36 || kind==50 || kind==58 || kind==60) coating=.96;
     else if(kind==59) coating=.38;
     else if(wood) coating=.121;
@@ -632,11 +682,17 @@ void main(){
             fill+=spill*.26*max(n.x,0.)/(1.+.87*dot(delta,delta));
         }
         if(polished){
-            vec3 key=world.x>4.?(world.z>4.59?vec3(5.218,2.69,5.84):vec3(4.468,2.78,3.83)):
-                (world.z<4.96?vec3(.09,2.68,4.423):(world.x>-.45?vec3(1.81,2.44,7.44):
-                    (world.z>8.1?vec3(-2.51,2.52,9.06):vec3(-1.568,2.23,6.252))));
-            vec3 d=key-world;
-            reflection=vec3(1.,.94,.84)*ceiling*glint(n,view,normalize(d))/(1.+.22*dot(d,d));
+            float shine=0.;
+            if(world.x>4.){
+                vec3 key=world.z>4.59?vec3(5.218,2.69,5.84):vec3(4.468,2.78,3.83);
+                shine=ceiling*fixtureGlint(n,view,key-world);
+            }else{
+                if(zones.x>0.) shine+=zones.x*(fixtureGlint(n,view,loungeKey-world)
+                    +.72*fixtureGlint(n,view,loungeDoor-world));
+                if(zones.y>0.) shine+=zones.y*(fixtureGlint(n,view,kitchenTable-world)
+                    +.77*fixtureGlint(n,view,kitchenEnd-world));
+            }
+            reflection=vec3(1.,.94,.84)*shine;
             reflection+=vec3(.87,.914,1.)*daylightBeam*glint(n,view,normalize(ray));
         }
     }else if(ceiling>0.){
@@ -730,10 +786,12 @@ void main(){
         if(abs(packBox[3].y-.799)<.024) desk=max(desk,.165*footprint(world.xz-packBox[3].xz,vec2(.03,.046),.014));
         fill*=1.-desk;
     }
-    if(abs(world.y-.476)<.004 && abs(cup[3].y-.535)<.022){
-        fill*=1.-.185*(1.-smoothstep(.032,.077,length(world.xz-cup[3].xz)));
+    bool counter=galley && kind==5 && n.y>.93;
+    if((abs(world.y-.476)<.004 || counter) && abs(world.y+.059-cup[3].y)<.022){
+        float weight=1.-smoothstep(.002,.022,abs(world.y+.059-cup[3].y));
+        fill*=1.-.185*weight*(1.-smoothstep(.032,.077,length(world.xz-cup[3].xz)));
     }
-    if(wood && n.y>.93 && abs(world.y+.0125-remoteModel[3].y)<.036){
+    if((wood || counter) && n.y>.93 && abs(world.y+.0125-remoteModel[3].y)<.036){
         vec3 local=world-remoteModel[3].xyz;
         vec2 pad=vec2(dot(local,remoteModel[0].xyz),dot(local,remoteModel[2].xyz));
         float weight=1.-smoothstep(.001,.036,abs(local.y+.0125));
