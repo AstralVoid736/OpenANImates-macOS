@@ -9,7 +9,7 @@ export OPENANIMATES_TELEGRAM_TOKEN="<bot-token>"
 export OPENANIMATES_TELEGRAM_ALLOWED="<your-telegram-user-id>"
 export OPENANIMATES_TELEGRAM_STATE="/path/to/private-directory/telegram-state.json"
 
-# Опционально для HTTP-провайдера (по умолчанию используется DSH):
+# Необязательно: выбрать HTTP явно, даже если в комплекте есть DSH.
 export OPENANIMATES_CHAT_HARNESS=http
 export OPENANIMATES_CHAT_URL=http://127.0.0.1:8080/v1/chat/completions
 export OPENANIMATES_CHAT_MODEL=my-installed-model

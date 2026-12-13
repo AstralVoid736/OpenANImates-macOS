@@ -8486,12 +8486,52 @@ mod tests {
     }
 
     #[test]
+    fn back_stance_step_width_moves_both_feet_symmetrically_without_drift() {
+        let rig = articulated();
+        let feet = |s: &Companion| {
+            [rig.frame(None, s, None), Model::mannequin(s, None)].map(|model| {
+                [Target::LeftFoot, Target::RightFoot].map(|t| model.anchor(t).unwrap())
+            })
+        };
+        let front = feet(&Companion::default());
+        for mirrored in [false, true] {
+            for step_width in [-1., 1.] {
+                let mut s = Companion::default();
+                s.turn_to(crate::Pose::Back);
+                s.turn_style = crate::TurnStyle {
+                    mirrored,
+                    step_width,
+                    torso_tilt: 0.,
+                };
+                s.advance(Companion::TURN_MS);
+                let back = feet(&s);
+                s.advance(400);
+                let settled = feet(&s);
+                for ((start, end), later) in front.into_iter().zip(back).zip(settled) {
+                    // Both fixtures have parallel feet with the same toe offset on each side.
+                    let side = (start[0] - start[1]).normalize();
+                    let left = end[0] - start[0];
+                    let right = end[1] - start[1];
+                    assert!(left.dot(side) * step_width > 0.);
+                    assert!(left.cross(side).length() < 1e-5);
+                    assert!((left + right).length() < 1e-5);
+                    for (planted, idle) in end.into_iter().zip(later) {
+                        assert!(planted.distance(idle) < 1e-5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn back_stance_plants_both_feet_and_preserves_clip_and_reach() {
         let rig = articulated();
         let mut s = Companion::default();
         let mut base = Value::Null;
         let front = rig.evaluate(None, &s, None, None, Some(&mut base));
         s.turn_to(crate::Pose::Back);
+        // Compare identical floor marks; step-width variation is tested separately.
+        s.turn_style = crate::TurnStyle::default();
         s.advance(Companion::TURN_MS);
         let mut back = Value::Null;
         let idle = rig.evaluate(None, &s, None, None, Some(&mut back));

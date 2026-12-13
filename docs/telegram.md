@@ -9,7 +9,7 @@ export OPENANIMATES_TELEGRAM_TOKEN="<bot-token>"
 export OPENANIMATES_TELEGRAM_ALLOWED="<your-telegram-user-id>"
 export OPENANIMATES_TELEGRAM_STATE="/path/to/private-directory/telegram-state.json"
 
-# Optional HTTP provider override (new profiles default to DSH):
+# Optional: select HTTP explicitly, even when DSH is bundled.
 export OPENANIMATES_CHAT_HARNESS=http
 export OPENANIMATES_CHAT_URL=http://127.0.0.1:8080/v1/chat/completions
 export OPENANIMATES_CHAT_MODEL=my-installed-model
