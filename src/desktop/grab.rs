@@ -292,6 +292,8 @@ struct Held {
     next_move: f64,
     next_tug: f64,
     since: f64,
+    first_contact: Vec3,
+    contact_velocity: Vec3,
     last_contact: Vec3,
     last_reach: f32,
     last_bend: f32,
@@ -326,12 +328,15 @@ pub(in crate::ui) struct Input {
 
 #[derive(Default)]
 pub(in crate::ui) struct Grab {
+    touch: super::touch_pose::Motion,
+    hand_variant: usize,
     shown: Vec<Trs>,
     shown_weights: Vec<Vec<f32>>,
     transition_from: Vec<Trs>,
     transition_weights: Vec<Vec<f32>>,
     transition_at: u64,
     transition_ms: u64,
+    releasing_arm: Option<Arm>,
     layers: Option<(Option<usize>, Option<usize>, bool, bool, bool, bool, Option<Target>)>,
     sample_ms: Option<u64>,
     held: Option<Held>,
@@ -432,6 +437,7 @@ impl Grab {
         warmup: bool,
         limb: Option<Target>,
     ) {
+        debug_assert!(!state.on_ledge() || limb.is_none(), "a ledge pose owns all four limbs");
         let resumed = motion.is_none() && clip.is_none() && !act
             && self.sample_ms.zip(sample_ms).is_some_and(|(old, new)| new.saturating_sub(old) > 500);
         self.sample_ms = sample_ms;
@@ -470,10 +476,19 @@ impl Grab {
                         self.transition_at = state.now();
                         let dance_change = previous.0 != layers.0 || previous.1 != layers.1;
                         let act_change = previous.2 != layers.2;
+                        let released = self.held.as_ref().filter(|_| {
+                            limb.is_none() && previous.6.is_some() && !dance_change && !act_change
+                                && !warmup && !lift && motion.is_none() && clip.is_none() && !act
+                        });
+                        self.releasing_arm = released.map(|held| held.arm);
                         self.transition_ms = if dance_change {
                             DANCE_TRANSITION_MS
                         } else if act_change {
                             ACT_TRANSITION_MS
+                        } else if let Some(held) = released {
+                            let speed = held.contact_velocity.length().min(2.) / 2.;
+                            let relaxed = smooth(((state.now() as f64 * 0.001 - held.since) / 1.4) as f32);
+                            (335. + 105. * relaxed - 75. * speed) as u64
                         } else {
                             TRANSITION_MS
                         };
@@ -483,16 +498,27 @@ impl Grab {
         }
         let duration = self.transition_ms.max(ACT_TRANSITION_MS);
         let age = state.now().saturating_sub(self.transition_at);
-        if age >= duration || self.transition_from.len() != local.len() {
+        if age >= duration || self.transition_from.len() != local.len()
+            || (state.on_ledge() && self.support_release.is_some())
+        {
             self.transition_from.clear();
             self.transition_weights.clear();
+            self.releasing_arm = None;
             self.support_release = None;
         } else {
             let t = age as f32 / duration as f32;
             let weight = smoother(t);
             // Read the current unheld ankle before blending away its world transform.
             let support_to = self.support_release.as_ref().map(|pin| world[pin.leg.foot]);
-            for (next, from) in local.iter_mut().zip(&self.transition_from) {
+            // Lead with the upper arm. Let the elbow and wrist follow, but
+            // keep both endpoints exact if this release is interrupted.
+            for (i, (next, from)) in local.iter_mut().zip(&self.transition_from).enumerate() {
+                let weight = match self.releasing_arm {
+                    Some(arm) if i == arm.upper => smoother(t / 0.91),
+                    Some(arm) if i == arm.fore => smoother((t - 0.065) / 0.935),
+                    Some(arm) if i == arm.wrist => smoother((t - 0.16) / 0.84),
+                    _ => weight,
+                };
                 next.t = from.t.lerp(next.t, weight);
                 next.r = from.r.slerp(next.r, weight);
                 next.s = from.s.lerp(next.s, weight);
@@ -541,6 +567,36 @@ impl Grab {
     }
     pub(super) fn holding_hand(&self, left: bool) -> bool {
         self.held.as_ref().is_some_and(|h| h.left == left)
+    }
+    // The last displayed pose already includes its gaze. Only apply the
+    // incoming share until the transition no longer includes that pose.
+    pub(super) fn gaze_mix(&self, now: u64) -> f32 {
+        let limb_transition = self.held.is_some() || self.stand.is_some()
+            || self.releasing_arm.is_some() || self.support_release.is_some();
+        if !limb_transition || self.transition_from.is_empty() { return 1.; }
+        smoother(now.saturating_sub(self.transition_at) as f32 / self.transition_ms.max(ACT_TRANSITION_MS) as f32)
+    }
+
+    pub(super) fn response(&mut self, state: &crate::Companion) -> super::touch_pose::Response {
+        // Read the previous solve, before the next arm IK pass. Working in arm
+        // lengths makes a change of window scale independent of the reaction.
+        let hold = self.held.as_ref().and_then(|held| {
+            let target = if held.left { Target::LeftHand } else { Target::RightHand };
+            if state.contact.as_ref()?.target != target { return None; }
+            let now = state.now() as f64 * 0.001;
+            let age = |start: f64| (now - start).max(0.) as f32;
+            Some(super::touch_pose::Hold {
+                side: if held.left { 1. } else { -1. },
+                age: age(held.since),
+                still: age(held.still_since),
+                travel: mv(held.last_contact - held.first_contact) / held.arm_length,
+                velocity: mv(held.contact_velocity),
+                tug_age: self.last_tug.filter(|_| held.tugs > 0).map(age),
+                playful: held.mood == Mood::Playful,
+                variant: self.hand_variant,
+            })
+        });
+        self.touch.sample(state, hold)
     }
     /// The hand under the pointer: along the palm as well as at the wrist, whatever covers it. Its
     /// reach follows the size of the model and of the view.
@@ -636,6 +692,10 @@ impl Grab {
             }
         }
         let contact = pose.position(arm.wrist) + pose.rotation(arm.wrist) * held.contact_local;
+        if dt > 0. {
+            let velocity = (contact - held.last_contact) / (dt * held.arm_length);
+            held.contact_velocity = held.contact_velocity.lerp(velocity.clamp_length_max(5.), 1. - (-19. * dt).exp());
+        }
         react(held, &mut self.events, &mut self.last_tug, &pose, &camera, contact, travel, mouse, delta, now, dt, input.pixels);
         held.previous = mouse;
         held.last_contact = contact;
@@ -731,6 +791,8 @@ impl Grab {
             next_move: now,
             next_tug: now,
             since: now,
+            first_contact: point,
+            contact_velocity: Vec3::ZERO,
             last_contact: point,
             last_reach: point.distance(shoulder),
             last_bend: 0.,
@@ -753,6 +815,7 @@ impl Grab {
             upper_written,
         };
         held.last_bend = elbow_angle(&held, pose);
+        self.hand_variant = (self.hand_variant + 1) % 3;
         self.held = Some(held);
     }
 
@@ -1446,7 +1509,7 @@ impl Grab {
             Vec3::Y,
         )
         .cross(Vec3::Y)
-        .normalize_or_zero();
+        .try_normalize().unwrap_or(Vec3::Z);
         // A lifted foot comes forward in front of her, including when it started stepped back
         // (such as the right foot in `Idle_Loop`).
         let lift = inverse_lerp(stand.start.y, stand.start.y + length, goal.y);

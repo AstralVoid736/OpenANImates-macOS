@@ -99,7 +99,6 @@ pub(super) struct FrameCache {
     prev: Option<Prepared>,
 }
 impl FrameCache {
-    #[cfg(feature = "desktop")]
     pub fn last_model(&self) -> Option<&Model> { self.prev.as_ref().map(|frame| &frame.model) }
 
     pub fn skirt_active(&self) -> bool { self.skirt.enabled() && self.skirt.active() }

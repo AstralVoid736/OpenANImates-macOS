@@ -29,6 +29,8 @@ pub struct Model {
     pub(super) ground: Option<(Vec3, f32)>,
     /// Two support points on the animated skeleton in the same units as the mesh.
     pub(super) carry_points: Option<[Vec3;2]>,
+    /// Lowest point of the posed pelvis, in the same space as the rendered vertices.
+    pub(super) ledge_support: Option<Vec3>,
     pub(super) feet: [Option<(Vec3, Vec3, f32)>; 2],
     pub(super) soles: [Option<f32>; 2],
     pub(super) nylon_faces: std::collections::HashMap<usize, super::nylon::Face>,
@@ -72,41 +74,6 @@ fn contains(points: [Pos2; 3], p: Pos2) -> bool {
 pub(super) fn hit_test(faces: &[Projected], cursor: Option<Pos2>) -> Option<Option<Target>> {
     let p = cursor?;
     faces.iter().rev().find(|f| contains(f.1, p)).map(|f| f.3)
-}
-
-pub(super) fn paint_hammer(painter: &egui::Painter, origin: Pos2, effect: Option<(Effect, f32)>) {
-    let swing = match effect {
-        Some((Effect::Hammer, t)) => (1. - (t * 5.).min(1.)) * 0.75,
-        _ => 0.,
-    };
-    let rotation = Quat::from_rotation_z(0.72 - swing) * Quat::from_rotation_y(-0.58);
-    let mut polygons = Vec::with_capacity(12);
-    for (center, half, base) in [
-        (vec3(0., 11., 0.), vec3(2.7, 10., 2.6), [173, 117, 77]),
-        (vec3(0., 24., 0.), vec3(10., 5., 4.5), [224, 114, 140]),
-    ] {
-        let points = [
-            vec3(-1., -1., -1.), vec3(1., -1., -1.), vec3(1., 1., -1.), vec3(-1., 1., -1.),
-            vec3(-1., -1., 1.), vec3(1., -1., 1.), vec3(1., 1., 1.), vec3(-1., 1., 1.),
-        ].map(|p| rotation * (center + half * p));
-        for ids in [[1, 0, 3, 2], [4, 5, 6, 7], [0, 4, 7, 3], [5, 1, 2, 6], [3, 7, 6, 2], [0, 1, 5, 4]] {
-            let face = ids.map(|i| points[i]);
-            let normal = (face[1] - face[0]).cross(face[2] - face[0]).normalize_or_zero();
-            // An edge-on quad has zero screen area and no finite antialiasing join.
-            if normal.z <= 0.0001 {
-                continue;
-            }
-            let lighting = 0.62 + 0.38 * normal.dot(vec3(-0.38, 0.52, 0.77)).max(0.);
-            let [r, g, b] = base.map(|v| (v as f32 * lighting) as u8);
-            polygons.push((face.iter().map(|p| p.z).sum::<f32>(),
-                egui::Shape::convex_polygon(
-                    face.iter().rev().map(|p| origin + egui::vec2(p.x + 7., -p.y - 3.)).collect(),
-                    Color32::from_rgb(r, g, b), egui::Stroke::NONE,
-                )));
-        }
-    }
-    polygons.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    painter.extend(polygons.into_iter().map(|(_, shape)| shape));
 }
 
 impl Model {
@@ -630,12 +597,14 @@ impl Model {
         };
         let swap = super::rig::task_anim::avatar_change_motion();
         let (dip, raise, yaw) = s.avatar_swap_time.map_or((0., 0., 0.), |t| swap.pose(t));
-        let posed = blend > 0. || turn.active() || turn.attention > 0. || dip > 0. || raise > 0.;
+        let posed = blend > 0. || recoil>0. || s.back_sway!=0. || turn.active() || turn.attention > 0. || dip > 0. || raise > 0.;
         let toes = [0.145, -0.145].map(|x| vec3(x, -0.916, 0.090));
         let marks = turn.marks(m.turn_pivot, toes);
         let shift = body.shift(blend, recoil) + turn.shift(body, toes, marks)
+            +body.side*body.length*(0.025*s.back_sway-0.032*recoil*s.back_side)
             - vec3(0., 1., 0.48) * (dip * body.length * swap.depth);
-        let upper_rot = Quat::from_rotation_y(0.32 * turn.lead + 0.27 * turn.gaze.x + yaw)
+        let upper_rot = Quat::from_rotation_y(0.32 * turn.lead + 0.27 * turn.gaze.x + yaw
+            +0.08*s.back_sway+recoil*s.back_side*(0.12+0.06*s.back_variant as f32))
             * body.pitch(0.106 * blend + 0.027 * recoil + 0.115 * turn.attention + turn.torso_pitch + swap.torso_pitch(dip, raise));
         let hip_turn = Quat::from_rotation_y(yaw * 0.4);
         let pelvis_rot = hip_turn * body.pitch(0.061 * blend + 0.027 * recoil);
@@ -951,6 +920,7 @@ impl Model {
         }
         if s.pose == Pose::Back && s.turn_fraction() > 0.55 && s.activity() != Activity::Dance {
             let seat = super::stance::Body::mannequin(pivot + shift);
+            m.anchors.push((Target::Backside,seat.center));
             for f in &mut m.faces[lower_start..] {
                 let [a, b, c] = f.vertices;
                 if f.target.is_none() && seat.seat((a + b + c) / 3.) {
@@ -1552,7 +1522,9 @@ mod tests {
         let mut s = Companion::default();
         let front = Model::mannequin(&s, None);
         s.turn_to(Pose::Back);
-        s.advance(600);
+        // Sample the settled stance with the same floor marks as the front pose.
+        s.turn_style = crate::TurnStyle::default();
+        s.advance(Companion::TURN_MS);
         let back = Model::mannequin(&s, None);
         for t in [Target::LeftFoot, Target::RightFoot] {
             assert!(front.anchor(t).unwrap().distance(back.anchor(t).unwrap()) < 0.00001);
@@ -1570,7 +1542,7 @@ mod tests {
             p.z < 0. && p.y < -0.08
         }));
         s.turn_to(Pose::Front);
-        s.advance(600);
+        s.advance(Companion::TURN_MS);
         assert_eq!(
             front.faces[0].vertices,
             Model::mannequin(&s, None).faces[0].vertices

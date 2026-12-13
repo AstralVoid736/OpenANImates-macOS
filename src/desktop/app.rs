@@ -8,6 +8,8 @@ pub use live::probe_openani;
 #[cfg(feature = "desktop")]
 #[path = "audio.rs"]
 mod audio;
+#[path = "hammer.rs"]
+mod hammer;
 #[cfg(feature = "desktop")]
 mod game;
 #[path = "bench.rs"]
@@ -16,6 +18,9 @@ mod bench;
 mod backdrop;
 #[path = "ledge.rs"]
 mod ledge;
+pub(crate) use ledge::LedgeStyle;
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+mod windows_surfaces;
 pub use articulation::{inspect_speech, SpeechPose, SpeechTrack};
 #[path = "dance.rs"]
 mod dance;
@@ -483,10 +488,10 @@ const SETTINGS_SEARCH: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         title: "Поведение",
-        section: "Окно и сцена",
+        section: "Персонаж",
         keywords: "behavior follow cursor gaze eyes поведение курсор взгляд глаза следить",
-        page: SettingsPage::Scene,
-        scene: Some(SceneSubtab::General),
+        page: SettingsPage::Avatar,
+        scene: None,
         engine: None,
         harness: None,
     },
@@ -707,6 +712,43 @@ impl AvatarFiles {
         if let Some(dir) = next { self.browse(dir, packages); }
         selected
     }
+}
+
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+fn choose_model_file(directory: &Path) -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::{OsStrExt, OsStringExt}};
+    use windows_sys::Win32::UI::{
+        Controls::Dialogs::{
+            GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+            OFN_PATHMUSTEXIST,
+        },
+        WindowsAndMessaging::GetForegroundWindow,
+    };
+
+    let models = i18n::tr("3D-модели");
+    let all = i18n::tr("Все файлы");
+    let patterns = "*.vrm;*.glb;*.gltf;*.obj";
+    let filter: Vec<u16> = format!("{models} ({patterns})\0{patterns}\0{all} (*.*)\0*.*\0\0")
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = i18n::tr("Выберите 3D-модель").encode_utf16().chain(std::iter::once(0)).collect();
+    let initial_dir: Vec<u16> = directory.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut file = vec![0u16; 32_768];
+    let mut dialog = OPENFILENAMEW::default();
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = unsafe { GetForegroundWindow() };
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = file.as_mut_ptr();
+    dialog.nMaxFile = file.len() as u32;
+    dialog.lpstrInitialDir = initial_dir.as_ptr();
+    dialog.lpstrTitle = title.as_ptr();
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return None;
+    }
+    let end = file.iter().position(|&ch| ch == 0).unwrap_or(file.len());
+    Some(PathBuf::from(OsString::from_wide(&file[..end])))
 }
 
 struct App {
@@ -1307,6 +1349,9 @@ impl App {
                 if accepted {
                     self.requested = None;
                     let (motion, wav) = result?;
+                    if matches!(&self.mesh,Some(Resource::Animated(r)) if !motion.compatible(r)) {
+                        return Err("Не удалось сопоставить скелет танца с моделью".into());
+                    }
                     if self.state.activity() != Activity::Dance {
                         self.state.dance()?;
                     }
@@ -1943,6 +1988,25 @@ impl App {
         self.notice.clear();
     }
 
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
+    fn open_model_dialog(&mut self, ctx: &egui::Context) {
+        let directory = self.saved.selected_asset(&self.state).and_then(Path::parent)
+            .filter(|path| path.is_dir()).map(Path::to_owned)
+            .or_else(|| self.avatar_files.directory.is_dir().then(|| self.avatar_files.directory.clone()))
+            .or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
+        let Some(path) = choose_model_file(&directory) else { return };
+        self.avatar_files.directory = path.parent().unwrap_or(&directory).to_owned();
+        self.request_avatar_change(ctx, AvatarSelection::File(path));
+    }
+
+    fn ledges_available(&self) -> bool {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        if let Some(bridge) = &self.shoji {
+            return bridge.supports_ledges();
+        }
+        cfg!(all(feature = "desktop", target_os = "windows"))
+    }
+
     /// True when the framed video-call card is rendered inside the full-screen transparent overlay
     /// so settings, menus, and chat can open freely over the entire desktop.
     fn overlay_framed(&self) -> bool {
@@ -1973,6 +2037,11 @@ impl App {
     fn set_window_mode(&mut self, ctx: &egui::Context, mode: WindowMode) {
         if cfg!(target_os = "android") || mode == self.window_mode {
             return;
+        }
+        if let Some(c)=self.state.contact.as_mut().filter(|c|c.deferred_back) {
+            c.tap_possible=false;
+            let _=self.state.release();
+            self.contact=None;
         }
         #[cfg(feature = "desktop")]
         if self.window_mode == WindowMode::Game {
@@ -2037,7 +2106,7 @@ impl App {
     }
 
     fn interaction_reach(&mut self, ms: u64, clip: Option<(usize,f32)>, sample: Option<&dance::Sample>) -> Option<(Target,Vec3)> {
-        let mut reach = self.contact.filter(|(target, _)| !self.nylon_contact && *target != Target::Torso);
+        let mut reach = self.contact.filter(|(target, _)| !self.nylon_contact && !matches!(target,Target::Torso|Target::Backside));
         if let Some(Release { target, start, at, carry }) = self.releasing {
             let since_release = self.state.now().saturating_sub(at) as f32;
             let foot = self.state.foot_grip.as_mut().filter(|grip| grip.target == target);
@@ -2317,6 +2386,8 @@ impl App {
             3 => Action::Pose(if row == 0 { Pose::Front } else { Pose::Back }),
             4 => {
                 if row == 0 {
+                    self.requested = None;
+                    self.chat.requested_dance = None;
                     self.frame.reset_physics();
                     Action::StopDance
                 } else {
@@ -2543,8 +2614,7 @@ impl App {
         let time = self.state.now().saturating_sub(switch.started) as f32 / 1000.;
         if !switch.first && time >= SNAPS.0 {
             switch.first = true;
-            let bare = self.state.wardrobe.outfits.iter().position(|outfit| outfit.censor)
-                .and_then(|index| self.state.entry_at(index))
+            let bare = self.state.base_body()
                 .filter(|bare| *bare != switch.target && *bare != self.state.outfit);
             switch.second = bare.is_none();
             if self.state.act(Action::Wear(bare.unwrap_or(switch.target))).is_err() {
@@ -3093,7 +3163,7 @@ impl App {
                 ui.set_width(inner_w);
                 ui.set_min_height(inner_h);
 
-                let render_content = |this: &mut Self, ui: &mut egui::Ui, avatar_choice: &mut Option<AvatarSelection>, close: &mut bool| {
+                let mut render_content = |this: &mut Self, ui: &mut egui::Ui, avatar_choice: &mut Option<AvatarSelection>, close: &mut bool| {
                     *close |= theme::header(ui, this.settings_page.title());
                     if let Some(parent) = this.settings_page.parent() {
                         ui.add_space(4.);
@@ -3186,14 +3256,18 @@ impl App {
                                                 }
                                                 let zoom = format!("{:.0}%", this.target_zoom * 100.);
                                                 theme::slider(ui, "Масштаб персонажа", &mut this.target_zoom, ZOOM.0..=ZOOM.1, &zoom);
-                                                if !cfg!(target_os = "android") {
+                                                if this.ledges_available() {
                                                     theme::rule(ui);
-                                                    ui.horizontal(|ui| {
+                                                    ui.horizontal_wrapped(|ui| {
                                                         ui.label(egui::RichText::new(i18n::tr("Посадка на окна и хотбар")).color(theme::muted()));
-                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                            theme::wip_badge(ui, "В РАЗРАБОТКЕ");
-                                                        });
+                                                        ui.checkbox(&mut this.ledge_settings.enabled, i18n::tr("Включена"));
                                                     });
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.checkbox(&mut this.ledge_settings.snap_to_windows, i18n::tr("Окна"));
+                                                        ui.checkbox(&mut this.ledge_settings.snap_to_dock, i18n::tr("Панель задач"));
+                                                    });
+                                                    #[cfg(target_os = "windows")]
+                                                    theme::caption(ui, "Поднесите аватар за туловище к краю окна или панели задач. Когда он примет позу, отпустите кнопку или отведите его от края.");
                                                 }
                                             });
                                         }
@@ -3954,7 +4028,10 @@ impl App {
                                             if ui.add(theme::primary("Выбрать пакет…")).clicked() {
                                                 this.open_avatar_files(PackageFiles);
                                             }
-                                            if theme::button(ui, "Файл VRM / GLB…").clicked() {
+                                            if theme::button(ui, "Выбрать 3D-модель…").clicked() {
+                                                #[cfg(all(feature = "desktop", target_os = "windows"))]
+                                                this.open_model_dialog(ctx);
+                                                #[cfg(not(all(feature = "desktop", target_os = "windows")))]
                                                 this.open_avatar_files(ModelFiles);
                                             }
                                             ui.add_enabled_ui(!busy, |ui| {
@@ -5103,6 +5180,7 @@ impl App {
                 (self.panel_press, pointer, self.wayland_drag_started)
             {
                 if press.distance(p) >= 4. {
+                    self.ledge.clear();
                     self.wayland_drag_started = Some(Instant::now());
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     ctx.request_repaint();
@@ -5110,8 +5188,12 @@ impl App {
             } else if let (Some((origin, start)), Some(cursor)) =
                 (self.panel_drag, self.global_cursor(ctx))
             {
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(origin + (cursor - start)));
-                ctx.request_repaint();
+                let target = origin + (cursor - start);
+                if self.ledge.active_id().is_none() || cursor.distance(start) >= 4. {
+                    self.ledge.clear();
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target));
+                    ctx.request_repaint();
+                }
             }
         } else {
             self.panel_drag = None;
@@ -5176,7 +5258,11 @@ impl App {
         #[cfg(not(feature = "desktop"))]
         let allow_event = true;
         if allow_event {
-            match self.chat.notify_events(&self.state) {
+            let hammer_delay = self.chat.hammer_delay(&self.state);
+            if let Some(delay) = hammer_delay {
+                ctx.request_repaint_after(delay);
+            }
+            match self.chat.notify_ready_events(&self.state, hammer_delay.is_none()) {
                 Err(e) => eprintln!("[chat] event error: {e}"),
                 #[cfg(feature = "desktop")]
                 Ok(true) => {
@@ -5375,6 +5461,14 @@ impl eframe::App for App {
         self.tick_live(ctx);
         #[cfg(feature = "desktop")]
         let mut body = std::sync::Arc::<[Rect]>::default();
+        #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+        let mut ledge_probe_local = None;
+        #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+        let mut ledge_half_height = None;
+        #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+        let mut ledge_drag = None;
+        #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+        let mut ledge_contact_y = 0.;
         #[cfg(feature = "desktop")]
         let drag = ctx.input(|i| i.pointer.any_down());
         let now = Instant::now();
@@ -5479,22 +5573,27 @@ impl eframe::App for App {
         // Over other windows she has the whole monitor to herself, so nothing crops her when she is
         // brought closer. Only with input passing through around her: otherwise the window would
         // take every click on the desktop.
-        #[cfg(all(feature = "desktop", not(target_os = "android")))]
-        #[cfg(target_os = "linux")]
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
         let placed = self.shoji.is_some(); // ShojiWM sizes the enlarged transparent overlay to the full output
-        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        #[cfg(all(feature = "desktop", not(any(target_os = "linux", target_os = "android"))))]
         let placed = false;
         // Keep transparent overlay strictly smaller than a single monitor on non-Shoji WMs so they
         // never lock/pin it to one output, allowing free multi-monitor dragging without clipping.
         // Only framed-overlay backdrop spans the full monitor.
+        #[cfg(all(feature = "desktop", not(target_os = "android")))]
         if (self.window_mode == WindowMode::Transparent || (self.window_mode == WindowMode::Framed && self.overlay_framed())) && self.input_native.enabled() && !placed {
             let (asked, tries) = self.spanned.map_or((None, 0), |(at, tries)| (Some(at), tries));
             let due = asked.is_none_or(|at| at.elapsed() > Duration::from_millis(400));
             if let Some(size) = ctx.input(|i| i.viewport().monitor_size).filter(|_| due && tries < 12) {
                 if self.window_mode == WindowMode::Framed && self.overlay_framed() {
-                    if (ctx.screen_rect().size() - size).abs().max_elem() > 2. {
+                    // A borderless monitor-sized overlay can turn black on Windows.
+                    #[cfg(target_os = "windows")]
+                    let target = egui::vec2((size.x - 48.).max(1.), (size.y - 48.).max(1.));
+                    #[cfg(not(target_os = "windows"))]
+                    let target = size;
+                    if (ctx.screen_rect().size() - target).abs().max_elem() > 2. {
                         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::ZERO));
-                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
                         self.spanned = Some((Instant::now(), tries + 1));
                         ctx.request_repaint_after(Duration::from_millis(450));
                     }
@@ -5711,6 +5810,19 @@ impl eframe::App for App {
                 if self.window_mode == WindowMode::Framed {
                     backdrop::apply_view(&mut view, rect, &self.frame_settings);
                 } else {
+                    if self.state.ledge_seat_blend > 0.
+                        && self.playback.is_none() && self.performing.is_none()
+                        && self.state.activity() != Activity::Dance
+                    {
+                        let t = self.state.ledge_seat_blend;
+                        let settle = t * t * (3. - 2. * t);
+                        // The support plane must project to a horizontal line at any depth.
+                        view.set_pitch(view.pitch() * (1. - settle));
+                        if self.state.ledge_style.is_some_and(LedgeStyle::lying) {
+                            let fit = LedgeStyle::fit_scale(view.scale, rect.width());
+                            view.scale += (fit - view.scale) * settle;
+                        }
+                    }
                     view.center += self.stage_offset;
                 }
                 let pivot = match &self.mesh {
@@ -5863,8 +5975,7 @@ impl eframe::App for App {
                     r.dance_index = self.playback.as_ref().map(|p| p.index);
                 }
                 let clip = (self.state.activity() == Activity::Dance
-                    && self.playback.is_none()
-                    && self.requested.is_none())
+                    && self.playback.is_none())
                 .then_some((
                     self.selected_clip,
                     self.state.now().saturating_sub(self.clip_started) as f32 / 1000.,
@@ -5899,7 +6010,7 @@ impl eframe::App for App {
                 let (hit, anchor, nylon_hit, foot_grip) = if let Some(Resource::Animated(r)) = &self.mesh {
                     // A hand or a foot is taken before anything else under the pointer, even from
                     // behind cloth.
-                    let hand = press.filter(|_| clear && !self.state.hammer && self.contact.is_none()
+                    let hand = press.filter(|_| clear && !self.state.hammer && !self.state.on_ledge() && self.contact.is_none()
                         && !matches!(self.state.effect(), Some((crate::Effect::Spray, _))))
                         .filter(|_| !matches!(self.state.activity(), Activity::Lift(_)))
                         .and_then(|p| self.frame.pick_limb(r, view, p));
@@ -5913,6 +6024,18 @@ impl eframe::App for App {
                         press.or(pointer),
                         Some(&mut self.nylon),
                     );
+                    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+                    {
+                        let projected = view.rot() * r.scaled(r.ledge_anchor());
+                        ledge_half_height = Some(LedgeStyle::fit_scale(view.scale, rect.width()));
+                        let screen = view.center + egui::vec2(projected.x, -projected.y) * view.scale;
+                        ledge_probe_local = Some(screen - ctx.screen_rect().min - self.stage_offset);
+                        if let Some(support) = frame.model.ledge_support {
+                            let t = (self.state.ledge_seat_blend * 2. - 1.).clamp(0., 1.);
+                            let dy = (projected.y - (view.rot() * support).y) * view.scale;
+                            ledge_contact_y = (dy - 1.) * t * t * (3. - 2. * t);
+                        }
+                    }
                     if let Some(head) = frame.model.anchor(Target::Head) {
                         let q = view.rot() * frame.model.head_axes.unwrap_or(glam::Quat::IDENTITY);
                         let middle = view.rot() * head + (q * Vec3::Y) * (0.08 * frame.model.metre);
@@ -6009,6 +6132,12 @@ impl eframe::App for App {
                     let stage_painter = ui.painter().with_clip_rect(rect);
                     stage_painter.add(egui::Shape::mesh(view.shadow_mesh(model)));
                     let faces = view.project(model);
+                    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+                    if let Some(point) = model.anchor(Target::Backside) {
+                        let projected = view.rot() * point;
+                        let screen = view.center + egui::vec2(projected.x, -projected.y) * view.scale;
+                        ledge_probe_local = Some(screen - ctx.screen_rect().min - self.stage_offset);
+                    }
                     if let Some(change) = &mut self.avatar_change {
                         change.update_geometry(model, view, &faces);
                     }
@@ -6048,7 +6177,7 @@ impl eframe::App for App {
                 }
                 if self.state.hammer && clear {
                     if let Some(p) = pointer {
-                        scene::paint_hammer(ui.painter(), p, self.state.effect());
+                        hammer::paint(ui.painter(), p, self.state.effect());
                     }
                 }
                 emotions::paint(ui.painter(), &self.state, head_anchor, ctx.input(|i| i.time));
@@ -6091,6 +6220,19 @@ impl eframe::App for App {
                     if press.is_some() {
                         self.window_press=None;
                         match (press, hit) {
+                            (Some(p), Some(Some(Target::Head))) if self.state.hammer => {
+                                self.state.head_impact.side = head_circle.map_or(0., |(center, radius)|
+                                    ((p.x - center.x) / radius).clamp(-1., 1.));
+                                if self.state.press(Target::Head).is_ok() {
+                                    let _ = self.state.release();
+                                    #[cfg(feature = "desktop")]
+                                    {
+                                        self.prop_audio = audio::hammer_squeak(self.speech.reference.clone()).ok();
+                                    }
+                                    ctx.request_repaint();
+                                }
+                            }
+                            (_, Some(Some(_))) if self.state.hammer => {}
                             (Some(p), Some(Some(Target::Torso))) if !self.state.hammer && !ctx.input(|i| i.any_touches())
                                 && self.state.press(Target::Torso).is_ok() => {
                                 self.window_press = Some((p, true));
@@ -6109,12 +6251,16 @@ impl eframe::App for App {
                                 ctx.request_repaint();
                             }
                             (_, Some(Some(Target::Breast { .. } | Target::Torso))) => {}
-                            (_, Some(Some(Target::Backside))) => {
+                            (Some(p), Some(Some(Target::Backside))) => {
+                                let at=view.world(p);
+                                let side=at.x-anchor.unwrap_or_default().x;
                                 if !self.state.hammer && self.state.turn_fraction()>0.75
-                                    && self.state.press(Target::Backside).is_ok() {
+                                    && self.state.begin_contact(Target::Backside,self.state.pose==crate::Pose::Back,Some(side)).is_ok() {
+                                    self.grab_origin=at;
+                                    self.contact=Some((Target::Backside,at));
+                                    self.releasing=None;
                                     #[cfg(feature="desktop")]
                                     self.game.desktop_press(&self.speech.reference,Target::Backside);
-                                    let _=self.state.release();
                                     ctx.request_repaint();
                                 }
                             }
@@ -6159,10 +6305,6 @@ impl eframe::App for App {
                                     self.contact = Some((part, if part.is_limb()
                                         && matches!(self.mesh, Some(Resource::Animated(_))) { view.world(p) } else { self.grab_origin }));
                                     self.grab_velocity = Vec3::ZERO;
-                                    #[cfg(feature = "desktop")]
-                                    if part == Target::Head && self.state.hammer {
-                                        self.prop_audio = audio::hammer_squeak(self.speech.reference.clone()).ok();
-                                    }
                                 }
                             }
                             (Some(p), None)
@@ -6174,12 +6316,10 @@ impl eframe::App for App {
                         }
                     }
                 }
-                if !clear || self.contact.is_some_and(|(t, _)| t != Target::Torso) || !primary_down {
-                    self.window_press = None;
-                    self.torso_drag_last = None;
-                    self.drag_win_origin = None;
-                } else if let Some((start, torso)) = self.window_press {
-                    let mut moved_window = false;
+                let drag_allowed = clear && self.contact.is_none_or(|(t, _)| t == Target::Torso);
+                if let Some((start, torso)) = self.window_press.filter(|_| drag_allowed) {
+                    let seeking = torso && self.window_mode == WindowMode::Transparent
+                        && self.ledge_settings.enabled && self.ledges_available();
                     #[cfg(feature = "desktop")]
                     let root_cursor = self.input_native.global_cursor_root(ctx.pixels_per_point());
                     #[cfg(not(feature = "desktop"))]
@@ -6189,11 +6329,30 @@ impl eframe::App for App {
                     #[cfg(not(feature = "desktop"))]
                     let native_window_drag = false;
 
-                    if native_window_drag && root_cursor.is_none() {
-                        // Let the compositor move the window, not per-frame local-pointer deltas.
-                        // AppKit's performWindowDragWithEvent also avoids moving-coordinate feedback.
-                        let drag_pos = pointer.or(global_pointer);
-                        if let Some(now) = drag_pos {
+                    #[cfg(all(feature = "desktop", target_os = "linux"))]
+                    let shoji_full = self.shoji.as_ref().is_some_and(shoji::Bridge::is_full_output);
+                    #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+                    let shoji_full = false;
+                    #[cfg(all(feature = "desktop", target_os = "linux"))]
+                    let shoji_drag = self.shoji.as_ref().and_then(|bridge| {
+                        if !(bridge.can_move() || seeking && shoji_full) || !screen_rect.is_positive() {
+                            return None;
+                        }
+                        let window = bridge.window_rect()?;
+                        let scale = window.size() / screen_rect.size();
+                        Some((window.min + self.stage_offset * scale, bridge.global_pointer_raw()?))
+                    });
+                    #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+                    let shoji_drag: Option<(Pos2, Pos2)> = None;
+                    let global = shoji_drag.or_else(|| {
+                        let cursor = root_cursor.filter(|_| !shoji_full)?;
+                        Some((ctx.input(|i| i.viewport().outer_rect)?.min, cursor))
+                    });
+                    let releasing = !primary_down && seeking && self.torso_drag_last.is_some()
+                        && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+                    if primary_down && native_window_drag && root_cursor.is_none() && !(seeking && shoji_drag.is_some()) {
+                        // Only hand the drag to the compositor when it needn't report a live ledge.
+                        if let Some(now) = pointer.or(global_pointer) {
                             if self.torso_drag_last.is_none() && start.distance(now) >= 4. {
                                 self.torso_drag_last = Some(now);
                                 self.stage_offset = egui::Vec2::ZERO;
@@ -6202,98 +6361,56 @@ impl eframe::App for App {
                                 ctx.request_repaint();
                             }
                         }
-                        moved_window = true;
-                    }
-                    #[cfg(all(feature = "desktop", target_os = "linux"))]
-                    if !moved_window {
-                        if let Some(bridge) = &self.shoji {
-                            // Fallback for XWayland / non-native Wayland where compositor IPC moves the window.
-                            if bridge.can_move() {
-                                if let (Some(win_rect), Some(gnow)) =
-                                    (bridge.window_rect(), bridge.global_pointer_raw())
-                                {
-                                    let (win_origin, gstart) =
-                                        *self.drag_win_origin.get_or_insert((win_rect.min, gnow));
-                                    let total = gnow - gstart;
-                                    let prev = self.torso_drag_last.unwrap_or(gstart);
-                                    let step = gnow - prev;
-                                    if self.torso_drag_last.is_some() || total.length() >= 4. {
-                                        self.torso_drag_last = Some(gnow);
-                                        if torso && step.x != 0. {
-                                            self.state.torso_intent = (step.x / 18.).clamp(-1., 1.);
-                                        }
-                                        self.stage_offset = egui::Vec2::ZERO;
-                                        bridge.request_move(win_origin + total);
-                                        ctx.request_repaint();
-                                    }
-                                    moved_window = true;
-                                }
+                    } else if let Some((origin, cursor)) = global.filter(|_| primary_down || releasing) {
+                        // Keep the unsnapped trajectory independent of any previous pose/overlay move.
+                        let (origin, first) = *self.drag_win_origin.get_or_insert((origin, cursor));
+                        let total = cursor - first;
+                        if self.torso_drag_last.is_some() || total.length() >= 4. {
+                            let step = cursor - self.torso_drag_last.replace(cursor).unwrap_or(first);
+                            if torso && step.x != 0. {
+                                self.state.torso_intent = (step.x / 18.).clamp(-1., 1.);
                             }
-                        }
-                    }
-                    if !moved_window {
-                        #[cfg(all(feature = "desktop", target_os = "linux"))]
-                        let shoji_full = self.shoji.as_ref().is_some_and(shoji::Bridge::is_full_output);
-                        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
-                        let shoji_full = false;
-
-                        if !shoji_full {
-                            if let (Some(gnow), Some(outer)) =
-                                (root_cursor, ctx.input(|i| i.viewport().outer_rect))
-                            {
-                                // 1:1 multi-monitor window move using root/virtual-desktop cursor
-                                // coordinates so there is zero feedback loop and zero monitor walls.
-                                let (win_origin, gstart) =
-                                    *self.drag_win_origin.get_or_insert((outer.min, gnow));
-                                let total = gnow - gstart;
-                                let prev = self.torso_drag_last.unwrap_or(gstart);
-                                let step = gnow - prev;
-                                if self.torso_drag_last.is_some() || total.length() >= 4. {
-                                    self.torso_drag_last = Some(gnow);
-                                    if torso && step.x != 0. {
-                                        self.state.torso_intent = (step.x / 18.).clamp(-1., 1.);
-                                    }
-                                    self.stage_offset = egui::Vec2::ZERO;
-                                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
-                                        win_origin + total,
-                                    ));
-                                    ctx.request_repaint();
-                                }
-                                moved_window = true;
-                            }
-                        }
-                    }
-                    if !moved_window {
-                        let drag_pos = pointer.or(global_pointer);
-                        if let Some(now) = drag_pos {
-                            let prev = self.torso_drag_last.unwrap_or(start);
-                            let delta = now - prev;
-                            if self.torso_drag_last.is_some() || start.distance(now) >= 4. {
-                                self.torso_drag_last = Some(now);
-                                if torso && delta.x != 0. {
-                                    self.state.torso_intent = (delta.x / 18.).clamp(-1., 1.);
-                                }
-                                if delta.length_sq() > 0.01 {
+                            let target = origin + total;
+                            if seeking {
+                                #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+                                { ledge_drag = Some((target, cursor)); }
+                            } else {
+                                self.stage_offset = egui::Vec2::ZERO;
+                                if shoji_drag.is_some() {
                                     #[cfg(all(feature = "desktop", target_os = "linux"))]
-                                    let shoji_full = self.shoji.as_ref().is_some_and(shoji::Bridge::is_full_output);
-                                    #[cfg(not(all(feature = "desktop", target_os = "linux")))]
-                                    let shoji_full = false;
-                                    if self.window_mode == WindowMode::Transparent && shoji_full {
-                                        let max_x = (screen_rect.width() * 0.50).max(80.);
-                                        let max_y = (screen_rect.height() * 0.48).max(80.);
-                                        self.stage_offset.x = (self.stage_offset.x + delta.x).clamp(-max_x, max_x);
-                                        self.stage_offset.y = (self.stage_offset.y + delta.y).clamp(-max_y, max_y);
-                                        ctx.request_repaint();
-                                    } else if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
-                                        self.stage_offset = egui::Vec2::ZERO;
-                                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
-                                            outer.min + delta,
-                                        ));
-                                    }
+                                    if let Some(bridge) = &self.shoji { bridge.request_move(target); }
+                                } else {
+                                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target));
+                                }
+                            }
+                            ctx.request_repaint();
+                        }
+                    } else if let Some(now) = pointer.or(global_pointer).filter(|_| primary_down) {
+                        let delta = now - self.torso_drag_last.unwrap_or(start);
+                        if self.torso_drag_last.is_some() || start.distance(now) >= 4. {
+                            self.torso_drag_last = Some(now);
+                            if torso && delta.x != 0. {
+                                self.state.torso_intent = (delta.x / 18.).clamp(-1., 1.);
+                            }
+                            if delta.length_sq() > 0.01 {
+                                if self.window_mode == WindowMode::Transparent && shoji_full {
+                                    let max_x = (screen_rect.width() * 0.50).max(80.);
+                                    let max_y = (screen_rect.height() * 0.48).max(80.);
+                                    self.stage_offset.x = (self.stage_offset.x + delta.x).clamp(-max_x, max_x);
+                                    self.stage_offset.y = (self.stage_offset.y + delta.y).clamp(-max_y, max_y);
+                                    ctx.request_repaint();
+                                } else if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                                    self.stage_offset = egui::Vec2::ZERO;
+                                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(outer.min + delta));
                                 }
                             }
                         }
                     }
+                }
+                if !drag_allowed || !primary_down {
+                    self.window_press = None;
+                    self.torso_drag_last = None;
+                    self.drag_win_origin = None;
                 }
                 // A hand of a rigged model is posed by the hold itself, straight from the pointer.
                 let held_hand = matches!(self.mesh, Some(Resource::Animated(_)))
@@ -6313,7 +6430,21 @@ impl eframe::App for App {
                     self.stroke_sample = None;
                     self.state.stop_head_stroke();
                 }
-                if let (Some((target, last)), Some(p)) = (self.contact, pointer) {
+                if let Some((Target::Backside,last))=self.contact {
+                    let cancel=!clear || ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false)))
+                        || i.key_pressed(Key::Escape) || i.pointer.secondary_pressed());
+                    if cancel {
+                        if let Some(c)=self.state.contact.as_mut() { c.tap_possible=false; }
+                        let _=self.state.release();
+                        self.contact=None;
+                    } else if primary_down {
+                        let at=pointer.map_or(last,|p|view.world(p));
+                        let metre=self.frame.last_model().map_or(1.,|m|m.metre.max(0.001));
+                        self.state.back_motion(at.distance(last)/metre,(at.x-self.grab_origin.x)/metre);
+                        self.contact=Some((Target::Backside,at));
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                } else if let (Some((target, last)), Some(p)) = (self.contact, pointer) {
                     if target == Target::Torso {
                         let dx = ctx.input(|i| i.pointer.delta().x);
                         if dx != 0. { self.state.torso_intent = (dx / 24.).clamp(-1., 1.); }
@@ -6385,7 +6516,7 @@ impl eframe::App for App {
                         self.game.release_cloth(&self.speech.reference);
                     }
                     let _ = self.state.release();
-                    if held_hand || self.contact.is_some_and(|(t, _)| t == Target::Torso) {
+                    if held_hand || self.contact.is_some_and(|(t, _)| matches!(t,Target::Torso|Target::Backside)) {
                         // These holds ease back in the rig.
                         self.contact = None;
                     } else {
@@ -6415,35 +6546,94 @@ impl eframe::App for App {
         self.chat_ui(ctx, global_ptt, release_tap);
         #[cfg(all(feature = "desktop", target_os = "linux"))]
         self.state.inspect_screen(self.chat.inspecting_screen());
+        #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+        let snap = (|| {
+            if self.window_mode != WindowMode::Transparent || !self.ledge_settings.enabled {
+                return None;
+            }
+            let attached = self.ledge.active_id().is_some();
+            let seeking = ledge_drag.is_some();
+            let cursor = ledge_drag.map(|(_, cursor)| cursor);
+            let desired = ledge_drag.map(|(origin, _)| origin);
+            #[cfg(target_os = "linux")]
+            {
+                let bridge = self.shoji.as_ref()?;
+                let floating = !bridge.is_full_output();
+                let catch_feet = floating && !attached && !seeking && !drag && self.panel_drag.is_none()
+                    && self.window_press.is_none() && self.contact.is_none();
+                if !(seeking || attached || catch_feet) {
+                    return None;
+                }
+                let screen = ctx.screen_rect();
+                let Some((window, surfaces)) = bridge.ledge_layout().filter(|_| screen.is_positive()) else {
+                    if drag || seeking { return None; }
+                    return self.ledge.while_reconnecting(Instant::now());
+                };
+                let movable = bridge.can_move();
+                if floating && !movable { return None; }
+                let scale = window.size() / screen.size();
+                ledge_half_height = ledge_half_height.map(|h| h * scale.x);
+                let offset = ledge_probe_local.map(|p| p * scale)
+                    .unwrap_or_else(|| egui::vec2(window.width() * 0.5, window.height() * 0.84));
+                let snap = self.ledge.update_at_probe(
+                    self.ledge_settings, desired.unwrap_or(window.min), offset, seeking, cursor, &surfaces,
+                ).or_else(|| {
+                    if !catch_feet { return None; }
+                    self.ledge.catch_at_feet(self.ledge_settings, window, offset, &surfaces)
+                });
+                let target = snap.as_ref().map(|s| s.target_pos - egui::vec2(0., ledge_contact_y * scale.y))
+                    .or(desired)?;
+                let delta = target - window.min;
+                if movable {
+                    self.stage_offset = egui::Vec2::ZERO;
+                    if delta.length_sq() > 1. {
+                        bridge.request_move(target);
+                    }
+                } else {
+                    self.stage_offset = delta / scale;
+                }
+                snap
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if !seeking && !attached {
+                    return None;
+                }
+                let probe_local = ledge_probe_local.or_else(|| {
+                    // A static model may only provide a silhouette for estimating hip height.
+                    let regions = if body.is_empty() {
+                        self.last_input_region.as_ref().map(|(_, _, _, r)| r.as_ref())?
+                    } else {
+                        body.as_ref()
+                    };
+                    let bounds = regions.iter().copied().reduce(|a, b| a.union(b))?;
+                    Some(Pos2::new(bounds.center().x, bounds.top() + bounds.height() * 0.58)
+                        - ctx.screen_rect().min)
+                })?;
+                let scale = ctx.pixels_per_point();
+                let overlay = windows_surfaces::Overlay::from_frame(_frame, scale)?;
+                let surfaces = if seeking {
+                    windows_surfaces::enumerate(scale)
+                } else {
+                    windows_surfaces::active_surface(scale, self.ledge.active_id()?).into_iter().collect()
+                };
+                let snap = self.ledge.update_at_probe(
+                    self.ledge_settings,
+                    desired.unwrap_or(overlay.origin),
+                    overlay.client_offset + probe_local,
+                    seeking,
+                    cursor,
+                    &surfaces,
+                );
+                let target = snap.as_ref().map(|s| s.target_pos - egui::vec2(0., ledge_contact_y))
+                    .or(desired)?;
+                if !overlay.move_to(target) { return None; }
+                snap
+            }
+        })();
         #[cfg(all(feature = "desktop", target_os = "linux"))]
         if let Some(bridge) = &self.shoji {
-            if self.window_mode == WindowMode::Transparent
-                && self.ledge_settings.enabled
-                && !bridge.is_full_output()
-            {
-                if let Some(win_rect) = bridge.window_rect() {
-                    let surfaces = bridge.surfaces();
-                    let dragging_window = self.window_press.is_some()
-                        || self.contact.is_some_and(|(t, _)| t == Target::Torso);
-                    if let Some(snap) = self.ledge.update(
-                        self.ledge_settings,
-                        win_rect,
-                        dragging_window,
-                        0.84,
-                        &surfaces,
-                    ) {
-                        bridge.set_seat(Some(snap.surface_id), Some(snap.probe));
-                        if (win_rect.min - snap.target_pos).length() > 1.5 {
-                            bridge.request_move(snap.target_pos);
-                        }
-                    } else {
-                        bridge.set_seat(None, None);
-                    }
-                }
-            } else {
-                self.ledge.clear();
-                bridge.set_seat(None, None);
-            }
+            bridge.set_seat(snap.as_ref().map(|s| s.surface_id.clone()), snap.as_ref().map(|s| s.probe));
             let l = self.knock_lowering.clamp(0., 1.);
             let knock_lower = l * l * (3. - 2. * l);
             let solid_input = self.window_mode == WindowMode::Game || drag
@@ -6460,6 +6650,24 @@ impl eframe::App for App {
                 ctx.screen_rect(),
                 &body,
             );
+        }
+        #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "linux")))]
+        {
+            let perched = snap.is_some() && ledge_half_height.is_some();
+            if let Some(snap) = snap {
+                if let Some(height) = ledge_half_height.filter(|&h| snap.new_surface || !self.state.ledge_seated
+                    || (ledge_drag.is_some() && self.state.ledge_style.is_some_and(LedgeStyle::lying)
+                        && !snap.room_to_lie(h))) {
+                    self.state.ledge_style = Some(snap.choose_style(height, &self.state));
+                }
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else {
+                self.ledge.clear();
+            }
+            if self.state.ledge_seated != perched {
+                ctx.request_repaint();
+            }
+            self.state.ledge_seated = perched;
         }
         #[cfg(feature = "desktop")]
         let pc_input = in_room && self.game.passthrough() && self.menu.is_none() && !self.settings && !self.chatting;

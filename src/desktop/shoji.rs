@@ -22,7 +22,7 @@ struct State {
     received: Option<Instant>,
     menu: Option<[f32; 2]>,
     wheel: i32,
-    surfaces: Vec<super::ledge::Surface>,
+    surfaces: Option<Vec<super::ledge::Surface>>,
     seat_target: Option<String>,
     seat_probe: Option<[f32; 2]>,
     pending_move: Option<[f32; 2]>,
@@ -147,12 +147,14 @@ impl Bridge {
         (position, wheel, ready && state.ptt_enabled && state.pressed, ready, release)
     }
 
-    pub fn surfaces(&self) -> Vec<super::ledge::Surface> {
+    pub fn supports_ledges(&self) -> bool {
+        self.window_rect().is_some() && (self.is_full_output() || self.can_move())
+            && self.0.lock().unwrap().surfaces.is_some()
+    }
+
+    pub fn ledge_layout(&self) -> Option<(Rect, Vec<super::ledge::Surface>)> {
         let state = self.0.lock().unwrap();
-        if !state.received.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
-            return Vec::new();
-        }
-        state.surfaces.clone()
+        Some((Self::placement_rect(&state)?, state.surfaces.clone()?))
     }
 
     pub fn set_seat(&self, target: Option<String>, probe: Option<Pos2>) {
@@ -202,6 +204,8 @@ impl Bridge {
         state.move_supported
             && state.received.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
             && state.placement["available"] == true
+            && state.placement["fullscreen"] != true
+            && state.placement["maximized"] != true
     }
 
     /// Whether the window currently spans a full monitor output.
@@ -324,7 +328,10 @@ impl Bridge {
     }
 
     pub fn window_rect(&self) -> Option<Rect> {
-        let state = self.0.lock().unwrap();
+        Self::placement_rect(&self.0.lock().unwrap())
+    }
+
+    fn placement_rect(state: &State) -> Option<Rect> {
         if !state.received.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
             || state.placement["available"] != true
         {
@@ -404,6 +411,7 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
         }
         let mut result = None;
         let mut mate_pointer: Option<[f32; 2]> = None;
+        let mut mate_surfaces = None;
         let mut mate_seen = !mateengine_supported;
         for _ in 0..32 {
             let mut line = String::new();
@@ -411,7 +419,7 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
             if size == 0 || size > 65_536 {
                 break;
             }
-            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+            if let Ok(mut value) = serde_json::from_str::<Value>(&line) {
                 if value["id"] == 1 {
                     result = value.get("result").cloned();
                 } else if value["id"] == 3 {
@@ -422,7 +430,10 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
                     mate_seen = true;
                     if value.get("error").is_some() {
                         mateengine_supported = false;
-                    } else if let Some(ptr) = value.get("result").and_then(|r| r.get("pointer")) {
+                    } else if let Some(data) = value.get_mut("result") {
+                        // Older ShojiWM builds only publish the window list on mateengine.state.
+                        mate_surfaces = data.get_mut("surfaces").map(Value::take);
+                        let ptr = &data["pointer"];
                         if let (Some(x), Some(y)) = (ptr["x"].as_f64(), ptr["y"].as_f64()) {
                             if x.is_finite() && y.is_finite() {
                                 mate_pointer = Some([x as f32, y as f32]);
@@ -449,11 +460,11 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
                     (None, Some(_)) => true,
                     _ => false,
                 };
-                state.pointer = mate_pointer;
                 if pointer_moved && state.follow_cursor {
                     changed = true;
                 }
             }
+            state.pointer = mate_pointer;
             if pressed && !state.pressed {
                 state.pressed_at = Some(Instant::now());
             } else if !pressed && state.pressed {
@@ -461,11 +472,13 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
                 state.release_tap = Some(state.ptt_enabled && start.is_some_and(|at| at.elapsed() < super::ALT_HOLD));
             }
             state.pressed = pressed;
+            let surfaces = result.get("surfaces")
+                .or_else(|| placement.get("surfaces"))
+                .or(mate_surfaces.as_ref())
+                .and_then(Value::as_array);
+            changed |= state.surfaces.is_some() != surfaces.is_some();
+            state.surfaces = surfaces.map(|items| parse_surfaces(items, placement["window_id"].as_str()));
             state.placement = placement;
-            state.surfaces = parse_surfaces(
-                result.get("surfaces")
-                    .or_else(|| state.placement.get("surfaces")),
-            );
             state.received = Some(Instant::now());
             if let Some(events) = initialized.then(|| result["events"].as_array()).flatten() {
                 for event in events.iter().take(64) {
@@ -495,10 +508,7 @@ fn poll(path: &std::path::Path, state: &Weak<Mutex<State>>, ctx: &egui::Context)
     }
 }
 
-fn parse_surfaces(value: Option<&Value>) -> Vec<super::ledge::Surface> {
-    let Some(items) = value.and_then(Value::as_array) else {
-        return Vec::new();
-    };
+fn parse_surfaces(items: &[Value], window_id: Option<&str>) -> Vec<super::ledge::Surface> {
     let mut out = Vec::with_capacity(items.len());
     for item in items.iter().take(64) {
         let Some(id) = item["id"].as_str() else { continue };
@@ -518,11 +528,27 @@ fn parse_surfaces(value: Option<&Value>) -> Vec<super::ledge::Surface> {
             id: id.to_owned(),
             rect: Rect::from_min_size(Pos2::new(x as f32, y as f32), egui::vec2(w as f32, h as f32)),
             z: item["z"].as_i64().unwrap_or(0),
-            is_self: item["self"] == true,
+            is_self: item["self"] == true
+                || window_id.is_some_and(|own| id == own || id.strip_prefix("window:") == Some(own))
+                || matches!(item["appId"].as_str(), Some("AnimatesDesktop" | "animates-desktop" | "OpenANImates")),
             is_dock: item["dock"] == true,
             visible: item["visible"].as_bool().unwrap_or(true),
             fullscreen: item["fullscreen"] == true,
         });
     }
     out
+}
+
+#[test]
+fn ledge_layout_distinguishes_a_missing_reply_from_an_empty_desktop() {
+    let bridge = Bridge(Arc::new(Mutex::new(State {
+        placement: json!({"available":true, "window":{"x":0,"y":0,"width":1920,"height":1080}}),
+        received: Some(Instant::now()),
+        ..State::default()
+    })));
+    assert!(bridge.ledge_layout().is_none());
+    bridge.0.lock().unwrap().surfaces = Some(Vec::new());
+    assert!(bridge.ledge_layout().unwrap().1.is_empty());
+    bridge.0.lock().unwrap().received = None;
+    assert!(bridge.ledge_layout().is_none());
 }

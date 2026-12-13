@@ -14,8 +14,12 @@ mod hands;
 mod arm_stance;
 #[path = "leg.rs"]
 mod leg;
+#[path = "seat_motion.rs"]
+mod seat_motion;
 #[path = "grab.rs"]
 pub(super) mod grab;
+#[path = "touch_pose.rs"]
+mod touch_pose;
 #[path = "act.rs"]
 pub(super) mod act;
 #[path = "task_anim.rs"]
@@ -128,6 +132,33 @@ pub(super) struct RoomMotion {
     pub pivot: Option<(f32,f32)>,
 }
 
+pub(super) const BONE_ALIASES:&[(&str,&[&str])]=&[
+    ("hips", &["hips", "def-spine", "mixamorig:hips", "j_bip_c_hips", "pelvis", "センター", "下半身"]),
+    ("spine", &["spine", "def-spine.001", "mixamorig:spine", "j_bip_c_spine", "上半身"]),
+    ("chest", &["chest", "def-spine.002", "mixamorig:spine1", "j_bip_c_chest", "上半身2"]),
+    ("upperChest", &["upperchest", "def-spine.003", "mixamorig:spine2", "j_bip_c_upperchest"]),
+    ("neck", &["neck", "def-spine.004", "mixamorig:neck", "j_bip_c_neck", "首"]),
+    ("head", &["head", "def-spine.006", "mixamorig:head", "j_bip_c_head", "頭"]),
+    ("leftEye", &["lefteye", "eye.l", "j_adj_l_faceeye", "左目"]),
+    ("rightEye", &["righteye", "eye.r", "j_adj_r_faceeye", "右目"]),
+    ("leftShoulder", &["leftshoulder", "def-shoulder.l", "mixamorig:leftshoulder", "j_bip_l_shoulder", "左肩"]),
+    ("rightShoulder", &["rightshoulder", "def-shoulder.r", "mixamorig:rightshoulder", "j_bip_r_shoulder", "右肩"]),
+    ("leftUpperArm", &["leftupperarm", "def-upper_arm.l", "mixamorig:leftarm", "j_bip_l_upperarm", "左腕"]),
+    ("rightUpperArm", &["rightupperarm", "def-upper_arm.r", "mixamorig:rightarm", "j_bip_r_upperarm", "右腕"]),
+    ("leftLowerArm", &["leftlowerarm", "def-forearm.l", "mixamorig:leftforearm", "j_bip_l_lowerarm", "左ひじ"]),
+    ("rightLowerArm", &["rightlowerarm", "def-forearm.r", "mixamorig:rightforearm", "j_bip_r_lowerarm", "右ひじ"]),
+    ("leftHand", &["lefthand", "def-hand.l", "mixamorig:lefthand", "j_bip_l_hand", "左手首"]),
+    ("rightHand", &["righthand", "def-hand.r", "mixamorig:righthand", "j_bip_r_hand", "右手首"]),
+    ("leftUpperLeg", &["leftupperleg", "def-thigh.l", "mixamorig:leftupleg", "j_bip_l_upperleg", "左足"]),
+    ("rightUpperLeg", &["rightupperleg", "def-thigh.r", "mixamorig:rightupleg", "j_bip_r_upperleg", "右足"]),
+    ("leftLowerLeg", &["leftlowerleg", "def-shin.l", "mixamorig:leftleg", "j_bip_l_lowerleg", "左ひざ"]),
+    ("rightLowerLeg", &["rightlowerleg", "def-shin.r", "mixamorig:rightleg", "j_bip_r_lowerleg", "右ひざ"]),
+    ("leftFoot", &["leftfoot", "def-foot.l", "mixamorig:leftfoot", "j_bip_l_foot", "左足首"]),
+    ("rightFoot", &["rightfoot", "def-foot.r", "mixamorig:rightfoot", "j_bip_r_foot", "右足首"]),
+    ("leftToes", &["lefttoes", "def-toe.l", "mixamorig:lefttoebase", "j_bip_l_toebase", "左つま先"]),
+    ("rightToes", &["righttoes", "def-toe.r", "mixamorig:righttoebase", "j_bip_r_toebase", "右つま先"]),
+];
+
 pub struct Rig {
     pub(super) fragments:Option<Arc<super::surface_gl::Assets>>,
     pub(super) live_pose:Option<Arc<crate::openani::Pose>>,
@@ -174,6 +205,8 @@ pub struct Rig {
     textures: Vec<Texture>,
     pub clips: Vec<Clip>,
     bones: std::collections::HashMap<String, usize>,
+    #[cfg(feature="packages")]
+    motion_paths:std::collections::HashMap<u32,usize>,
     hit_nodes: Vec<Option<Target>>,
     center: Vec3,
     rest_hips: Vec3,
@@ -2771,37 +2804,11 @@ impl Rig {
         }
         // Name-based humanoid fallback for plain GLBs without VRM or extras.openanimates.humanoid.
         if bones.is_empty() {
-            let canonical = [
-                ("hips", &["hips", "def-spine", "mixamorig:hips", "j_bip_c_hips", "pelvis", "センター", "下半身"][..]),
-                ("spine", &["spine", "def-spine.001", "mixamorig:spine", "j_bip_c_spine", "上半身"]),
-                ("chest", &["chest", "def-spine.002", "mixamorig:spine1", "j_bip_c_chest", "上半身2"]),
-                ("upperChest", &["upperchest", "def-spine.003", "mixamorig:spine2", "j_bip_c_upperchest"]),
-                ("neck", &["neck", "def-spine.004", "mixamorig:neck", "j_bip_c_neck", "首"]),
-                ("head", &["head", "def-spine.006", "mixamorig:head", "j_bip_c_head", "頭"]),
-                ("leftEye", &["lefteye", "eye.l", "j_adj_l_faceeye", "左目"]),
-                ("rightEye", &["righteye", "eye.r", "j_adj_r_faceeye", "右目"]),
-                ("leftShoulder", &["leftshoulder", "def-shoulder.l", "mixamorig:leftshoulder", "j_bip_l_shoulder", "左肩"]),
-                ("rightShoulder", &["rightshoulder", "def-shoulder.r", "mixamorig:rightshoulder", "j_bip_r_shoulder", "右肩"]),
-                ("leftUpperArm", &["leftupperarm", "def-upper_arm.l", "mixamorig:leftarm", "j_bip_l_upperarm", "左腕"]),
-                ("rightUpperArm", &["rightupperarm", "def-upper_arm.r", "mixamorig:rightarm", "j_bip_r_upperarm", "右腕"]),
-                ("leftLowerArm", &["leftlowerarm", "def-forearm.l", "mixamorig:leftforearm", "j_bip_l_lowerarm", "左ひじ"]),
-                ("rightLowerArm", &["rightlowerarm", "def-forearm.r", "mixamorig:rightforearm", "j_bip_r_lowerarm", "右ひじ"]),
-                ("leftHand", &["lefthand", "def-hand.l", "mixamorig:lefthand", "j_bip_l_hand", "左手首"]),
-                ("rightHand", &["righthand", "def-hand.r", "mixamorig:righthand", "j_bip_r_hand", "右手首"]),
-                ("leftUpperLeg", &["leftupperleg", "def-thigh.l", "mixamorig:leftupleg", "j_bip_l_upperleg", "左足"]),
-                ("rightUpperLeg", &["rightupperleg", "def-thigh.r", "mixamorig:rightupleg", "j_bip_r_upperleg", "右足"]),
-                ("leftLowerLeg", &["leftlowerleg", "def-shin.l", "mixamorig:leftleg", "j_bip_l_lowerleg", "左ひざ"]),
-                ("rightLowerLeg", &["rightlowerleg", "def-shin.r", "mixamorig:rightleg", "j_bip_r_lowerleg", "右ひざ"]),
-                ("leftFoot", &["leftfoot", "def-foot.l", "mixamorig:leftfoot", "j_bip_l_foot", "左足首"]),
-                ("rightFoot", &["rightfoot", "def-foot.r", "mixamorig:rightfoot", "j_bip_r_foot", "右足首"]),
-                ("leftToes", &["lefttoes", "def-toe.l", "mixamorig:lefttoebase", "j_bip_l_toebase", "左つま先"]),
-                ("rightToes", &["righttoes", "def-toe.r", "mixamorig:righttoebase", "j_bip_r_toebase", "右つま先"]),
-            ];
             let by_low: std::collections::HashMap<String, usize> = doc
                 .nodes()
                 .filter_map(|n| Some((n.name()?.to_ascii_lowercase(), n.index())))
                 .collect();
-            for (canon, aliases) in canonical {
+            for &(canon, aliases) in BONE_ALIASES {
                 for &alias in aliases {
                     if let Some(&idx) = by_low.get(alias) {
                         bones.insert(canon.to_owned(), idx);
@@ -3053,6 +3060,31 @@ impl Rig {
             });
         }
         let node_names: Vec<_> = doc.nodes().map(|n| n.name().unwrap_or("")).collect();
+        #[cfg(feature="packages")]
+        let motion_paths={
+            // Unity bindings are relative to the Animator. Index unambiguous
+            // suffixes as well as the full path, suppressing collisions.
+            let mut paths=std::collections::HashMap::new();
+            let mut budget=8*1024*1024;
+            for (i,&leaf) in node_names.iter().enumerate() {
+                if leaf.is_empty() || leaf.len()>512 {continue;}
+                let mut key=leaf.to_owned();
+                let mut parent=parents[i];
+                for _ in 0..64 {
+                    if key.len()>1024 || key.len()>budget {break;}
+                    budget-=key.len();
+                    paths.entry(super::dance::path_hash(&key))
+                        .and_modify(|v|if *v!=i {*v=usize::MAX}).or_insert(i);
+                    let Some(p)=parent else {break;};
+                    if node_names[p].len()>512 {break;}
+                    if !node_names[p].is_empty() {key=format!("{}/{}",node_names[p],key);}
+                    parent=parents[p];
+                }
+                if budget==0 {break;}
+            }
+            paths.retain(|_,i|*i!=usize::MAX);
+            paths
+        };
         let mut torso = std::collections::HashSet::new();
         if let Some(&hips) = bones.get("hips") {
             let mut spine = bones.get("upperChest").or_else(|| bones.get("chest")).or_else(|| bones.get("spine")).copied();
@@ -3204,6 +3236,8 @@ impl Rig {
             textures,
             clips,
             bones,
+            #[cfg(feature="packages")]
+            motion_paths,
             hit_nodes,
             center: Vec3::ZERO,
             rest_hips: Vec3::ZERO,
@@ -5141,6 +5175,41 @@ impl Rig {
         let rest = nodes.map(|node| node.map(|i| neutral[i].w_axis.truncate() * Vec3::new(-1., 1., 1.)));
         Some((Solver::new(rest, ground)?, nodes))
     }
+    pub(super) fn supports_humanoid(&self)->bool {self.humanoid.is_some()}
+
+    pub(super) fn motion_node(&self,key:&str)->Option<usize> {
+        #[cfg(feature="packages")]
+        if let Some(hash)=key.strip_prefix('@') {
+            return self.motion_paths.get(&hash.parse::<u32>().ok()?).copied();
+        }
+        self.bones.get(key).copied()
+    }
+
+    fn turn_root(&self,local:&mut [Trs],hips:usize,turn:Quat) {
+        if turn==Quat::IDENTITY {return;}
+        let parent=self.rest_rotations[hips]*self.rest[hips].r.inverse();
+        local[hips].r=(parent.inverse()*turn*parent*local[hips].r).normalize();
+    }
+
+    fn translation_layer(&self,local:&mut [Trs],neutral:&[Mat4],
+                         offsets:&std::collections::BTreeMap<String,[Vec3;2]>) {
+        let height=(self.middle().y-self.ground_y).abs().max(0.001);
+        for (bone,[joint,root]) in offsets {
+            let Some(i)=self.motion_node(bone) else {continue;};
+            let offset=if self.bones.get("hips")==Some(&i) {root} else {joint};
+            let parent=self.parents[i].map_or(self.basis,|p|neutral[p]);
+            let delta=parent.inverse().transform_vector3(*offset*height);
+            if !delta.is_finite() {continue;}
+            let before=local[i].t;
+            let next=before+delta;
+            // Preserve a physical limb's lengths. Helpers and slide joints
+            // still retain their authored local translation.
+            let limb=["leftLowerArm","rightLowerArm","leftHand","rightHand","leftLowerLeg",
+                "rightLowerLeg","leftFoot","rightFoot"].iter().any(|k|self.bones.get(*k)==Some(&i));
+            local[i].t=if limb {next.try_normalize().map_or(before,|v|v*before.length())} else {next};
+        }
+    }
+
     fn world_into(&self, local: &[Trs], world: &mut Vec<Mat4>) {
         world.resize(local.len(), Mat4::IDENTITY);
         for &n in &self.order {
@@ -5163,7 +5232,8 @@ impl Rig {
     fn back_pose(&self, local: &mut [Trs], world: &mut Vec<Mat4>, state: &Companion, turn: &back_turn::Frame) {
         let blend = state.back_stance();
         let recoil = state.back_recoil();
-        if blend <= 0. && recoil<=0. && !turn.active() && turn.attention == 0. {
+        let sway=state.back_sway;
+        if blend <= 0. && recoil<=0. && sway==0. && !turn.active() && turn.attention == 0. {
             return;
         }
         let (Some(body), Some(&hips)) = (self.body(world), self.bones.get("hips")) else {
@@ -5182,31 +5252,39 @@ impl Rig {
         let toe_rotations = toe_nodes.map(|node| node.map(|n| hands::rotation(world[n])));
         let marks = turn.marks(self.unscaled(self.turn_pivot(state)), toes);
         let targets = [0, 1].map(|i| turn.foot(i, body, feet[i].w_axis.truncate(), toes[i], marks[i]));
-        let mut shift = body.shift(blend, recoil) + turn.shift(body, toes, marks);
-        if turn.active() {
+        let (away,twist,dip)=match state.back_variant {
+            1=>(0.018,0.27,0.008),
+            2=>(0.052,0.13,0.037),
+            _=>(0.033,0.19,0.019),
+        };
+        let impulse=state.back_side*recoil;
+        let mut shift = body.shift(blend, recoil) + turn.shift(body, toes, marks)
+            +body.length*(body.side*(0.024*sway-away*impulse)-body.up*(dip*recoil+0.006*sway.abs()));
+        if turn.active() || recoil>0. || sway!=0. {
             // Sink only as far as the longer reach requires, so IK can keep the toe planted.
             for (i, leg) in legs.iter().enumerate() {
                 let [hip, knee, ankle] = leg.map(|j| world[j].w_axis.truncate());
                 let reach = 0.998 * (hip.distance(knee) + knee.distance(ankle));
                 let d = hip + shift - targets[i].0;
                 let height = (reach * reach - d.x * d.x - d.z * d.z).max(0.).sqrt();
-                shift.y -= (d.y - height).max(0.) * turn.plant;
+                shift.y -= (d.y - height).max(0.) * turn.plant.max(recoil).max(sway.abs());
             }
         }
         let parent = self.parents[hips].map_or(self.basis, |n| world[n]);
         local[hips].t += parent.inverse().transform_vector3(shift);
         self.world_into(local, world);
         turn.upper_body(self, local, world, body);
-        if blend <= 0. && recoil<=0. && !turn.active() {
+        if blend <= 0. && recoil<=0. && sway==0. && !turn.active() {
             return;
         }
-        for (bone, pitch) in [
-            ("hips", 0.061 * blend + 0.059 * recoil),
-            ("spine", 0.045 * blend - 0.047 * recoil),
-            ("neck", -0.045 * blend - 0.056 * recoil),
+        for (bone, pitch,yaw,roll) in [
+            ("hips", 0.061 * blend + 0.059 * recoil, -0.08*impulse, 0.066*impulse-0.037*sway),
+            ("spine", 0.045 * blend - 0.047 * recoil, twist*impulse+0.065*sway, -0.087*impulse),
+            ("neck", -0.045 * blend - 0.056 * recoil, 0.13*impulse+0.081*sway, 0.075*impulse+0.038*sway),
         ] {
-            if let Some(&i) = self.bones.get(bone).filter(|_| pitch != 0.) {
-                hands::world_delta(self, local, world, i, body.pitch(pitch));
+            if let Some(&i) = self.bones.get(bone).filter(|_| pitch!=0. || yaw!=0. || roll!=0.) {
+                let delta=Quat::from_axis_angle(body.up,yaw)*Quat::from_axis_angle(body.front,roll)*body.pitch(pitch);
+                hands::world_delta(self, local, world, i, delta);
                 self.world_into(local, world);
             }
         }
@@ -5232,7 +5310,7 @@ impl Rig {
             let ankle = chain[2];
             let delta = foot_rotation * hands::rotation(planted) * hands::rotation(world[ankle]).inverse();
             hands::world_delta(self, local, world, ankle, delta);
-            let weight = turn.plant.max(blend).max((recoil*5.).min(1.));
+            let weight = turn.plant.max(blend).max((recoil*5.).min(1.)).max((sway.abs()*8.).min(1.));
             if weight < 1. {
                 for (i, start) in chain.into_iter().zip(rest) {
                     local[i].r = start.slerp(local[i].r, weight).normalize();
@@ -5620,6 +5698,8 @@ impl Rig {
         mut skirt: Option<&mut super::skirt::Simulation>,
         mut grab: Option<&mut grab::Grab>,
     ) -> Model {
+        // Also reject residual release targets and direct motion requests that bypass picking.
+        let reach = reach.filter(|(target, _)| !target.is_limb() || !state.on_ledge());
         let mut local = self.rest.clone();
         let mut weights = self.weights.clone();
         for slider in &self.body_sliders {
@@ -5666,7 +5746,7 @@ impl Rig {
         if let Some(sample) = motion {
             let neutral = self.world(&self.rest);
             for (name, &delta) in &sample.rotations {
-                if let Some(&i) = self.bones.get(name) {
+                if let Some(i) = self.motion_node(name) {
                     let basis = self.rest_rotations[i];
                     local[i].r = (self.rest[i].r * basis.inverse() * delta * basis).normalize();
                 }
@@ -5681,15 +5761,11 @@ impl Rig {
                     }
                 }
                 if let Some(hips) = nodes[0] {
-                    // Where she stands, with the steps of the dance around that spot.
-                    // `pose.hips.y` is already solved against `self.ground_y`; keep only a
-                    // continuous upward floor-guard so shoes never sink below `self.ground_y`
-                    // without any step-function snapping.
                     let stood = neutral[hips].w_axis.truncate();
-                    let moved = pose.hips - start.hips;
-                    // Anchor vertical dance motion to the model's actual grounded rest hip height
-                    // so models with different leg lengths or heels stay planted on `self.ground_y`
-                    // instead of floating above their floor shadow while preserving real jumps.
+                    // The solver already measures Y from the target floor. Only the
+                    // horizontal origin follows frame zero, which can be a crouch.
+                    let origin = Vec3::new(start.hips.x, stood.y, start.hips.z);
+                    let moved = sample.root_motion.filter(pose.hips - origin);
                     let mut place = Vec3::new(stood.x - moved.x, stood.y + moved.y, stood.z + moved.z);
                     let parent_inv = self.parents[hips].map_or(self.basis, |i| neutral[i]).inverse();
                     local[hips].t = parent_inv.transform_point3(place);
@@ -5704,14 +5780,19 @@ impl Rig {
                         .fold(f32::INFINITY, f32::min);
                     let hip_h = (stood.y - self.ground_y).max(1e-3);
                     if min_sole.is_finite() {
-                        if min_sole < self.ground_y {
-                            place.y += self.ground_y - min_sole;
-                            local[hips].t = parent_inv.transform_point3(place);
-                        } else if moved.y < 0.06 * hip_h && (min_sole - self.ground_y) < 0.16 * hip_h {
-                            // Grounded step: keep the lowest sole seated on the floor plane.
-                            place.y -= min_sole - self.ground_y;
-                            local[hips].t = parent_inv.transform_point3(place);
-                        }
+                        let gap = min_sole - self.ground_y;
+                        let lift = if sample.root_motion == super::dance::RootMotion::Locked {
+                            gap.max(0.)
+                        } else if let Some(clearance) = now.clearance {
+                            // Source feet tell us when to leave the floor. The
+                            // target skeleton determines where its shoes are.
+                            (clearance * hip_h).min(gap.max(0.))
+                        } else {
+                            let t = ((gap / hip_h - 0.035) / 0.10).clamp(0., 1.);
+                            gap * t * t * (3. - 2. * t)
+                        };
+                        place.y += lift - gap;
+                        local[hips].t = parent_inv.transform_point3(place);
                     }
                 }
                 // Small authored turns of the neck and the head stay; excessive ones ease off:
@@ -5740,6 +5821,7 @@ impl Rig {
                 }
             }
             if let Some(&hips) = self.bones.get("hips") {
+                self.turn_root(&mut local,hips,sample.root_turn);
                 let feet = ["leftFoot", "rightFoot"]
                     .into_iter()
                     .filter_map(|k| self.bones.get(k).map(|&i| neutral[i].w_axis.y))
@@ -5754,6 +5836,7 @@ impl Rig {
                     .inverse()
                     .transform_vector3(sample.hips * h);
             }
+            self.translation_layer(&mut local,&neutral,&sample.translations);
             let mut channels: std::collections::HashMap<String, f32> = sample.expressions.iter()
                 .map(|(name, &value)| (name.clone(), value)).collect();
             for (name, value) in [("lookLeft", sample.look.x), ("lookRight", -sample.look.x),
@@ -5791,6 +5874,9 @@ impl Rig {
                 && self.act.is_none()
                 && self.knock_time.is_none()
         });
+        let ledge_motion = state.ledge_seat_blend > 0.
+            && motion.is_none() && clip.is_none() && self.act.is_none()
+            && self.knock_time.is_none() && state.activity() != Activity::Dance;
         let live_mix = if live.is_some() {
             let t = self.live_blend.clamp(0., 1.);
             t * t * (3. - 2. * t)
@@ -5821,7 +5907,9 @@ impl Rig {
         let garment = ((self.bound && (self.standing || live.is_some()) || room_live)
             && motion.is_none() && clip.is_none())
             .then(|| self.garment(state));
-        let body_mix = live_mix * (1. - turn.turning);
+        // Fade standing weight shifts out of the support pose while keeping the live face.
+        let body_mix = live_mix * (1. - turn.turning)
+            * if ledge_motion { 1. - state.ledge_seat_blend } else { 1. };
         if let Some(bands) = garment.as_ref().filter(|_| self.bound && self.standing) {
             let stand_live = live.filter(|_| body_mix >= 0.999 && warmup_active.is_none());
             self.stand_arms(&mut local, &mut world, bands, stand_live);
@@ -5923,6 +6011,13 @@ impl Rig {
                 }
             }
         }
+        let touch = if motion.is_none() && clip.is_none() && self.act.is_none()
+            && self.knock_time.is_none() && warmup_active.is_none()
+            && state.activity() == Activity::Idle && state.avatar_swap_time.is_none()
+            && state.effect().is_none() && !turn.active()
+        {
+            grab.as_deref_mut().map(|g| g.response(state))
+        } else { None };
         let mut speech_mouth_open = 0f32;
         if motion.is_none() {
             if clip.is_none() && !live_mouth && self.speech != super::SpeechPose::default() {
@@ -5985,7 +6080,16 @@ impl Rig {
             }
             if let Some(&n) = self.bones.get("head") {
                 let tilt = match state.reaction() {
-                    Reaction::Puzzled => 0.16,
+                    Reaction::Puzzled if touch.as_ref().is_some_and(|r| r.held_side != 0.)
+                        || (state.contact.is_none() && grab.as_deref().is_some_and(|g| g.active())) => 0.,
+                    Reaction::Puzzled => {
+                        let side = match state.contact.as_ref().map(|c| c.target) {
+                            Some(Target::LeftHand | Target::LeftFoot) => -1.,
+                            _ => 1.,
+                        };
+                        let t = (state.reaction_age_ms() as f32 / 330.).min(1.);
+                        side * 0.16 * t * t * (3. - 2. * t)
+                    }
                     Reaction::Embarrassed => -0.095 * state.back_recoil(),
                     _ => 0.,
                 };
@@ -5994,7 +6098,15 @@ impl Rig {
                     hands::world_delta(self, &mut local, &world, n, Quat::from_axis_angle(front, tilt));
                 }
             }
-            if state.affection > 0. {
+            if let Some(response) = &touch {
+                for (key, v) in [("blink", response.blink), ("browInnerUp", response.brow)] {
+                    if v > 0.001 {
+                        let channel = vrm_channels.entry(key.to_owned()).or_default();
+                        *channel = (*channel).max(v);
+                    }
+                }
+                response.apply(self, &mut local, &mut world);
+            } else if state.affection > 0. {
                 for (name, share) in [("spine", 0.28), ("chest", 0.26), ("neck", 0.26), ("head", 0.20)] {
                     if let Some(&bone) = self.bones.get(name) {
                         let amount = state.affection * share * std::f32::consts::PI / 180.;
@@ -6385,6 +6497,11 @@ impl Rig {
                 }
             }
         }
+        if let Some(sample) = motion {
+            self.clip_ground(&mut local, &mut world, sample.foot_ik);
+        } else if ledge_motion {
+            self.sit_on_ledge(&mut local, &mut world, state, reach.map(|(target, _)| target));
+        }
         let used_grab = grab.is_some();
         if let Some(grab) = grab.as_deref_mut() {
             let pointer = if motion.is_none() {
@@ -6459,8 +6576,10 @@ impl Rig {
                         let pitch = dy.atan2(dx.hypot(dz).max(0.25)).clamp(-0.70, 0.50) * w;
                         (yaw, pitch)
                     });
-                let total_yaw = (limb_yaw + look_yaw + 0.19 * state.back_recoil()).clamp(-1.0, 1.0);
-                let total_pitch = (limb_pitch + look_pitch - 0.27 * state.back_recoil()).clamp(-1.0, 0.65);
+                let incoming = grab.as_deref().map_or(1., |g| g.gaze_mix(state.now()));
+                let total_yaw = (limb_yaw + look_yaw + 0.29 * state.back_side * state.back_recoil()
+                    +0.15*state.back_sway).clamp(-1.0, 1.0) * incoming;
+                let total_pitch = (limb_pitch + look_pitch - 0.27 * state.back_recoil()).clamp(-1.0, 0.65) * incoming;
                 reported_gaze = Vec3::new(
                     (total_yaw / 0.95).clamp(-1., 1.),
                     (total_pitch / 0.95).clamp(-1., 1.),
@@ -6649,7 +6768,7 @@ impl Rig {
         model.hair_dye_from = dye_rgb(from_c);
         model.hair_dye = dye_rgb(to_c);
         model.hair_dye_mix = dye_mix;
-        model.hide_shadow = self.hide_shadow;
+        model.hide_shadow = self.hide_shadow || ledge_motion;
         model.ground = self.bones.get("hips").map(|_| {
             (
                 (self.middle() - self.center) * self.scale,
@@ -6659,6 +6778,7 @@ impl Rig {
         model.single_page = self.single_page;
         for (name, target) in [
             ("head", Target::Head),
+            ("hips", Target::Backside),
             ("leftHand", Target::LeftHand),
             ("rightHand", Target::RightHand),
             ("leftFoot", Target::LeftFoot),
@@ -6719,6 +6839,9 @@ impl Rig {
         let mut groups: Vec<Option<(Vec<Vec3>, Vec<Option<Target>>, Option<u32>)>> =
             (0..group_count).map(|_| None).collect();
         let anatomy = self.body(&world);
+        let pelvis = anatomy.filter(|_| ledge_motion && state.ledge_seat_blend > 0.5)
+            .map(|body| (self.scaled(body.center), body.length * self.scale, body.front));
+        let lying = state.ledge_style.is_some_and(super::LedgeStyle::lying);
         let chest = self.bones.get("upperChest").or_else(|| self.bones.get("chest"))
             .map(|&n| world[n].w_axis.truncate());
         let permits_breast = state.permits_target(Target::Breast { left: true });
@@ -6752,8 +6875,8 @@ impl Rig {
             let half_d = (0.48 * span).max(0.75 * shoulder_half);
             Some((hips_p, bottom_y, neck_y, span, half_w, half_d))
         });
-        let seat = self.room_pose.map_or(state.pose == crate::Pose::Back
-            && state.turn_fraction() > 0.75, |p| p.rear && p.carry.is_none())
+        let seat = self.room_pose.map_or(state.ledge_seat_blend > 0.55 && state.torso_hold < 0.25
+            || state.pose == crate::Pose::Back && state.turn_fraction() > 0.75, |p| p.rear && p.carry.is_none())
             && motion.is_none()
             && clip.is_none()
             && state.activity() != Activity::Dance;
@@ -6765,9 +6888,10 @@ impl Rig {
             capacity += part.indices.len() / 3;
         }
         model.faces.reserve(capacity);
+        model.head_axes = self.bones.get("head").map(|&id|
+            (hands::rotation(world[id]) * self.rest_rotations[id].inverse()).normalize());
         if self.fragments.is_some(){
             model.fragment_faces.reserve(capacity);
-            model.head_axes=self.bones.get("head").map(|&id|world[id].to_scale_rotation_translation().1*self.rest_rotations[id].inverse());
         }
         let has_lighting = self.parts.iter().any(|p| !p.lighting.is_empty());
         if has_lighting {
@@ -7229,6 +7353,7 @@ impl Rig {
                     .fragments
                     .as_ref()
                     .is_some_and(|assets| assets.skin_bias(part_index));
+            let support = pelvis.filter(|_| part_skin_bias || matches!(part.tags.role, Role::Plain | Role::Garment));
             for (fi, t) in part.indices.chunks_exact(3).enumerate() {
                 let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
                 let target = if targets[a] == targets[b] || targets[a] == targets[c] {
@@ -7359,6 +7484,18 @@ impl Rig {
                                 blend: split.then_some(bary),
                             }
                         }));
+                    }
+                    if let Some((center, length, front)) = support {
+                        // Hanging shins, hems and hair must never define the seat height.
+                        for p in vertices {
+                            if p.y >= model.ledge_support.map_or(center.y, |low| low.y) { continue; }
+                            let d = p - center;
+                            if d.length_squared() <= (0.29 * length).powi(2)
+                                && (lying || d.dot(front) <= 0.08 * length)
+                            {
+                                model.ledge_support = Some(p);
+                            }
+                        }
                     }
                     let cloth_below_waist = cloth.filter(|t| {
                         if !matches!(t, Target::Hem(_)) {
@@ -7835,6 +7972,172 @@ mod tests {
     fn vec(v: &Value) -> Vec3 {
         Vec3::from_array(serde_json::from_value(v.clone()).unwrap())
     }
+    fn check_ledge_rigs(check: impl Fn(&Rig)) {
+        check(&articulated());
+        if let Some(path) = std::env::var_os("OPENANIMATES_TEST_SEAT_MODEL") {
+            let path = std::path::PathBuf::from(path);
+            let rig = Rig::decode(&read(&path, LIMIT).unwrap(), path.parent().unwrap()).unwrap();
+            check(&rig);
+        }
+    }
+
+    #[test]
+    fn procedural_ledge_seat_bends_and_releases_the_humanoid() {
+        check_ledge_rigs(|rig| {
+            let mut state = Companion::default();
+            let rest = metrics(rig, &state, None, None);
+            let bone = |pose: &Value, name| vec(&pose["bones"][name]["position"]);
+            let hips = bone(&rest, "hips");
+
+            state.ledge_seated = true;
+            state.advance(155);
+            let preparing = metrics(rig, &state, None, None);
+            assert!(bone(&preparing, "hips").y > hips.y);
+            state.advance(605);
+            let seated = metrics(rig, &state, None, None);
+            for [thigh, knee, ankle, wrist] in [
+                ["leftUpperLeg", "leftLowerLeg", "leftFoot", "leftHand"],
+                ["rightUpperLeg", "rightLowerLeg", "rightFoot", "rightHand"],
+            ] {
+                let thigh_length = bone(&rest, thigh).distance(bone(&rest, knee));
+                let shin_length = bone(&rest, knee).distance(bone(&rest, ankle));
+                let thigh_delta = bone(&seated, knee) - bone(&seated, thigh);
+                let shin_delta = bone(&seated, ankle) - bone(&seated, knee);
+                assert!(thigh_delta.y > -0.50 * thigh_length, "{thigh} should rise towards horizontal: {thigh_delta:?}");
+                assert!(shin_delta.y < -0.70 * shin_length, "{knee} should let the shin hang: {shin_delta:?}");
+                assert!((thigh_delta.length() - thigh_length).abs() < 1e-4);
+                assert!((shin_delta.length() - shin_length).abs() < 1e-4);
+                assert!(bone(&seated, wrist).distance(bone(&seated, knee)) < 0.82 * thigh_length);
+            }
+
+            state.ledge_seated = false;
+            state.advance(240);
+            let lifting = metrics(rig, &state, None, None);
+            let ankle = "leftFoot";
+            assert!(bone(&lifting, ankle).distance(bone(&seated, ankle)) > 0.01);
+            assert!(bone(&lifting, ankle).distance(bone(&rest, ankle)) > 0.01);
+            state.advance(240);
+            let lifted = metrics(rig, &state, None, None);
+            assert!(bone(&lifted, ankle).distance(bone(&rest, ankle)) < 1e-5);
+
+            state.press(Target::Torso).unwrap();
+            state.advance(350);
+            state.release().unwrap();
+            state.ledge_seated = true;
+            state.advance(155);
+            let from_carry = metrics(rig, &state, None, None);
+            assert!(bone(&from_carry, "leftFoot").y > bone(&rest, "leftFoot").y + 0.01);
+        });
+    }
+
+    #[test]
+    fn procedural_ledge_forearms_clear_the_face() {
+        use crate::ui::ledge::{LedgePose::*, LedgeStyle};
+        check_ledge_rigs(|rig| {
+            let body = rig.body(&rig.world(&rig.rest)).unwrap();
+            let length = body.length * rig.scale;
+            for pose in [Prone, Side] {
+                for mirrored in [false, true] {
+                    let mut state = Companion::default();
+                    state.advance(7500);
+                    state.ledge_style = Some(LedgeStyle { pose, mirrored, started_at: state.now() });
+                    state.ledge_seated = true;
+                    for dt in [1200, 1000, 1000, 1000] {
+                        state.advance(dt);
+                        let frame = metrics(rig, &state, None, None);
+                        let head = vec(&frame["bones"]["head"]["position"]);
+                        for side in ["left", "right"] {
+                            if pose == Side && (side == "right") != mirrored { continue; }
+                            let hand = &frame["hands"][side];
+                            let wrist = vec(&hand["wrist"]);
+                            let palm = vec(&hand["palm_normal"]);
+                            let fingers = hand["digits"].as_object().unwrap().values().flat_map(|d| {
+                                d["joints"].as_array().unwrap().iter().map(vec).chain([vec(&d["tip"])])
+                            });
+                            if pose == Prone {
+                                assert!(palm.y < -0.75);
+                                assert!((wrist.y - rig.scaled(rig.ledge_anchor()).y).abs() < 0.07 * length);
+                                assert!(std::iter::once(wrist).chain(fingers).all(|p| p.y < head.y - 0.12 * length));
+                            } else {
+                                // The wrist can come forward under the jaw. Fingers at cheek
+                                // height must stay behind the face as the palm supports the head.
+                                assert!(wrist.y < head.y - 0.07 * length && palm.y > 0.4,
+                                    "{side} wrist {wrist:?}, head {head:?}, palm {palm:?}");
+                                for p in fingers {
+                                    assert!(p.y < head.y - 0.07 * length || (p - head).dot(body.front) < 0.02 * length,
+                                        "{side} finger {p:?}, head {head:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn procedural_ledge_idle_moves_free_hands_and_keeps_support() {
+        use crate::ui::ledge::{LedgePose::*, LedgeStyle};
+        check_ledge_rigs(|rig| {
+            let length = rig.body(&rig.world(&rig.rest)).unwrap().length * rig.scale;
+            let wrists = |state: &Companion| {
+                let frame = metrics(rig, state, None, None);
+                ["left", "right"].map(|side| {
+                    let wrist = vec(&frame["bones"][format!("{side}Hand")]["position"]);
+                    if state.ledge_style.is_some_and(|s| s.pose == Brace && s.mirrored == (side == "left")) {
+                        let hip = vec(&frame["bones"][format!("{side}UpperLeg")]["position"]);
+                        let knee = vec(&frame["bones"][format!("{side}LowerLeg")]["position"]);
+                        assert!(wrist.distance(hip.lerp(knee, 0.4)) < length * 0.22, "{side} hand left the thigh");
+                    }
+                    if let Some(hand) = frame["hands"].get(side) {
+                        let elbow = vec(&frame["bones"][format!("{side}LowerArm")]["position"]);
+                        let flex = (wrist - elbow).angle_between(vec(&hand["finger_direction"]));
+                        assert!(flex < 1.50, "{side} wrist bent by {} degrees", flex.to_degrees());
+                    }
+                    wrist / length
+                })
+            };
+            for pose in [Dangle, CrossAnkles, Brace, Tuck] {
+                for mirrored in [false, true] {
+                    let mut state = Companion::default();
+                    state.advance(7_500);
+                    state.ledge_style = Some(LedgeStyle { pose, mirrored, started_at: state.now() });
+                    state.ledge_seated = true;
+                    state.advance(800);
+                    let rest = wrists(&state);
+                    let mut travel = [0_f32; 2];
+                    let mut held = rest;
+                    for _ in 0..4 {
+                        // Sample both the lap and the alternate supports through a full rest.
+                        for _ in 0..5 {
+                            state.advance(5_000);
+                            for (i, p) in wrists(&state).into_iter().enumerate() {
+                                assert!(held[i].distance(p) < 0.02, "{pose:?}, wrist {i} shifted too soon");
+                            }
+                        }
+                        for _ in 0..18 {
+                            state.advance(500);
+                            held = wrists(&state);
+                            for (i, p) in held.into_iter().enumerate() {
+                                assert!(p.is_finite());
+                                travel[i] = travel[i].max(rest[i].distance(p));
+                            }
+                        }
+                    }
+                    for (i, moved) in travel.into_iter().enumerate() {
+                        let ok = match pose {
+                            Brace if i == usize::from(mirrored) => moved < 0.02,
+                            // The free hand only shifts on the thigh, never sweeps up to the face.
+                            Brace => (0.02..0.10).contains(&moved),
+                            _ => moved > 0.07,
+                        };
+                        assert!(ok, "{pose:?}, mirror={mirrored}, wrist {i} moved {moved} leg lengths");
+                    }
+                }
+            }
+        });
+    }
+
     #[test]
     fn imported_hands_fold_at_each_joint_and_hold_both_hem_edges() {
         let rig = articulated();
@@ -8598,12 +8901,52 @@ mod tests {
     }
 
     #[test]
+    fn back_stance_step_width_moves_both_feet_symmetrically_without_drift() {
+        let rig = articulated();
+        let feet = |s: &Companion| {
+            [rig.frame(None, s, None), Model::mannequin(s, None)].map(|model| {
+                [Target::LeftFoot, Target::RightFoot].map(|t| model.anchor(t).unwrap())
+            })
+        };
+        let front = feet(&Companion::default());
+        for mirrored in [false, true] {
+            for step_width in [-1., 1.] {
+                let mut s = Companion::default();
+                s.turn_to(crate::Pose::Back);
+                s.turn_style = crate::TurnStyle {
+                    mirrored,
+                    step_width,
+                    torso_tilt: 0.,
+                };
+                s.advance(Companion::TURN_MS);
+                let back = feet(&s);
+                s.advance(400);
+                let settled = feet(&s);
+                for ((start, end), later) in front.into_iter().zip(back).zip(settled) {
+                    // Both fixtures have parallel feet with the same toe offset on each side.
+                    let side = (start[0] - start[1]).normalize();
+                    let left = end[0] - start[0];
+                    let right = end[1] - start[1];
+                    assert!(left.dot(side) * step_width > 0.);
+                    assert!(left.cross(side).length() < 1e-5);
+                    assert!((left + right).length() < 1e-5);
+                    for (planted, idle) in end.into_iter().zip(later) {
+                        assert!(planted.distance(idle) < 1e-5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn back_stance_plants_both_feet_and_preserves_clip_and_reach() {
         let rig = articulated();
         let mut s = Companion::default();
         let mut base = Value::Null;
         let front = rig.evaluate(None, &s, None, None, Some(&mut base));
         s.turn_to(crate::Pose::Back);
+        // Compare identical floor marks; step-width variation is tested separately.
+        s.turn_style = crate::TurnStyle::default();
         s.advance(Companion::TURN_MS);
         let mut back = Value::Null;
         let idle = rig.evaluate(None, &s, None, None, Some(&mut back));

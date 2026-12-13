@@ -111,7 +111,9 @@ fn resolver_process_contract() {
 fn model_and_harness_select_independently_in_cli() {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(env!("CARGO_BIN_EXE_openanimates"))
+    let cli = std::path::Path::new(env!("CARGO_BIN_EXE_openanimates"));
+    let mut child = Command::new(cli)
+        .env_remove("OPENANIMATES_PROFILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -120,21 +122,33 @@ fn model_and_harness_select_independently_in_cli() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"model first\nharness second\nmodel third\nquit\n")
+        .write_all(b"status\nmodel first\nharness second\nmodel third\nquit\n")
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<_> = text.lines().collect();
-    assert_eq!(lines.len(), 3);
-    let default_harness = if cfg!(feature = "chat") && !cfg!(target_os = "android") {
-        "dsh"
-    } else {
-        "http"
-    };
-    assert!(lines[0].ends_with(&format!("model=first harness={default_harness}")));
-    assert!(lines[1].ends_with("model=first harness=second"));
-    assert!(lines[2].ends_with("model=third harness=second"));
+    assert_eq!(lines.len(), 4);
+    let (_, initial_harness) = lines[0].rsplit_once(" harness=").unwrap();
+    // A profile beside the CLI can override the fresh-install default.
+    #[cfg(feature = "chat")]
+    if !cli.with_file_name("openanimates-profile.json").exists() {
+        let dsh = dsh::Settings {
+            runtime_dir: Some(cli.with_file_name("runtime")),
+            ..Default::default()
+        };
+        let expected = if !cfg!(target_os = "android") && dsh.selection().is_ok() {
+            "dsh"
+        } else {
+            "http"
+        };
+        assert_eq!(initial_harness, expected);
+    }
+    #[cfg(not(feature = "chat"))]
+    assert_eq!(initial_harness, "http");
+    assert!(lines[1].ends_with(&format!("model=first harness={initial_harness}")));
+    assert!(lines[2].ends_with("model=first harness=second"));
+    assert!(lines[3].ends_with("model=third harness=second"));
 }
 
 #[test]

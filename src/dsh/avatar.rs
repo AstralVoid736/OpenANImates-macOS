@@ -92,7 +92,7 @@ pub(crate) fn parse_gesture(raw: &str) -> Option<&'static str> {
 pub(crate) fn schemas() -> Value {
     let actions=["outfit","hair","pose","reaction","gesture", #[cfg(feature="desktop")] "serve"];
     json!({"tools":[
-        {"name":"avatar_state","description":"Read the active 3D companion character/model identity (name, aliases, loaded model/package, current outfit, hair, pose), available OpenANI-1 3D gestures, and on Desktop also window mode, zoom, current touch/contact target, reaction, recent touch events with allowed reactions, and scene.mug in game mode.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"avatar_state","description":"Read the active 3D companion character/model identity (name, aliases, loaded model/package, current outfit, hair, pose), available OpenANI-1 3D gestures, and on Desktop also window mode, zoom, current touch/contact target, reaction, recent touch events with allowed reactions, and scene.mug in game mode. For one toy hammer complaint, scene.hammer_series tracks hits, duration_ms and last_hit_age_ms under a single sequence, including repeats after the initial response.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"avatar_apply","description":"Set the outfit, hair color, base pose, perform a 3D body gesture via OpenANI-1 (action='gesture', value: heart, heart-cheek, heart-send, wave, wave-both, wave-high, wave-left, hem), or show an emotion/reaction (love, happy, hearts, wave, embarrassed, shy, angry, confused, frustrated, sad). Optional sequence links a reaction to a recent touch event; omit sequence to express an emotion or gesture freely in conversation. In game mode, use action='serve' and value='tea' or 'coffee' from scene.mug.available to start a refill. A successful order is pending until the companion reaches the cup. Use a stable request_id for retries.","inputSchema":{"type":"object","properties":{
             "action":{"type":"string","enum":actions},"value":{"type":"string","minLength":1,"maxLength":128},"request_id":{"type":"string","minLength":1,"maxLength":64},
             "sequence":{"type":"integer","minimum":1}},
@@ -168,7 +168,14 @@ impl Change {
 
 fn effects(event: &crate::Event) -> &'static [(&'static str, Reaction)] {
     let kind = event.kind.as_str();
-    if kind.starts_with("contact_begin ") {
+    if kind=="back_slap" {
+        &[("embarrassed",Reaction::Embarrassed),("confused",Reaction::Puzzled),("angry",Reaction::Irritated)]
+    } else if kind=="back_stroke" {
+        &[("love",Reaction::Happy),("embarrassed",Reaction::Embarrassed)]
+    } else if kind=="contact_begin Backside" || kind.starts_with("contact_end Backside") {
+        // Defer until the input resolves to one gesture and offer exactly one reaction.
+        &[]
+    } else if kind.starts_with("contact_begin ") {
         &[("embarrassed", Reaction::Embarrassed), ("confused", Reaction::Puzzled)]
     } else if kind.starts_with("contact_end ") && kind.ends_with("reaction=HeadTap") {
         &[("confused", Reaction::Puzzled), ("excitement", Reaction::Happy)]
@@ -203,14 +210,23 @@ fn view(s: &Companion, desktop: Option<&Value>) -> Value {
         value["scene"]["activity"] = json!(format!("{:?}", s.activity()));
         value["scene"]["reaction"] = json!(format!("{:?}", s.reaction()));
         value["scene"]["hammer"] = json!(s.hammer);
+        value["scene"]["hammer_series"] = s.recent_hammer().map_or(Value::Null, |series| json!({
+            "sequence": series.seq,
+            "hits": series.hits,
+            "duration_ms": series.last - series.first,
+            "last_hit_age_ms": s.now() - series.last,
+        }));
         value["scene"]["stockings_damaged"] = json!(s.stockings_damaged());
         value["scene"]["held_target"] = json!(s.contact.as_ref().map(|contact| format!("{:?}", contact.target)));
+        value["scene"]["back_gesture"]=json!(s.back_gesture());
+        value["scene"]["back_side"]=json!(s.back_contact_side());
         value["scene"]["last_reacted_sequence"] = json!(s.last_reacted_sequence);
         value["scene"]["sequence"] = json!(s.events().back().map_or(0, |event| event.seq));
         value["scene"]["counts"] = json!(s.gestures());
         value["interactions"] = json!(recent(s).map(|e| json!({
             "sequence": e.seq,
             "event": e.kind,
+            "side": e.side,
             "age_ms": s.now().saturating_sub(e.ms),
             "effects": effects(e).iter().filter(|_| e.seq > s.last_reacted_sequence)
                 .map(|(id, _)| *id).collect::<Vec<_>>()

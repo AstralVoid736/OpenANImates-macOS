@@ -18,6 +18,8 @@ pub struct Pose {
     /// The centre of mass, in units of its height in the T-pose.
     pub root: Vec3,
     pub turn: Quat,
+    /// Height of the lower foot above the clip's support plane, in body units.
+    pub clearance: Option<f32>,
 }
 impl Pose {
     pub fn lerp(&self, other: &Self, f: f32) -> Self {
@@ -25,7 +27,12 @@ impl Pose {
         for (a, b) in muscles.iter_mut().zip(other.muscles) {
             *a += (b - *a) * f;
         }
-        Self { muscles, root: self.root.lerp(other.root, f), turn: self.turn.slerp(other.turn, f).normalize() }
+        Self {
+            muscles,
+            root: self.root.lerp(other.root, f),
+            turn: self.turn.slerp(other.turn, f).normalize(),
+            clearance: self.clearance.zip(other.clearance).map(|(a, b)| a + (b - a) * f),
+        }
     }
 }
 
