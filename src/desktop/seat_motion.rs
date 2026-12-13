@@ -28,7 +28,7 @@ fn ease(phase: f32, start: f32, end: f32) -> f32 {
 impl Rig {
     pub(in crate::ui) fn ledge_anchor(&self) -> Vec3 {
         let hips = self.middle();
-        // The seat is under the pelvis joint. Keep that reference fixed as the body settles.
+        // Stable drag probe. The skinned pelvis supplies the final contact height.
         hips - Vec3::Y * (hips.y - self.ground_y).max(0.) * 0.12
     }
 
@@ -140,10 +140,7 @@ impl Rig {
         let contact = state.contact.as_ref().map(|value| value.target);
         let hands_busy = matches!(reach.or(contact), Some(Target::Hem(_)))
             || matches!(state.effect(), Some((Effect::Spray, _)));
-        for (index, sign, delay, foot, hand) in [
-            (0, 1., 0., Target::LeftFoot, Target::LeftHand),
-            (1, -1., 0.075, Target::RightFoot, Target::RightHand),
-        ] {
+        for (index, sign, delay) in [(0, 1., 0.), (1, -1., 0.075)] {
             let Some((leg, _)) = self.foot_chain(index) else {
                 continue;
             };
@@ -157,7 +154,7 @@ impl Rig {
             let stagger = sign * lead;
             // Pick up the legs while the carry pose is fading, before they can straighten.
             let legs = ease(phase, 0.015 + delay, 0.67 + delay) * (1. - 0.45 * state.torso_hold);
-            if legs > 0. && reach != Some(foot) && contact != Some(foot) {
+            if legs > 0. {
                 let base = leg.map(|i| local[i].r);
                 let foot_rotation = hands::rotation(world[ankle]);
                 let foot_pad = edge.y + length * 0.075 - hip.y;
@@ -190,8 +187,10 @@ impl Rig {
                     Prone => {
                         // The knees bear weight while the heels alternate above the edge.
                         let kick = 0.91 + stagger * (0.24 + 0.32 * sway);
+                        let drop = ((hip.y - edge.y - 0.06 * length) * lie).clamp(-upper, upper);
+                        let run = (upper * upper - drop * drop).max(0.).sqrt();
                         (
-                            -along * (upper + lower * kick.cos()) - facing * (lower * kick.sin())
+                            -along * (run + lower * kick.cos()) + facing * (drop - lower * kick.sin())
                                 + across * (sign * length * 0.055),
                             facing + across * (0.07 * sign),
                             kick + 0.32,
@@ -224,7 +223,7 @@ impl Rig {
 
             let arms = ease(phase, 0.26 + delay, 0.89 + delay) * weight;
             let lifting = matches!(state.activity(), Activity::Lift(zone) if wardrobe::lift_uses_hand(zone, sign));
-            if arms <= 0. || hands_busy || lifting || reach == Some(hand) || contact == Some(hand) {
+            if arms <= 0. || hands_busy || lifting {
                 continue;
             }
             let [upper_arm, elbow, wrist, middle] =

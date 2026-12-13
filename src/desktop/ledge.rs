@@ -1,10 +1,12 @@
 use crate::profile::LedgeSettings;
 use eframe::egui::{Pos2, Rect, Vec2};
 
-/// Maximum distance between the hip anchor and the edge on release.
+/// Maximum distance between the unsnapped hip anchor and an edge while dragging.
 const PROBE_RADIUS: f32 = 56.;
-/// Accept a drop on the visible title bar even when the held torso is above the anchor.
+/// The pointer can also target a visible title bar or dock directly.
 const POINTER_RADIUS: f32 = 32.;
+/// Keep the current preview through small hand movements on the boundary.
+const EXIT_MARGIN: f32 = 14.;
 /// Horizontal margin inside the ledge edges so the character doesn't float off a corner.
 const EDGE_INSET: f32 = 24.;
 
@@ -95,6 +97,7 @@ impl LedgeStyle {
 #[derive(Clone, Debug)]
 pub(super) struct LedgeSnap {
     pub surface_id: String,
+    pub new_surface: bool,
     pub posture: LedgePosture,
     /// Target logical outer window position `(x, y)` to rest on the ledge.
     pub target_pos: Pos2,
@@ -105,13 +108,16 @@ pub(super) struct LedgeSnap {
 }
 
 impl LedgeSnap {
+    pub fn room_to_lie(&self, half_height: f32) -> bool {
+        self.room.min_elem() >= half_height * 0.88 && self.room.max_elem() >= half_height
+    }
+
     pub fn choose_style(&self, half_height: f32, state: &crate::Companion) -> LedgeStyle {
         use std::hash::{BuildHasher, RandomState};
         use LedgePose::*;
 
         // The pelvis stays at the drop point. Only stretch out on a continuous, exposed edge.
-        let wide = self.room.min_elem() >= half_height * 0.88
-            && self.room.max_elem() >= half_height;
+        let wide = self.room_to_lie(half_height);
         let choices: &[LedgePose] = match (self.posture, wide) {
             (LedgePosture::Sit, false) => &[Dangle, CrossAnkles, Brace, Tuck],
             (LedgePosture::Sit, true) => &[Dangle, CrossAnkles, Brace, Tuck, Side, Prone, Recline],
@@ -192,7 +198,7 @@ impl LedgeTracker {
             }
         }
         let (surface, _) = best?;
-        self.snap(surface, x, probe_offset, surfaces)
+        self.snap(surface, x, probe_offset, surfaces, true)
     }
 
     pub fn update_at_probe(
@@ -200,8 +206,8 @@ impl LedgeTracker {
         settings: LedgeSettings,
         origin: Pos2,
         probe_offset: Vec2,
-        dropped: bool,
-        release_cursor: Option<Pos2>,
+        seeking: bool,
+        cursor: Option<Pos2>,
         surfaces: &[Surface],
     ) -> Option<LedgeSnap> {
         let previous = self.active.take();
@@ -209,17 +215,22 @@ impl LedgeTracker {
             return None;
         }
 
-        let (surface, x) = if dropped {
+        let (surface, x) = if seeking {
             let anchor = origin + probe_offset;
             let closest = |point: Pos2, radius: f32| {
                 surfaces.iter().filter_map(|s| {
-                    let distance = (point.y - s.rect.top()).abs();
-                    if distance > radius || point.x < s.rect.left() || point.x >= s.rect.right()
+                    let y = s.rect.top();
+                    let distance = (point.y - y).abs();
+                    let current = previous.as_ref().is_some_and(|p| p.surface_id == s.id);
+                    let limit = if current { radius + EXIT_MARGIN } else { radius };
+                    // A high torso grip can leave a gap between the hip and pointer radii.
+                    let between = current && cursor.is_some_and(|p| (p.y - y) * (anchor.y - y) <= 0.);
+                    if (distance > limit && !between) || point.x < s.rect.left() || point.x >= s.rect.right()
                         || !s.available(settings)
                     {
                         return None;
                     }
-                    // Both the intended drop and the final inset hip contact must be exposed.
+                    // Both the pointer and the final inset hip contact must be exposed.
                     let contact = s.contact_x(anchor.x);
                     let room = s.exposed_room(contact, surfaces)?;
                     let dx = point.x - contact;
@@ -227,18 +238,19 @@ impl LedgeTracker {
                 }).min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| b.z.cmp(&a.z)))
                     .map(|(surface, _)| surface)
             };
-            let surface = release_cursor.and_then(|cursor| closest(cursor, POINTER_RADIUS))
+            let surface = cursor.and_then(|cursor| closest(cursor, POINTER_RADIUS))
                 .or_else(|| closest(anchor, PROBE_RADIUS))?;
             (surface, anchor.x)
         } else {
-            let current = previous?;
+            let current = previous.as_ref()?;
             let surface = surfaces.iter().find(|s| s.id == current.surface_id && s.available(settings))?;
             (surface, surface.rect.left() + current.offset_x)
         };
-        self.snap(surface, x, probe_offset, surfaces)
+        let changed = previous.is_none_or(|p| p.surface_id != surface.id);
+        self.snap(surface, x, probe_offset, surfaces, changed)
     }
 
-    fn snap(&mut self, surface: &Surface, x: f32, probe_offset: Vec2, surfaces: &[Surface]) -> Option<LedgeSnap> {
+    fn snap(&mut self, surface: &Surface, x: f32, probe_offset: Vec2, surfaces: &[Surface], new_surface: bool) -> Option<LedgeSnap> {
         let x = surface.contact_x(x);
         let room = surface.exposed_room(x, surfaces)?;
         let probe = Pos2::new(x, surface.rect.top());
@@ -248,6 +260,7 @@ impl LedgeTracker {
         });
         Some(LedgeSnap {
             surface_id: surface.id.clone(),
+            new_surface,
             posture: if surface.is_dock { LedgePosture::Lounge } else { LedgePosture::Sit },
             target_pos: probe - probe_offset,
             probe,

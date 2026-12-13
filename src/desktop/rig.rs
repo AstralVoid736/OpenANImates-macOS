@@ -5588,6 +5588,8 @@ impl Rig {
         mut skirt: Option<&mut super::skirt::Simulation>,
         mut grab: Option<&mut grab::Grab>,
     ) -> Model {
+        // Also reject residual release targets and direct motion requests that bypass picking.
+        let reach = reach.filter(|(target, _)| !target.is_limb() || !state.on_ledge());
         let mut local = self.rest.clone();
         let mut weights = self.weights.clone();
         for slider in &self.body_sliders {
@@ -5759,6 +5761,9 @@ impl Rig {
                 && self.act.is_none()
                 && self.knock_time.is_none()
         });
+        let ledge_motion = state.ledge_seat_blend > 0.
+            && motion.is_none() && clip.is_none() && self.act.is_none()
+            && self.knock_time.is_none() && state.activity() != Activity::Dance;
         let live_mix = if live.is_some() {
             let t = self.live_blend.clamp(0., 1.);
             t * t * (3. - 2. * t)
@@ -5788,7 +5793,9 @@ impl Rig {
         let garment = (self.bound && (self.standing || live.is_some())
             && motion.is_none() && clip.is_none())
             .then(|| self.garment(state));
-        let body_mix = live_mix * (1. - turn.turning);
+        // Fade standing weight shifts out of the support pose while keeping the live face.
+        let body_mix = live_mix * (1. - turn.turning)
+            * if ledge_motion { 1. - state.ledge_seat_blend } else { 1. };
         if let Some(bands) = garment.as_ref().filter(|_| self.bound && self.standing) {
             let stand_live = live.filter(|_| body_mix >= 0.999 && warmup_active.is_none());
             self.stand_arms(&mut local, &mut world, bands, stand_live);
@@ -6317,13 +6324,7 @@ impl Rig {
                 }
             }
         }
-        if state.ledge_seat_blend > 0.
-            && motion.is_none()
-            && clip.is_none()
-            && self.act.is_none()
-            && self.knock_time.is_none()
-            && state.activity() != Activity::Dance
-        {
+        if ledge_motion {
             self.sit_on_ledge(&mut local, &mut world, state, reach.map(|(target, _)| target));
         }
         let used_grab = grab.is_some();
@@ -6548,7 +6549,7 @@ impl Rig {
         model.hair_dye_from = dye_rgb(from_c);
         model.hair_dye = dye_rgb(to_c);
         model.hair_dye_mix = dye_mix;
-        model.hide_shadow = self.hide_shadow;
+        model.hide_shadow = self.hide_shadow || ledge_motion;
         model.ground = self.bones.get("hips").map(|_| {
             (
                 (self.middle() - self.center) * self.scale,
@@ -6618,6 +6619,9 @@ impl Rig {
         let mut groups: Vec<Option<(Vec<Vec3>, Vec<Option<Target>>, Option<u32>)>> =
             (0..group_count).map(|_| None).collect();
         let anatomy = self.body(&world);
+        let pelvis = anatomy.filter(|_| ledge_motion && state.ledge_seat_blend > 0.5)
+            .map(|body| (self.scaled(body.center), body.length * self.scale, body.front));
+        let lying = state.ledge_style.is_some_and(super::LedgeStyle::lying);
         let chest = self.bones.get("upperChest").or_else(|| self.bones.get("chest"))
             .map(|&n| world[n].w_axis.truncate());
         let permits_breast = state.permits_target(Target::Breast { left: true });
@@ -7128,6 +7132,7 @@ impl Rig {
                     .fragments
                     .as_ref()
                     .is_some_and(|assets| assets.skin_bias(part_index));
+            let support = pelvis.filter(|_| part_skin_bias || matches!(part.tags.role, Role::Plain | Role::Garment));
             for (fi, t) in part.indices.chunks_exact(3).enumerate() {
                 let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
                 let target = if targets[a] == targets[b] || targets[a] == targets[c] {
@@ -7258,6 +7263,18 @@ impl Rig {
                                 blend: split.then_some(bary),
                             }
                         }));
+                    }
+                    if let Some((center, length, front)) = support {
+                        // Hanging shins, hems and hair must never define the seat height.
+                        for p in vertices {
+                            if p.y >= model.ledge_support.map_or(center.y, |low| low.y) { continue; }
+                            let d = p - center;
+                            if d.length_squared() <= (0.29 * length).powi(2)
+                                && (lying || d.dot(front) <= 0.08 * length)
+                            {
+                                model.ledge_support = Some(p);
+                            }
+                        }
                     }
                     let cloth_below_waist = cloth.filter(|t| {
                         if !matches!(t, Target::Hem(_)) {

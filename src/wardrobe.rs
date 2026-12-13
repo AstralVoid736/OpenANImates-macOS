@@ -235,6 +235,7 @@ impl Companion {
     }
     pub fn permits_target(&self, t: Target) -> bool {
         match t {
+            t if t.is_limb() => !self.on_ledge(),
             Target::Hem(k) if k < 24 => self.can_lift(match k {
                 0..=2 | 21..=23 => Zone::Right,
                 9..=14 => Zone::Left,

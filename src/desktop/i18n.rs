@@ -192,7 +192,7 @@ fn lookup_exact(ru: &str) -> Option<&'static str> {
         "Включена" => "Enabled",
         "Окна" => "Windows",
         "Панель задач" => "Taskbar",
-        "Перетащите аватар за туловище к верхнему краю окна или панели задач и отпустите." => "Drag the avatar by the torso to the top edge of a window or the taskbar and release.",
+        "Поднесите аватар за туловище к краю окна или панели задач. Когда он примет позу, отпустите кнопку или отведите его от края." => "Drag the avatar by the torso to a window edge or the taskbar. Once the avatar poses, release the button or pull away from the edge.",
         "В РАЗРАБОТКЕ" => "IN PROGRESS",
         "Предпросмотр и фон" => "Preview & Background",
         "Крупный портрет на выбранном фоне в углу экрана. Переключается также через ПКМ." => "Close-up portrait on a custom background in the screen corner. Also toggleable via right-click.",

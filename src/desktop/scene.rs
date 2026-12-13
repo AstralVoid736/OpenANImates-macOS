@@ -27,6 +27,8 @@ pub struct Model {
     /// Model units per metre, and the pelvis with the height of the floor under it.
     pub(super) metre: f32,
     pub(super) ground: Option<(Vec3, f32)>,
+    /// Lowest point of the posed pelvis, in the same space as the rendered vertices.
+    pub(super) ledge_support: Option<Vec3>,
     pub(super) feet: [Option<(Vec3, Vec3, f32)>; 2],
     pub(super) soles: [Option<f32>; 2],
     pub(super) nylon_faces: std::collections::HashMap<usize, super::nylon::Face>,
