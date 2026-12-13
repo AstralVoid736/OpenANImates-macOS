@@ -1547,7 +1547,9 @@ mod tests {
         let mut s = Companion::default();
         let front = Model::mannequin(&s, None);
         s.turn_to(Pose::Back);
-        s.advance(600);
+        // Sample the settled stance with the same floor marks as the front pose.
+        s.turn_style = crate::TurnStyle::default();
+        s.advance(Companion::TURN_MS);
         let back = Model::mannequin(&s, None);
         for t in [Target::LeftFoot, Target::RightFoot] {
             assert!(front.anchor(t).unwrap().distance(back.anchor(t).unwrap()) < 0.00001);
@@ -1565,7 +1567,7 @@ mod tests {
             p.z < 0. && p.y < -0.08
         }));
         s.turn_to(Pose::Front);
-        s.advance(600);
+        s.advance(Companion::TURN_MS);
         assert_eq!(
             front.faces[0].vertices,
             Model::mannequin(&s, None).faces[0].vertices
