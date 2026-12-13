@@ -14,6 +14,8 @@ mod hands;
 mod arm_stance;
 #[path = "leg.rs"]
 mod leg;
+#[path = "seat_motion.rs"]
+mod seat_motion;
 #[path = "grab.rs"]
 pub(super) mod grab;
 #[path = "act.rs"]
@@ -6315,6 +6317,15 @@ impl Rig {
                 }
             }
         }
+        if state.ledge_seat_blend > 0.
+            && motion.is_none()
+            && clip.is_none()
+            && self.act.is_none()
+            && self.knock_time.is_none()
+            && state.activity() != Activity::Dance
+        {
+            self.sit_on_ledge(&mut local, &mut world, state, reach.map(|(target, _)| target));
+        }
         let used_grab = grab.is_some();
         if let Some(grab) = grab.as_deref_mut() {
             let pointer = if motion.is_none() {
@@ -6640,8 +6651,8 @@ impl Rig {
             let half_d = (0.48 * span).max(0.75 * shoulder_half);
             Some((hips_p, bottom_y, neck_y, span, half_w, half_d))
         });
-        let seat = state.pose == crate::Pose::Back
-            && state.turn_fraction() > 0.75
+        let seat = (state.ledge_seat_blend > 0.55 && state.torso_hold < 0.25
+            || state.pose == crate::Pose::Back && state.turn_fraction() > 0.75)
             && motion.is_none()
             && clip.is_none()
             && state.activity() != Activity::Dance;
@@ -7722,6 +7733,60 @@ mod tests {
     }
     fn vec(v: &Value) -> Vec3 {
         Vec3::from_array(serde_json::from_value(v.clone()).unwrap())
+    }
+    #[test]
+    fn procedural_ledge_seat_bends_and_releases_the_humanoid() {
+        let check = |rig: &Rig| {
+            let mut state = Companion::default();
+            let rest = metrics(rig, &state, None, None);
+            let bone = |pose: &Value, name| vec(&pose["bones"][name]["position"]);
+            let hips = bone(&rest, "hips");
+
+            state.ledge_seated = true;
+            state.advance(155);
+            let preparing = metrics(rig, &state, None, None);
+            assert!(bone(&preparing, "hips").y > hips.y);
+            state.advance(605);
+            let seated = metrics(rig, &state, None, None);
+            for [thigh, knee, ankle, wrist] in [
+                ["leftUpperLeg", "leftLowerLeg", "leftFoot", "leftHand"],
+                ["rightUpperLeg", "rightLowerLeg", "rightFoot", "rightHand"],
+            ] {
+                let thigh_length = bone(&rest, thigh).distance(bone(&rest, knee));
+                let shin_length = bone(&rest, knee).distance(bone(&rest, ankle));
+                let thigh_delta = bone(&seated, knee) - bone(&seated, thigh);
+                let shin_delta = bone(&seated, ankle) - bone(&seated, knee);
+                assert!(thigh_delta.y > -0.50 * thigh_length, "{thigh} should rise towards horizontal: {thigh_delta:?}");
+                assert!(shin_delta.y < -0.70 * shin_length, "{knee} should let the shin hang: {shin_delta:?}");
+                assert!((thigh_delta.length() - thigh_length).abs() < 1e-4);
+                assert!((shin_delta.length() - shin_length).abs() < 1e-4);
+                assert!(bone(&seated, wrist).distance(bone(&seated, knee)) < 0.82 * thigh_length);
+            }
+
+            state.ledge_seated = false;
+            state.advance(240);
+            let lifting = metrics(rig, &state, None, None);
+            let ankle = "leftFoot";
+            assert!(bone(&lifting, ankle).distance(bone(&seated, ankle)) > 0.01);
+            assert!(bone(&lifting, ankle).distance(bone(&rest, ankle)) > 0.01);
+            state.advance(240);
+            let lifted = metrics(rig, &state, None, None);
+            assert!(bone(&lifted, ankle).distance(bone(&rest, ankle)) < 1e-5);
+
+            state.press(Target::Torso).unwrap();
+            state.advance(350);
+            state.release().unwrap();
+            state.ledge_seated = true;
+            state.advance(155);
+            let from_carry = metrics(rig, &state, None, None);
+            assert!(bone(&from_carry, "leftFoot").y > bone(&rest, "leftFoot").y + 0.01);
+        };
+        check(&articulated());
+        if let Some(path) = std::env::var_os("OPENANIMATES_TEST_SEAT_MODEL") {
+            let path = std::path::PathBuf::from(path);
+            let rig = Rig::decode(&read(&path, LIMIT).unwrap(), path.parent().unwrap()).unwrap();
+            check(&rig);
+        }
     }
     #[test]
     fn imported_hands_fold_at_each_joint_and_hold_both_hem_edges() {

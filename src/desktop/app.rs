@@ -14,6 +14,8 @@ mod bench;
 mod backdrop;
 #[path = "ledge.rs"]
 mod ledge;
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+mod windows_surfaces;
 pub use articulation::{inspect_speech, SpeechPose, SpeechTrack};
 #[path = "dance.rs"]
 mod dance;
@@ -700,6 +702,40 @@ impl AvatarFiles {
         if let Some(dir) = next { self.browse(dir, packages); }
         selected
     }
+}
+
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+fn choose_model_file(directory: &Path) -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::{OsStrExt, OsStringExt}};
+    use windows_sys::Win32::UI::{
+        Controls::Dialogs::{
+            GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+            OFN_PATHMUSTEXIST,
+        },
+        WindowsAndMessaging::GetForegroundWindow,
+    };
+
+    let filter: Vec<u16> = "3D-модели (*.vrm;*.glb;*.gltf;*.obj)\0*.vrm;*.glb;*.gltf;*.obj\0Все файлы (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Выберите 3D-модель".encode_utf16().chain(std::iter::once(0)).collect();
+    let initial_dir: Vec<u16> = directory.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut file = vec![0u16; 32_768];
+    let mut dialog = OPENFILENAMEW::default();
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = unsafe { GetForegroundWindow() };
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = file.as_mut_ptr();
+    dialog.nMaxFile = file.len() as u32;
+    dialog.lpstrInitialDir = initial_dir.as_ptr();
+    dialog.lpstrTitle = title.as_ptr();
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return None;
+    }
+    let end = file.iter().position(|&ch| ch == 0).unwrap_or(file.len());
+    Some(PathBuf::from(OsString::from_wide(&file[..end])))
 }
 
 struct App {
@@ -1915,6 +1951,17 @@ impl App {
         self.notice.clear();
     }
 
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
+    fn open_model_dialog(&mut self, ctx: &egui::Context) {
+        let directory = self.saved.selected_asset(&self.state).and_then(Path::parent)
+            .filter(|path| path.is_dir()).map(Path::to_owned)
+            .or_else(|| self.avatar_files.directory.is_dir().then(|| self.avatar_files.directory.clone()))
+            .or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
+        let Some(path) = choose_model_file(&directory) else { return };
+        self.avatar_files.directory = path.parent().unwrap_or(&directory).to_owned();
+        self.request_avatar_change(ctx, AvatarSelection::File(path));
+    }
+
     /// True when the framed video-call card is rendered inside the full-screen transparent overlay
     /// so settings, menus, and chat can open freely over the entire desktop.
     fn overlay_framed(&self) -> bool {
@@ -2874,7 +2921,7 @@ impl App {
                 ui.set_width(inner_w);
                 ui.set_min_height(inner_h);
 
-                let render_content = |this: &mut Self, ui: &mut egui::Ui, avatar_choice: &mut Option<AvatarSelection>, close: &mut bool| {
+                let mut render_content = |this: &mut Self, ui: &mut egui::Ui, avatar_choice: &mut Option<AvatarSelection>, close: &mut bool| {
                     *close |= theme::header(ui, this.settings_page.title());
                     if let Some(parent) = this.settings_page.parent() {
                         ui.add_space(4.);
@@ -2969,12 +3016,15 @@ impl App {
                                                 theme::slider(ui, "Масштаб персонажа", &mut this.target_zoom, ZOOM.0..=ZOOM.1, &zoom);
                                                 if !cfg!(target_os = "android") {
                                                     theme::rule(ui);
-                                                    ui.horizontal(|ui| {
+                                                    ui.horizontal_wrapped(|ui| {
                                                         ui.label(egui::RichText::new(i18n::tr("Посадка на окна и хотбар")).color(theme::muted()));
-                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                            theme::wip_badge(ui, "В РАЗРАБОТКЕ");
-                                                        });
+                                                        ui.checkbox(&mut this.ledge_settings.enabled, i18n::tr("Включена"));
                                                     });
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.checkbox(&mut this.ledge_settings.snap_to_windows, i18n::tr("Окна"));
+                                                        ui.checkbox(&mut this.ledge_settings.snap_to_dock, i18n::tr("Панель задач"));
+                                                    });
+                                                    theme::caption(ui, &i18n::tr("Перетащите аватар за туловище к верхнему краю окна или панели задач и отпустите."));
                                                 }
                                             });
                                         }
@@ -3735,7 +3785,10 @@ impl App {
                                             if ui.add(theme::primary("Выбрать пакет…")).clicked() {
                                                 this.open_avatar_files(PackageFiles);
                                             }
-                                            if theme::button(ui, "Файл VRM / GLB…").clicked() {
+                                            if theme::button(ui, "Выбрать 3D-модель…").clicked() {
+                                                #[cfg(all(feature = "desktop", target_os = "windows"))]
+                                                this.open_model_dialog(ctx);
+                                                #[cfg(not(all(feature = "desktop", target_os = "windows")))]
                                                 this.open_avatar_files(ModelFiles);
                                             }
                                             ui.add_enabled_ui(!busy, |ui| {
@@ -5149,6 +5202,10 @@ impl eframe::App for App {
         self.tick_live(ctx);
         #[cfg(feature = "desktop")]
         let mut body = std::sync::Arc::<[Rect]>::default();
+        #[cfg(all(feature = "desktop", target_os = "windows"))]
+        let mut ledge_probe_local = None;
+        #[cfg(all(feature = "desktop", target_os = "windows"))]
+        let mut ledge_dropped = false;
         #[cfg(feature = "desktop")]
         let drag = ctx.input(|i| i.pointer.any_down());
         let now = Instant::now();
@@ -5249,15 +5306,18 @@ impl eframe::App for App {
         let placed = false;
         // Keep transparent overlay strictly smaller than a single monitor on non-Shoji WMs so they
         // never lock/pin it to one output, allowing free multi-monitor dragging without clipping.
-        // Only framed-overlay backdrop spans the full monitor.
+        // Keep the framed overlay slightly smaller than the monitor. On Windows, an always-on-top
+        // transparent borderless window exactly matching the display can be composited as a black
+        // fullscreen surface instead of showing the desktop behind it.
         if (self.window_mode == WindowMode::Transparent || self.overlay_framed()) && self.input_native.enabled() && !placed {
             let (asked, tries) = self.spanned.map_or((None, 0), |(at, tries)| (Some(at), tries));
             let due = asked.is_none_or(|at| at.elapsed() > Duration::from_millis(400));
             if let Some(size) = ctx.input(|i| i.viewport().monitor_size).filter(|_| due && tries < 12) {
                 if self.window_mode == WindowMode::Framed && self.overlay_framed() {
-                    if (ctx.screen_rect().size() - size).abs().max_elem() > 2. {
+                    let target = egui::vec2((size.x - 48.).max(1.), (size.y - 48.).max(1.));
+                    if (ctx.screen_rect().size() - target).abs().max_elem() > 2. {
                         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::ZERO));
-                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
                         self.spanned = Some((Instant::now(), tries + 1));
                         ctx.request_repaint_after(Duration::from_millis(450));
                     }
@@ -5642,6 +5702,12 @@ impl eframe::App for App {
                         press.or(pointer),
                         Some(&mut self.nylon),
                     );
+                    #[cfg(all(feature = "desktop", target_os = "windows"))]
+                    {
+                        let projected = view.rot() * r.scaled(r.ledge_anchor());
+                        let screen = view.center + egui::vec2(projected.x, -projected.y) * view.scale;
+                        ledge_probe_local = Some(screen - ctx.screen_rect().min);
+                    }
                     if let Some(head) = frame.model.anchor(Target::Head) {
                         let q = view.rot() * frame.model.head_axes.unwrap_or(glam::Quat::IDENTITY);
                         let middle = view.rot() * head + (q * Vec3::Y) * (0.08 * frame.model.metre);
@@ -5738,6 +5804,12 @@ impl eframe::App for App {
                     let stage_painter = ui.painter().with_clip_rect(rect);
                     stage_painter.add(egui::Shape::mesh(view.shadow_mesh(model)));
                     let faces = view.project(model);
+                    #[cfg(all(feature = "desktop", target_os = "windows"))]
+                    if let Some(point) = model.anchor(Target::Backside) {
+                        let projected = view.rot() * point;
+                        let screen = view.center + egui::vec2(projected.x, -projected.y) * view.scale;
+                        ledge_probe_local = Some(screen - ctx.screen_rect().min);
+                    }
                     if let Some(change) = &mut self.avatar_change {
                         change.update_geometry(model, view, &faces);
                     }
@@ -5882,14 +5954,23 @@ impl eframe::App for App {
                                     }
                                 }
                             }
-                            (Some(p), None)
-                                if self.window_mode == WindowMode::Framed && !ctx.input(|i| i.any_touches()) =>
+                            (Some(p), blank) if blank.is_none_or(|target| target.is_none())
+                                && !ctx.input(|i| i.any_touches()) =>
                             {
                                 self.window_press = Some((p, false));
                             }
                             _ => {}
                         }
                     }
+                }
+                #[cfg(all(feature = "desktop", target_os = "windows"))]
+                {
+                    // Capture the release before the generic drag code clears its state.
+                    let focus_lost = ctx.input(|i| i.events.iter()
+                        .any(|event| matches!(event, egui::Event::WindowFocused(false))));
+                    ledge_dropped = clear && !primary_down && !focus_lost
+                        && self.torso_drag_last.is_some()
+                        && self.window_press.is_some();
                 }
                 if !clear || self.contact.is_some_and(|(t, _)| t != Target::Torso) || !primary_down {
                     self.window_press = None;
@@ -6011,6 +6092,10 @@ impl eframe::App for App {
                             }
                         }
                     }
+                }
+                #[cfg(all(feature = "desktop", target_os = "windows"))]
+                if self.torso_drag_last.is_some() && self.window_press.is_some() {
+                    self.ledge.clear();
                 }
                 // A hand of a rigged model is posed by the hold itself, straight from the pointer.
                 let held_hand = matches!(self.mesh, Some(Resource::Animated(_)))
@@ -6284,6 +6369,52 @@ impl eframe::App for App {
                 ctx.screen_rect(),
                 &body,
             );
+        }
+        #[cfg(all(feature = "desktop", target_os = "windows"))]
+        {
+            let perched = (|| {
+                if self.window_mode != WindowMode::Transparent || !self.ledge_settings.enabled
+                    || !(ledge_dropped || self.ledge.active_id().is_some())
+                {
+                    return None;
+                }
+                let probe_local = ledge_probe_local.or_else(|| {
+                    // A static model may only provide a silhouette for estimating hip height.
+                    let regions = if body.is_empty() {
+                        self.last_input_region.as_ref().map(|(_, _, _, r)| r.as_ref())?
+                    } else {
+                        body.as_ref()
+                    };
+                    let bounds = regions.iter().copied().reduce(|a, b| a.union(b))?;
+                    Some(Pos2::new(bounds.center().x, bounds.top() + bounds.height() * 0.58)
+                        - ctx.screen_rect().min)
+                })?;
+                let scale = ctx.pixels_per_point();
+                let overlay = windows_surfaces::Overlay::from_frame(_frame, scale)?;
+                let surfaces = if ledge_dropped {
+                    windows_surfaces::enumerate(scale)
+                } else {
+                    windows_surfaces::active_surface(scale, self.ledge.active_id()?).into_iter().collect()
+                };
+                let snap = self.ledge.update_at_probe(
+                    self.ledge_settings,
+                    overlay.origin,
+                    overlay.client_offset + probe_local,
+                    ledge_dropped,
+                    if ledge_dropped { self.input_native.global_cursor_root(scale) } else { None },
+                    &surfaces,
+                )?;
+                overlay.move_to(snap.target_pos).then_some(())
+            })().is_some();
+            if perched {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else {
+                self.ledge.clear();
+            }
+            if self.state.ledge_seated != perched {
+                ctx.request_repaint();
+            }
+            self.state.ledge_seated = perched;
         }
         #[cfg(feature = "desktop")]
         if let Err(e) = self

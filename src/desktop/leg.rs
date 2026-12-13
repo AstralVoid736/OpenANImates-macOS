@@ -120,7 +120,7 @@ impl Rig {
             *world = self.world(local);
         }
     }
-    fn foot_chain(&self, side: usize) -> Option<([usize; 3], Option<usize>)> {
+    pub(super) fn foot_chain(&self, side: usize) -> Option<([usize; 3], Option<usize>)> {
         let [thigh, knee, ankle, toes] = LEGS[side].map(|bone| self.bones.get(bone).copied());
         Some(([thigh?, knee?, ankle?], toes))
     }
@@ -140,7 +140,7 @@ impl Rig {
 
     /// Turns the thigh and the shin of `chain` so that the ankle comes to `ankle`.
     /// The knee opens towards `pole`. The foot keeps its angle to the shin.
-    fn place_ankle(&self, local: &mut [Trs], world: &mut Vec<Mat4>, chain: [usize; 3], ankle: Vec3, pole: Vec3) {
+    pub(super) fn place_ankle(&self, local: &mut [Trs], world: &mut Vec<Mat4>, chain: [usize; 3], ankle: Vec3, pole: Vec3) {
         let [thigh, knee, foot] = chain;
         let hip = position(world[thigh]);
         let upper = hip.distance(position(world[knee]));

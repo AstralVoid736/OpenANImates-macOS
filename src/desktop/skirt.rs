@@ -723,7 +723,7 @@ fn resolve_smooth_cached(
     eval: &ColliderEval<'_>,
     point: &mut Vec3,
     prev_point: Vec3,
-    nbr_hint: Option<Vec3>,
+    nbr_hint: impl FnOnce() -> Option<Vec3>,
     out_dir: Option<Vec3>,
     radius: f32,
     half_edge: f32,
@@ -737,6 +737,8 @@ fn resolve_smooth_cached(
     if !in_padded_box(*point, eval.union_min, eval.union_max, pad) {
         return (false, 0.0, Vec3::ZERO, Vec3::ZERO);
     }
+    // Most vertices miss the capsules. Only average their neighbors for actual contact.
+    let nbr_hint = std::cell::LazyCell::new(nbr_hint);
 
     let sw = eval.sw;
     let up_dir = eval.up_dir;
@@ -804,7 +806,7 @@ fn resolve_smooth_cached(
             let depth_frac = (1.0 - d / reach).clamp(0.0, 1.0);
             let pen_ramp = (depth_frac / 0.12).clamp(0.0, 1.0);
             let pref = pref_dir(body, meta.limb_sign, axis_t, out_dir, up_dir);
-            let guide = nbr_hint.and_then(|nh| {
+            let guide = (*nbr_hint).and_then(|nh| {
                 let (nc, _, _) = nearest_body_wall(body, meta.is_pelvis_cap, up_dir, scale, nh);
                 let v = nh - nc;
                 (v.length() > 0.4 * reach).then(|| v.normalize())
@@ -924,7 +926,7 @@ fn resolve_smooth_cached(
             let pen_ramp = (depth_frac / 0.12).clamp(0.0, 1.0);
 
             let pref = pref_dir(body, meta.limb_sign, axis_t, out_dir, up_dir);
-            let guide = nbr_hint.and_then(|nh| {
+            let guide = (*nbr_hint).and_then(|nh| {
                 let (nc, _, _) = nearest_param(body, nh);
                 let v = nh - nc;
                 (v.length() > 0.4 * reach).then(|| v.normalize())
@@ -3159,6 +3161,9 @@ impl Simulation {
         let mut fold_cnt = vec![0u32; node_count];
         let mut touched = vec![false; node_count];
         let mut contact_n = vec![Vec3::ZERO; node_count];
+        let mut last_pass_touched = vec![false; node_count];
+        let mut touched_lifted = vec![0.0f32; node_count];
+        let mut contact_disp = vec![Vec3::ZERO; node_count];
         for (t, time, tick_end, frame_end) in self.steps.samples(self.now, subdiv) {
             between_into(&cloth.bodies, bodies, t, &mut colliders);
             let carried = cloth.turn.slerp(turned, t);
@@ -3293,6 +3298,14 @@ impl Simulation {
             // (zero binary cliff when lowering!) and reject restoration into the body wall.
             update_local_turns(mesh, &cloth.points, carried, &mut turns);
             let gamma_rest = if leg_support { 1.0 } else { attenuation };
+            let max_step = if smooth_w > 0.5 {
+                let hold_env = (max_hold / 0.15).clamp(0.0, 1.0);
+                let free_rate = if bodies.is_empty() { 0.160 } else { 0.045 };
+                (free_rate * (1.0 - hold_env) + 0.018 * hold_env) * substep_scale
+            } else {
+                0.25
+            };
+            let step_dot = max_step.cos();
             for &i in &mesh.order {
                 let node = &mesh.nodes[i];
                 let parent = node.parent.unwrap();
@@ -3307,8 +3320,8 @@ impl Simulation {
                 // hem flipped up over the waist during a high kick unfurls smoothly back down.
                 let rest_parent = if smooth_w > 0.5 && !any_hold {
                     let rel = (carried.inverse() * turns[parent]).normalize();
-                    let rel_angle = 2. * rel.w.abs().clamp(0., 1.).acos();
-                    if rel_angle > 0.70 {
+                    if rel.w.abs() < 0.35_f32.cos() {
+                        let rel_angle = 2. * rel.w.abs().acos();
                         carried.slerp(turns[parent], 0.70 / rel_angle).normalize()
                     } else {
                         turns[parent]
@@ -3335,14 +3348,7 @@ impl Simulation {
                         fabric.bend(node.depth).map(|lim| lim + (std::f32::consts::PI - lim) * c_hold)
                     };
                     let mut next_dir = towards(now, wanted, restored(restore_share, SHEET_CORRECTIONS * substep_scale), bend_limit);
-                    let max_step = if smooth_w > 0.5 {
-                        let hold_env = (max_hold / 0.15).clamp(0.0, 1.0);
-                        let free_rate = if bodies.is_empty() { 0.160 } else { 0.045 };
-                        (free_rate * (1.0 - hold_env) + 0.018 * hold_env) * substep_scale
-                    } else {
-                        0.25
-                    };
-                    if now.angle_between(next_dir) > max_step {
+                    if now.dot(next_dir) < step_dot * (now.length_squared() * next_dir.length_squared()).sqrt() {
                         let axis = now.cross(next_dir).try_normalize()
                             .unwrap_or_else(|| now.any_orthonormal_vector());
                         next_dir = Quat::from_axis_angle(axis, max_step) * now;
@@ -3359,10 +3365,10 @@ impl Simulation {
                 }
             }
             touched.fill(false);
-            let mut last_pass_touched = vec![false; node_count];
-            let mut touched_lifted = vec![0.0f32; node_count];
+            last_pass_touched.fill(false);
+            touched_lifted.fill(0.);
             contact_n.fill(Vec3::ZERO);
-            let mut contact_disp = vec![Vec3::ZERO; node_count];
+            contact_disp.fill(Vec3::ZERO);
             let mut any_lifted_contact = false;
             let passes = if any_hold { 7 } else { PASSES };
             // Scale soft-constraint compliance by `substep_scale` so adaptive `subdiv` (2..4)
@@ -3393,10 +3399,11 @@ impl Simulation {
                     for fold in &mesh.folds {
                         let (wa, wb) = (!fixed[fold.a] as u8 as f32, !fixed[fold.b] as u8 as f32);
                         let offset_v = cloth.points[fold.b] - cloth.points[fold.a];
-                        let length = offset_v.length();
-                        if wa + wb == 0. || length < 1e-7 || length >= fold.rest {
+                        let length_sq = offset_v.length_squared();
+                        if wa + wb == 0. || length_sq < 1e-14 || length_sq >= fold.rest * fold.rest {
                             continue;
                         }
+                        let length = length_sq.sqrt();
                         let ratio = (length / fold.rest).clamp(0., 1.);
                         let drape = if ratio < 0.85 {
                             0.55 + 0.45 * (ratio / 0.85).powi(2)
@@ -3551,7 +3558,7 @@ impl Simulation {
                     }
                     cloth.points[i] = world - offset(i);
                     let outward = (node.out_rest != Vec3::ZERO).then(|| (carried * node.out_rest).normalize_or_zero());
-                    let nbr_hint = (!mesh.neighbors[i].is_empty()).then(|| {
+                    let nbr_hint = || (!mesh.neighbors[i].is_empty()).then(|| {
                         let sum: Vec3 = mesh.neighbors[i].iter().map(|&j| cloth.points[j] + offset(j)).sum();
                         sum / mesh.neighbors[i].len() as f32
                     });
@@ -3791,13 +3798,14 @@ impl Simulation {
                         continue;
                     }
                     let outward = (node.out_rest != Vec3::ZERO).then(|| (turned * node.out_rest).normalize_or_zero());
-                    let nbr_hint = (!mesh.neighbors[i].is_empty()).then(|| {
+                    let nbr_hint = || (!mesh.neighbors[i].is_empty()).then(|| {
                         let sum: Vec3 = mesh.neighbors[i].iter().map(|&j| shown_pos[j]).sum();
                         sum / mesh.neighbors[i].len() as f32
                     });
+                    let mut point = shown_pos[i];
                     resolve_smooth_cached(
                         &shown_eval,
-                        &mut shown_pos[i],
+                        &mut point,
                         cloth.points[i],
                         nbr_hint,
                         outward,
@@ -3805,6 +3813,7 @@ impl Simulation {
                         node.half_edge,
                         &node.margins,
                     );
+                    shown_pos[i] = point;
                 }
             }
             if final_smooth_w > 0.01 {
@@ -3842,7 +3851,7 @@ impl Simulation {
                     &bind_eval,
                     point,
                     driver,
-                    Some(driver),
+                    || Some(driver),
                     out_dir,
                     bind.radius,
                     bind.half_edge,

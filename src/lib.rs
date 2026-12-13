@@ -292,6 +292,9 @@ pub struct Companion {
     pub color: HairColor,
     spray_from: HairColor,
     pub pose: Pose,
+    /// Runtime-only seat state and normalized progress through the desktop sitting motion.
+    pub ledge_seated: bool,
+    pub ledge_seat_blend: f32,
     pub model: String,
     pub harness: String,
     pub tuning: Tuning,
@@ -352,6 +355,8 @@ impl Default for Companion {
             color: HairColor::Default,
             spray_from: HairColor::Default,
             pose: Pose::Front,
+            ledge_seated: false,
+            ledge_seat_blend: 0.,
             model: "default".into(),
             harness: "http".into(),
             tuning: Tuning::default(),
@@ -639,6 +644,8 @@ impl Companion {
             (self.screen_focus - fade).max(0.)
         };
         let dt = ms as f32 * 0.001;
+        let seat_delta = if self.ledge_seated { dt / 0.76 } else { -dt / 0.48 };
+        self.ledge_seat_blend = (self.ledge_seat_blend + seat_delta).clamp(0., 1.);
         let held = self.contact.as_ref().is_some_and(|c| c.target == Target::Torso);
         let blend = 1. - (-dt * if held { 10. } else { 7. }).exp();
         self.torso_hold += (f32::from(held as u8) - self.torso_hold) * blend;

@@ -1384,13 +1384,22 @@ const WALL_DISTANCE:f32=0.50;
 const WALL_CLEARANCE:f32=0.12;
 /// A quad over the view and the two planes the fragment stage shades, in view space.
 struct Catcher {start:i32,count:i32,wall:[f32;4],floor:[f32;4],unit:[f32;2],span:f32,metre:f32,contacts:[[f32;4];2]}
+#[derive(Clone, Copy, PartialEq)]
+struct VertexAttributes {
+    material: usize,
+    source: usize,
+    normal: Vec3,
+    uv: [f32; 2],
+    color: egui::Color32,
+    skin: bool,
+}
 pub(super) struct Geometry {
     blush:f32,metre:f32,shadow_direction:Vec3,
     light: Light,
     shader_preset: crate::profile::ShaderPreset,
     has_light: bool,
     self_shadow_scale: f32,
-    vertices:Vec<f32>,solid:Vec<Range>,blend:Vec<Range>,outline_scale:f32,
+    vertices:Vec<f32>,indices:Vec<u32>,solid:Vec<Range>,blend:Vec<Range>,outline_scale:f32,
     hair_dye_from:Option<[f32;3]>,
     hair_dye:Option<[f32;3]>,
     hair_dye_mix:f32,
@@ -1400,6 +1409,49 @@ pub(super) struct Geometry {
     catcher:Option<Catcher>,
 }
 const FLOATS_PER_VERTEX:usize=24;
+
+#[cfg(test)]
+#[test]
+fn indexed_geometry_reuses_equal_corners_and_preserves_a_normal_seam() {
+    let mut model = Model {
+        unique: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ONE],
+        indexed: vec![[0, 1, 2], [1, 3, 2]],
+        ..Model::default()
+    };
+    for indices in &model.indexed {
+        model.faces.push(super::scene::Face {
+            vertices: indices.map(|i| model.unique[i as usize]),
+            color: egui::Color32::from_rgb(100, 130, 175),
+            target: None,
+        });
+        model.fragment_faces.push(Face {
+            part: 0,
+            ids: indices.map(|i| i as usize),
+            blend: None,
+            normals: [Vec3::Z; 3],
+            double_sided: false,
+            skin: false,
+        });
+    }
+    let assets = Assets::new(vec![Material::default()], HashMap::new(), None);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440., 610.));
+    let view = View::new(rect, 1., crate::Pose::Front);
+    let pack = |model: &Model| Geometry::new(
+        model, &view.project_gl(model), &assets, view, rect, Default::default(),
+    );
+    let geometry = pack(&model);
+    assert_eq!(geometry.indices, [0, 1, 2, 1, 3, 2]);
+    assert_eq!(geometry.vertices.len(), 4 * FLOATS_PER_VERTEX);
+
+    model.fragment_faces[1].normals[0] = Vec3::X;
+    let geometry = pack(&model);
+    assert_eq!(geometry.indices, [0, 1, 2, 3, 4, 2]);
+    assert_eq!(geometry.vertices.len(), 5 * FLOATS_PER_VERTEX);
+    let corner = |i| &geometry.vertices[i * FLOATS_PER_VERTEX..(i + 1) * FLOATS_PER_VERTEX];
+    assert_eq!(corner(1)[..3], corner(3)[..3]);
+    assert_ne!(corner(1)[3..6], corner(3)[3..6]);
+}
+
 impl Geometry{
     pub fn new(model:&Model,faces:&[Projected],assets:&Assets,view:View,rect:egui::Rect,lighting:crate::profile::LightingSettings)->Self{
         let mut solid=Vec::with_capacity(faces.len());let mut blend=Vec::new();
@@ -1442,11 +1494,17 @@ impl Geometry{
         };
         let mut wall_distance = catcher_info.map_or(0., |(metre, ..)| base_wall_dist * metre);
         let mut max_z=1f32;
+        let mut bounded = vec![false; rotated_unique.len()];
         for &(depth,points,_,_,surface) in faces{
             let Some(s)=surface else{continue};
             let idx=s.source;
             let rp=face_rotated(idx);
-            for p in rp{
+            let ids = model.indexed.get(idx).copied().unwrap_or([u32::MAX; 3]);
+            for (p, id) in rp.into_iter().zip(ids) {
+                if let Some(seen) = bounded.get_mut(id as usize) {
+                    if *seen { continue; }
+                    *seen = true;
+                }
                 max_z=max_z.max(p.z.abs());
                 if has_light{
                     let q=light_rotation*p;
@@ -1478,26 +1536,58 @@ impl Geometry{
         let inv_max_z = 1. / (max_z + 0.01);
         let has_nylon_faces = !model.nylon_faces.is_empty();
         let mut vertices=Vec::with_capacity(faces.len()*3*FLOATS_PER_VERTEX);
+        let mut indices = Vec::with_capacity(faces.len() * 3);
+        let mut shared = vec![None; rotated_unique.len()];
+        let mut colors = HashMap::new();
+        let mut previous_color = None;
         let mut pack=|list:Vec<(usize,[egui::Pos2;3])>|{
             let mut ranges:Vec<Range>=vec![];
             for (idx,points) in list{
                 let f=&model.faces[idx];let m=part(idx);
-                if ranges.last().is_none_or(|r|r.material!=m){ranges.push(Range{material:m,start:(vertices.len()/FLOATS_PER_VERTEX) as i32,count:0});}
+                if ranges.last().is_none_or(|r|r.material!=m){ranges.push(Range{material:m,start:indices.len() as i32,count:0});}
                 ranges.last_mut().unwrap().count+=3;
                 let tag=model.fragment_faces.get(idx);
                 let geo=if tag.is_none_or(|t|t.normals.iter().any(|n|n.length_squared()==0.)){
                     (f.vertices[1]-f.vertices[0]).cross(f.vertices[2]-f.vertices[0]).normalize_or_zero()
                 }else{Vec3::ZERO};
                 let surface=model.surfaces.get(idx).copied().flatten();
-                let color=f.color.to_srgba_unmultiplied().map(|v|v as f32*(1./255.));
+                let color = match previous_color {
+                    Some((key, value)) if key == f.color => value,
+                    _ => {
+                        let value = *colors.entry(f.color).or_insert_with(|| {
+                            f.color.to_srgba_unmultiplied().map(|v| v as f32 * (1. / 255.))
+                        });
+                        previous_color = Some((f.color, value));
+                        value
+                    }
+                };
                 let nface=if has_nylon_faces{model.nylon_faces.get(&idx)}else{None};
                 let mat_info=assets.materials.get(m);
                 let bias=if tag.is_some_and(|f|f.skin){SKIN_DEPTH_BIAS}else{0.};
                 let rp=face_rotated(idx);
+                let ids = model.indexed.get(idx).copied().unwrap_or([u32::MAX; 3]);
                 for k in 0..3 {
+                    let base_uv=surface.map_or([0.;2],|s|[s.uv[k].x,s.uv[k].y]);
+                    let slot = (vertices.len() / FLOATS_PER_VERTEX) as u32;
+                    if let (Some(tag), Some(entry)) = (tag, shared.get_mut(ids[k] as usize)) {
+                        // Split fabric, damage UVs and geometric normals vary per face corner.
+                        if tag.blend.is_none() && nface.is_none() && tag.normals[k] != Vec3::ZERO {
+                            let attributes = VertexAttributes {
+                                material: m, source: tag.ids[k], normal: tag.normals[k],
+                                uv: base_uv, color: f.color, skin: tag.skin,
+                            };
+                            if let Some((previous, previous_slot)) = *entry {
+                                if previous == attributes {
+                                    indices.push(previous_slot);
+                                    continue;
+                                }
+                            }
+                            *entry = Some((attributes, slot));
+                        }
+                    }
+                    indices.push(slot);
                     let normal=tag.map_or(geo,|t|t.normals[k]);
                     let normal=rotation*if normal.length_squared()>0.{normal}else{geo};
-                    let base_uv=surface.map_or([0.;2],|s|[s.uv[k].x,s.uv[k].y]);
                     let mut uv5=[[0f32;2];5];
                     for i in 0..5 {
                         let uv = if let (Some(t), Some(mat)) = (tag, mat_info) {
@@ -1568,7 +1658,7 @@ impl Geometry{
         }else{Mat4::IDENTITY};
         let head=rotation*model.head_axes.unwrap_or(Quat::IDENTITY);
         let point=light.point.map_or(Vec3::ZERO,|p|match light.space{LightSpace::World=>rotation*Vec3::from(p.position),LightSpace::View=>Vec3::from(p.position)});
-        Self{blush:model.blush,metre:model.metre,shadow_direction,light,shader_preset:lighting.shader_preset,has_light,self_shadow_scale,vertices,solid,blend,outline_scale:view.scale/250.,clip_scale:[rect.width()/(2.*view.scale),rect.height()/(2.*view.scale),-(max_z+0.01)],
+        Self{blush:model.blush,metre:model.metre,shadow_direction,light,shader_preset:lighting.shader_preset,has_light,self_shadow_scale,vertices,indices,solid,blend,outline_scale:view.scale/250.,clip_scale:[rect.width()/(2.*view.scale),rect.height()/(2.*view.scale),-(max_z+0.01)],
             clip_offset:[(rect.center().x-view.center.x)/view.scale,(view.center.y-rect.center().y)/view.scale,0.],hair_dye_from:model.hair_dye_from,hair_dye:model.hair_dye,hair_dye_mix:model.hair_dye_mix,shadow_matrix,light_direction,head_light:head.inverse()*light_direction,point,nylon_masks:model.nylon_masks.clone(),catcher}
     }
 }
@@ -1605,6 +1695,7 @@ impl Shadow{
 }
 pub(super) struct Renderer {
     program:glow::Program,vao:glow::VertexArray,buffer:glow::Buffer,
+    index_buffer: glow::Buffer,
     locations:HashMap<&'static str,glow::UniformLocation>,
     white:glow::Texture,samplers:Vec<glow::Sampler>,
     resident:Mutex<Option<Resident>>,
@@ -1627,7 +1718,9 @@ impl Renderer{
         gl.link_program(program);
         if !gl.get_program_link_status(program){let err=gl.get_program_info_log(program);gl.delete_program(program);return Err(err);}
         let vao=gl.create_vertex_array()?;let buffer=gl.create_buffer()?;
+        let index_buffer = gl.create_buffer()?;
         gl.bind_vertex_array(Some(vao));gl.bind_buffer(glow::ARRAY_BUFFER,Some(buffer));
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(index_buffer));
         let mut offset=0;
         for (index,size) in [3,3,4,2,4,4,2,2].into_iter().enumerate(){
             gl.enable_vertex_attrib_array(index as u32);gl.vertex_attrib_pointer_f32(index as u32,size,glow::FLOAT,false,(FLOATS_PER_VERTEX*4) as i32,offset);offset+=size*4;
@@ -1666,7 +1759,7 @@ impl Renderer{
             Ok(post)=>Some(post),
             Err(e)=>{eprintln!("OpenANImates HDR post-processing unavailable: {e}");None}
         };
-        Ok(Self{program,vao,buffer,white,samplers,locations,resident:Mutex::default(),uploaded:Mutex::default(),nylon_textures:Mutex::default(),shadow,camera_depth:Mutex::new(camera_depth),post})
+        Ok(Self{program,vao,buffer,index_buffer,white,samplers,locations,resident:Mutex::default(),uploaded:Mutex::default(),nylon_textures:Mutex::default(),shadow,camera_depth:Mutex::new(camera_depth),post})
     }
     unsafe fn texture(gl:&glow::Context,w:i32,h:i32,bytes:&[u8])->Result<glow::Texture,String>{
         let texture=gl.create_texture()?;gl.bind_texture(glow::TEXTURE_2D,Some(texture));
@@ -1715,6 +1808,7 @@ impl Renderer{
         gl.delete_framebuffer(self.shadow.fbo);gl.delete_texture(self.shadow.depth);
         {let depth=self.camera_depth.lock().unwrap();gl.delete_framebuffer(depth.fbo);gl.delete_texture(depth.depth);}
         self.clear(gl);for &s in &self.samplers{gl.delete_sampler(s);}
+        gl.delete_buffer(self.index_buffer);
         gl.delete_texture(self.white);gl.delete_buffer(self.buffer);gl.delete_vertex_array(self.vao);gl.delete_program(self.program);
     }
     pub fn callback(self:&Arc<Self>,rect:egui::Rect,corner_radius:f32,geo:Arc<Geometry>,assets:Arc<Assets>)->egui::PaintCallback{
@@ -1754,6 +1848,8 @@ impl Renderer{
         if changed {
             let data=std::slice::from_raw_parts(geo.vertices.as_ptr().cast::<u8>(),std::mem::size_of_val(geo.vertices.as_slice()));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER,data,glow::STREAM_DRAW);
+            let data = std::slice::from_raw_parts(geo.indices.as_ptr().cast::<u8>(), std::mem::size_of_val(geo.indices.as_slice()));
+            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, data, glow::STREAM_DRAW);
             *uploaded=Arc::downgrade(geo);
         }
         gl.use_program(Some(self.program));gl.enable(glow::DEPTH_TEST);gl.depth_func(glow::LEQUAL);
@@ -1891,7 +1987,7 @@ impl Renderer{
                 gl.uniform_2_f32(u("outlineStep"),width*2./rect.width(),width*2./rect.height());
                 gl.uniform_4_f32(u("alphaMode"),m.alpha,m.cutoff,if material.is_none()&&transparent{2.}else{m.mode as f32},bit(material.is_none()));
                 if caster{
-                    gl.draw_arrays(glow::TRIANGLES,range.start,range.count);
+                    gl.draw_elements(glow::TRIANGLES, range.count, glow::UNSIGNED_INT, range.start * 4);
                     continue;
                 }
                 gl.uniform_4_f32(u("lighting"),t.threshold,t.softness,bit(effective_toon.is_some()),bit(m.unlit));
@@ -1954,7 +2050,7 @@ impl Renderer{
                 gl.uniform_2_f32(u("maskRange"),a.mask_range[0],a.mask_range[1]);
                 gl.uniform_4_f32(u("capStyle"),strength(s),bit(s.invert_mask&&s.mask.is_some()),strength(c),bit(c.invert_mask&&c.mask.is_some()));
                 vec3("addTint",a.tint);vec3("alphaTint",c.tint);
-                gl.draw_arrays(glow::TRIANGLES,range.start,range.count);
+                gl.draw_elements(glow::TRIANGLES, range.count, glow::UNSIGNED_INT, range.start * 4);
             }
         }
         for i in 0..16{gl.bind_sampler(i,None);}
