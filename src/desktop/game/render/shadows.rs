@@ -1,27 +1,30 @@
-//! One depth atlas for the window, pendant and articulated task light.
+//! One depth atlas for both windows, pendant and articulated task light.
 //! Only the opaque room is cached. Camera motion, fan blades, water, the
 //! resident and held props must never invalidate a stationary room.
 use super::{surface_gl::{RoomAtlas,Shadow}, Frame, Mat4, Mesh, Vec3, vec3};
 use eframe::glow::{self, HasContext};
 use std::time::{Duration, Instant};
 
-const SIZE: [i32; 2] = [2048, 1536];
+const SIZE: [i32; 2] = [2048, 2048];
 // Keep in sync with shadowTile in room.frag.
-const TILES: [(i32,i32,i32); 3] = [(1280,0,768),(0,0,1280),(1280,768,768)];
+const TILES: [(i32,i32,i32); 4] = [(1280,0,768),(0,0,1280),(1280,768,768),(0,1280,768)];
 
 #[derive(PartialEq)]
 struct Casters {
-    enabled: [bool;3],
+    enabled: [bool;4],
     slope: [f32;2],
     joints: [f32;3],
     drawers: [f32;4],
     lounge: [f32;4],
+    opponent: [f32;4],
+    door: f32,
     shade: Mat4,
     cup: Option<Mat4>,
     remote: Option<Mat4>,
     accessories: [Mat4;3],
     hinges: [f32;2],
     games: [Mat4;3],
+    chess: (Mat4,super::super::chess::Pieces),
     books: [Mat4;2],
 }
 
@@ -30,17 +33,18 @@ impl Casters {
         let p=&frame.pose;
         let l=&frame.light;
         Self {
-            enabled:[l.sources[0]>0.015 && l.sources[3]<0.991, l.ceiling>0.01, l.sources[1]>0.01],
+            enabled:[l.sources[0]>0.015 && l.sources[3]<0.991, l.ceiling>0.01, l.sources[1]>0.01,
+                l.sources[0]>0.015 && l.hall_curtain<0.992 && frame.visible_wings & super::interior::LIVING!=0],
             // The analytic drape aperture changes every frame without re-baking the room.
             slope:l.slope, joints:[p.joints[0],p.joints[2],p.joints[3]], drawers:p.drawers, lounge:p.lounge,
-            shade:l.desk_lamp, cup:(!frame.carried[0]).then_some(p.cup),
+            opponent:p.opponent, door:p.home[0], shade:l.desk_lamp, cup:(!frame.carried[0]).then_some(p.cup),
             remote:(!frame.carried[1]).then_some(p.remote), accessories:p.accessories,
             hinges:[p.pack_fold,p.smoking[2]],
-            games:p.games, books:p.books,
+            games:p.games, books:p.books, chess:(p.chess.lid,p.chess.pieces.clone()),
         }
     }
 
-    fn views(&self) -> [Mat4;3] {
+    fn views(&self) -> [Mat4;4] {
         // Shear the sun's parallel rays onto the actual opening. This keeps
         // the 768 texels on the light shaft instead of the full 6 m shell.
         let [rise,drift]=self.slope;
@@ -55,7 +59,14 @@ impl Casters {
         let bulb=self.shade.w_axis.truncate();
         let lamp=Mat4::perspective_rh_gl(2.*1.65_f32.atan(),1.,0.039,1.8)*
             Mat4::look_at_rh(bulb,bulb-self.shade.y_axis.truncate(),-self.shade.z_axis.truncate());
-        [window,ceiling,lamp]
+        let dx=0.26-drift;
+        let hall=Mat4::from_cols_array(&[
+            1./2.3,0.,0.,0.,
+            0.,1./1.30,0.,0.,
+            -dx/2.3,-rise/1.30,-1./3.6,0.,
+            (9.74*dx-1.23)/2.3,(9.74*rise-1.44)/1.30,9.74/3.6-1.,1.,
+        ]);
+        [window,ceiling,lamp,hall]
     }
 }
 
@@ -81,7 +92,7 @@ impl Cache {
         let uniform=|name| gl.get_uniform_location(program,name);
         let key=Casters::new(frame);
         let active=uniform("shadowMask");
-        gl.uniform_3_f32(active.as_ref(),0.,0.,0.);
+        gl.uniform_4_f32(active.as_ref(),0.,0.,0.,0.);
         if self.failed || !key.enabled.contains(&true) || active.is_none() { return None; }
         if self.atlas.is_none() {
             match Shadow::sized(gl,SIZE) {
@@ -111,16 +122,15 @@ impl Cache {
             gl.clear(glow::DEPTH_BUFFER_BIT);
             let pass=uniform("shadowPass");
             let vp=uniform("vp");
-            gl.uniform_2_f32(uniform("carried").as_ref(),frame.carried[0] as u8 as f32,frame.carried[1] as u8 as f32);
             for (i,matrix) in key.views().iter().enumerate() {
                 if !key.enabled[i] { continue; }
                 let (x,y,size)=TILES[i];
                 gl.viewport(x,y,size,size);
                 gl.uniform_1_i32(pass.as_ref(),i as i32+1);
                 gl.uniform_matrix_4_f32_slice(vp.as_ref(),false,&matrix.to_cols_array());
-                gl.uniform_matrix_4_f32_slice(uniform(["sunView","pendantView","taskView"][i]).as_ref(),
+                gl.uniform_matrix_4_f32_slice(uniform(["sunView","pendantView","taskView","hallView"][i]).as_ref(),
                                               false,&matrix.to_cols_array());
-                mesh.draw_opaque(gl,*matrix,true);
+                mesh.draw_opaque(gl,*matrix,None,program,&frame.pose.chess);
             }
             gl.uniform_1_i32(pass.as_ref(),0);
             gl.uniform_matrix_4_f32_slice(vp.as_ref(),false,&frame.matrix.to_cols_array());
@@ -132,7 +142,7 @@ impl Cache {
         }
         let cached=&self.last.as_ref()?.0;
         let enabled=cached.enabled.map(|v| v as u8 as f32);
-        gl.uniform_3_f32_slice(active.as_ref(),&enabled);
+        gl.uniform_4_f32_slice(active.as_ref(),&enabled);
         Some(RoomAtlas {depth:atlas.depth,views:cached.views(),enabled})
     }
 }

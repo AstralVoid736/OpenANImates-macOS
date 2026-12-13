@@ -15,8 +15,8 @@ uniform mat4 roomWorld;
 uniform mat4 deskLamp;
 uniform float roomSash;
 uniform vec2 roomSlope;
-uniform vec3 roomMask;
-uniform mat4 roomSun,roomPendant,roomTask;
+uniform vec4 roomMask;
+uniform mat4 roomSun,roomPendant,roomTask,roomHall;
 uniform sampler2D cameraDepth;
 uniform vec4 roomStrip;
 uniform vec4 roomSources; // outdoor level, desk lamp, pendant, curtain travel
@@ -118,6 +118,14 @@ void main() {
             float wash=1./(1.+.97*dot(band,band));
             vec3 bounceColor=mix(roomStrip.rgb,vec3(dot(roomStrip.rgb,vec3(.27,.64,.09))),.32);
             roomTint+=bounceColor*(.211+.456*wash)*(.86+.32*max(n.y,0.));
+        }
+        if(p.z>2.91){
+            vec3 ray=sunward(roomSlope);
+            float shaft=panorama(p,ray);
+            if(shaft>.001 && roomMask.w>.5)
+                shaft*=1.-.91*roomShadow(roomHall,vec3(0.,1280.,768.),p,.00038);
+            vec3 living=livingLight(p,n,ray,day,shaft,1.);
+            roomTint=mix(roomTint,living,smoothstep(2.91,3.09,p.z));
         }
         vec3 over=max(roomTint-1.,vec3(0.));
         roomTint=min(roomTint,vec3(1.))+over/(1.+4.*over);

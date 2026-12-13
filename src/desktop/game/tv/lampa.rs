@@ -1,0 +1,266 @@
+//! Only the hidden Lampa window sends pixels. There is no desktop capture or TCP listener.
+use super::{Command,Shared,tr};
+use super::super::{Mat4,Vec3,vec3};
+use eframe::egui::{self,Align2,Color32 as Ink,FontId,Key,Pos2,Rect,Sense,vec2};
+use super::super::screens::{WIDTH,HEIGHT};
+use serde_json::json;
+use std::io::{BufRead,BufReader,Read,Write};
+use std::path::PathBuf;
+use std::process::{ChildStdout,Stdio};
+use std::sync::{Arc,mpsc::{Receiver,RecvTimeoutError}};
+use std::time::{Duration,Instant};
+
+const STARTUP:Duration=Duration::from_secs(120);
+
+fn loading(line:&[u8])->Option<String> {
+    let mut fields=std::str::from_utf8(line.strip_prefix(b"OA-LOAD ")?).ok()?.split_ascii_whitespace();
+    let stage=fields.next()?;
+    let bytes=fields.next()?.parse::<u32>().ok()?;
+    let title=match stage {
+        "page"=>tr("Открываю Lampa…","Opening Lampa…"),
+        "retry"=>tr("Ошибка сети, повторяю…","Network error, retrying…"),
+        "bundle"=>tr("Загрузка Lampa","Downloading Lampa"),
+        "catalog"=>tr("Открываю каталог…","Opening catalog…"),
+        "frame"=>tr("Ожидаю изображение…","Waiting for picture…"),
+        _=>return None,
+    };
+    Some(if stage=="bundle" && bytes>0 {
+        format!("{title} · {} {}",bytes/1024,tr("КиБ","KiB"))
+    } else {title.to_owned()})
+}
+
+fn executable()->PathBuf {
+    if let Some(path)=std::env::var_os("OPENANIMATES_ELECTRON").map(PathBuf::from).filter(|p|p.is_absolute()) {
+        return path;
+    }
+    #[cfg(target_os="macos")]
+    {
+        let path=PathBuf::from("/Applications/Electron.app/Contents/MacOS/Electron");
+        if path.is_file() { return path; }
+    }
+    #[cfg(target_os="windows")]
+    if let Some(path)=std::env::current_exe().ok().and_then(|p|p.parent().map(|dir|dir.join("electron/electron.exe"))) {
+        if path.is_file() { return path; }
+    }
+    PathBuf::from(if cfg!(target_os="windows") {"electron.exe"} else {"electron"})
+}
+
+// Same corner order and UVs as the glass quad in hall.py.
+fn at_pixel(screen:Rect,matrix:Mat4,point:Pos2)->Option<(u32,u32)> {
+    let p=(point-screen.center())*2.;
+    let ndc=vec3(p.x/screen.width(),-p.y/screen.height(),0.);
+    let inv=matrix.inverse();
+    let start=inv.project_point3(ndc-Vec3::Z);
+    let dir=inv.project_point3(ndc)-start;
+    if dir.x<0.00001 { return None; }
+    let hit=start+dir*((3.729-start.x)/dir.x);
+    let u=(hit.z-6.33)/2.24;
+    let v=(2.145-hit.y)/1.26;
+    if !(0.0..1.).contains(&u) || !(0.0..1.).contains(&v) { return None; }
+    Some(((u*WIDTH as f32) as u32,(v*HEIGHT as f32) as u32))
+}
+
+impl super::Tv {
+    fn key(&self,key:&str) {
+        self.send(Command::Remote(json!({"op":"key","key":key})));
+    }
+
+    fn mouse(&self,kind:&str,(x,y):(u32,u32),dy:f32) {
+        self.send(Command::Remote(json!({"op":"mouse","kind":kind,"x":x,"y":y,"dy":dy,
+            "down":self.pressed.is_some()})));
+    }
+
+    pub(in crate::ui::game) fn release_mouse(&mut self) {
+        if let Some(at)=self.pressed.take() { self.mouse("mouseReleased",at,0.); }
+    }
+
+    pub(super) fn remote(&mut self,host:&egui::Ui,screen:Rect,matrix:Mat4,open:bool) {
+        let ctx=host.ctx();
+        let k=((screen.width()-18.)/696.).min(screen.height()/480.).clamp(0.35,1.20);
+        let size=vec2(696.,54.)*k;
+        let pos=screen.center_bottom()-vec2(size.x*0.5,size.y+12.*k);
+        let bar=Rect::from_min_size(pos,size);
+        let wait=self.picture().is_none();
+        if open {
+            ctx.input(|i|{
+                if !i.focused || i.key_pressed(Key::Escape) {
+                    self.release_mouse();
+                    if i.focused { self.visible=false; }
+                    return;
+                }
+                if wait { return; }
+                if i.pointer.secondary_pressed() { self.key("Backspace"); }
+                for event in &i.events {
+                    match event {
+                        egui::Event::Key{key,pressed:true,modifiers,..} if !modifiers.command && !modifiers.alt=>{
+                            let name=match key {
+                                Key::ArrowUp=>"ArrowUp",Key::ArrowDown=>"ArrowDown",
+                                Key::ArrowLeft=>"ArrowLeft",Key::ArrowRight=>"ArrowRight",
+                                Key::Enter=>"Enter",Key::Backspace=>"Backspace",Key::Tab=>"Tab",
+                                Key::Delete=>"Delete",Key::Space=>"Space",_=>continue,
+                            };
+                            self.key(name);
+                        }
+                        egui::Event::Text(value)|egui::Event::Paste(value) if value!=" "=>{
+                            let value=value.chars().take(512).collect::<String>();
+                            self.send(Command::Remote(json!({"op":"text","value":value})));
+                        }
+                        _=>{}
+                    }
+                }
+                let at=i.pointer.interact_pos().filter(|p|!bar.contains(*p))
+                    .and_then(|p|at_pixel(screen,matrix,p));
+                if let Some(at)=at {
+                    if i.pointer.delta().length_sq()>0. {
+                        if self.pressed.is_some() {self.pressed=Some(at);}
+                        self.mouse("mouseMoved",at,0.);
+                    }
+                    if i.pointer.primary_pressed() {
+                        self.pressed=Some(at);
+                        self.mouse("mousePressed",at,0.);
+                    }
+                    if i.raw_scroll_delta.y.abs()>0. {
+                        self.mouse("wheel",at,-i.raw_scroll_delta.y.clamp(-480.,480.));
+                    }
+                }
+                if !i.pointer.primary_down() {self.release_mouse();}
+            });
+        }
+        if !self.visible {return;}
+        if wait {
+            let p=host.painter();
+            let at=screen.center()-vec2(0.,screen.height()*0.05);
+            let label=self.session.as_ref().and_then(|s|s.state.lock().ok()?.message.clone())
+                .unwrap_or_else(||tr("Запускаю Lampa…","Starting Lampa…").into());
+            p.text(at,Align2::CENTER_CENTER,label,
+                FontId::proportional(21.*k),Ink::from_rgb(170,230,207));
+        }
+        egui::Area::new(egui::Id::new("lampa-remote")).order(egui::Order::Foreground)
+            .fixed_pos(pos).default_size(size).movable(false).fade_in(false).show(ctx,|ui|{
+            ui.set_min_size(size);
+            let p=ui.painter().clone();
+            let rect=|x,w|Rect::from_min_size(pos+vec2(x,8.)*k,vec2(w,38.)*k);
+            let white=Ink::from_rgb(248,246,241);
+            let mint=Ink::from_rgb(170,230,207);
+            let button=|x:f32,w:f32,title:&str|{
+                let area=rect(x,w);
+                let resp=ui.interact(area,ui.id().with(x.to_bits()),Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                p.rect_filled(area,8.,if resp.hovered(){Ink::from_rgb(68,79,95)}else{Ink::from_rgb(46,54,67)});
+                p.text(area.center(),Align2::CENTER_CENTER,title,FontId::proportional(14.*k),white);
+                resp.clicked()
+            };
+            p.rect_filled(bar,16.,Ink::from_rgba_unmultiplied(25,30,39,247));
+            p.text(rect(14.,90.).center(),Align2::CENTER_CENTER,if wait {"Lampa…"} else {"Lampa"},
+                FontId::proportional(20.*k),mint);
+            if button(112.,82.,tr("Назад","Back")) { self.key("Backspace"); }
+            p.text(rect(202.,145.).center(),Align2::CENTER_CENTER,"←  ↑  ↓  →    Enter",FontId::proportional(14.*k),white);
+            if button(354.,37.,"−") {self.volume=self.volume.saturating_sub(5);}
+            p.text(rect(392.,54.).center(),Align2::CENTER_CENTER,format!("{}%",self.volume),FontId::proportional(14.*k),white);
+            if button(447.,37.,"+") {self.volume=(self.volume+5).min(100);}
+            if button(493.,79.,tr("Стоп","Stop")) {
+                self.release_mouse();
+                self.session=None;
+                self.title.clear();
+            }
+            if button(580.,108.,tr("Скрыть  Esc","Hide  Esc")) {
+                self.release_mouse();
+                self.visible=false;
+            }
+        });
+    }
+}
+
+fn frames(output:ChildStdout,state:&Shared)->std::io::Result<()> {
+    let mut pipe=BufReader::new(output);
+    let mut reuse=None;
+    let mut line=Vec::new();
+    loop {
+        // Electron launchers can print diagnostics to stdout. Only scan
+        // between frames, never inside the fixed-size bitmap payload.
+        line.clear();
+        if pipe.by_ref().take(8192).read_until(b'\n',&mut line)?==0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Some(message)=loading(&line) {
+            state.lock().unwrap().message=Some(message);
+            continue;
+        }
+        if !line.ends_with(b"OA-TV\n") { continue; }
+        let mut bytes=reuse.take().unwrap_or_else(||vec![0u8;WIDTH*HEIGHT*4]);
+        pipe.read_exact(&mut bytes)?;
+        let mut s=state.lock().unwrap();
+        s.loaded=true;
+        s.message=None;
+        let old=s.picture.replace(Arc::new(bytes));
+        drop(s);
+        reuse=old.and_then(|frame|Arc::try_unwrap(frame).ok());
+    }
+}
+
+pub(super) fn play(gain:u8,rx:Receiver<Command>,state:&Shared)->Result<(),String> {
+    let dir=tempfile::Builder::new().prefix("openanimates-tv-").tempdir().map_err(|e|e.to_string())?;
+    let script=dir.path().join("lampa.cjs");
+    std::fs::write(&script,include_bytes!("lampa.cjs")).map_err(|e|e.to_string())?;
+    let mut app=std::process::Command::new(executable());
+    app.arg(script).arg(gain.to_string())
+        .env_remove("ELECTRON_RUN_AS_NODE").env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        app.creation_flags(0x08000000);
+    }
+    let missing=tr("Нужен Electron. Укажи путь в OPENANIMATES_ELECTRON",
+                   "Electron required. Set OPENANIMATES_ELECTRON to its path");
+    let mut child=app.spawn().map_err(|e|format!("{missing} ({e})"))?;
+    let output=child.stdout.take().unwrap();
+    let mut input=child.stdin.take().unwrap();
+    let start=Instant::now();
+    std::thread::scope(|scope| {
+        let reader=scope.spawn(move ||frames(output,state));
+        let result=loop {
+            if reader.is_finished() || child.try_wait().ok().flatten().is_some() { break Err(None); }
+            if start.elapsed()>STARTUP && !state.lock().unwrap().loaded {
+                break Err(Some(tr("Lampa не загрузилась за 2 минуты","Lampa timed out after 2 minutes")));
+            }
+            let message=match rx.recv_timeout(Duration::from_millis(75)) {
+                Err(RecvTimeoutError::Disconnected)=>break Ok(()),
+                Err(RecvTimeoutError::Timeout)=>continue,
+                Ok(Command::Remote(message))=>message,
+                Ok(Command::Volume(value))=>json!({"op":"volume","value":value}),
+                Ok(Command::Pause(_)|Command::Seek(_))=>continue,
+            };
+            if writeln!(input,"{message}").is_err() {
+                break Err(None);
+            }
+        };
+        // EOF asks Electron to flush the private profile and quit. Bound the
+        // shutdown time even if a page or the renderer has stopped responding.
+        drop(input);
+        let deadline=Instant::now()+Duration::from_millis(950);
+        while Instant::now()<deadline && matches!(child.try_wait(),Ok(None)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !matches!(child.try_wait(),Ok(Some(_))) { let _=child.kill(); }
+        let code=child.wait().ok().and_then(|s|s.code());
+        let _=reader.join();
+        result.map_err(|reason| {
+            let message=reason.unwrap_or_else(||match code {
+                Some(2)=>tr("Ошибка запуска Electron","Electron initialization failed"),
+                Some(3)=>tr("Процесс отрисовки Lampa завершился","Lampa renderer exited"),
+                Some(4)=>tr("Неверный размер кадра Lampa","Invalid Lampa frame size"),
+                Some(5)=>tr("Не удалось открыть lampa.app","Could not open lampa.app"),
+                Some(6)=>tr("Lampa не загрузила каталог","Lampa catalog did not load"),
+                Some(8)=>tr("Не удалось скачать скрипт Lampa","Could not download the Lampa script"),
+                _=>tr("Потеряна связь с Lampa","Lost connection to Lampa"),
+            });
+            let stage=state.lock().ok().and_then(|s|s.message.clone());
+            eprintln!("OpenANImates Lampa: {message} (exit {code:?}, stage {stage:?})");
+            match (reason,stage) {
+                (Some(_),Some(last))=>format!("{message} · {last}"),
+                _=>message.to_owned(),
+            }
+        })
+    })
+}

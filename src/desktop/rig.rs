@@ -16,6 +16,9 @@ mod arm_stance;
 mod leg;
 #[path = "seat_motion.rs"]
 mod seat_motion;
+#[cfg(feature="desktop")]
+#[path = "interaction_pose.rs"]
+mod interaction_pose;
 #[path = "grab.rs"]
 pub(super) mod grab;
 #[path = "touch_pose.rs"]
@@ -34,6 +37,8 @@ mod correctives;
 pub(super) mod intro;
 #[path = "garment_fit.rs"]
 mod garment_fit;
+#[cfg(feature="desktop")]
+pub(super) use garment_fit::closest_point_on_triangle;
 
 const LIMIT: usize = 128 * 1024 * 1024;
 const LIMIT_FACES: usize = 250_000;
@@ -119,13 +124,68 @@ pub struct Clip {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CarryKind { Shoulder, Cradle }
 
+#[derive(Clone, Copy)]
+pub(super) struct KettleGrip {
+    // Handle centre and orientation relative to the companion's standing frame.
+    pub centre: Vec3,
+    pub rotation: Quat,
+    pub radius: f32,
+    pub spout_from_grip: Vec3,
+    pub clearance: f32,
+    pub load: f32,
+    pub weight: f32,
+    pub reach: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BeanbagPose {
+    pub time: f32,
+    pub drop: f32,
+    pub height: f32,
+    pub table_edge:f32,
+    // Both endpoints are relative to the moving pelvis, in its facing frame.
+    pub aisle: Vec3,
+    pub seat: Vec3,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RelaxPose {
+    pub time:f32,
+    pub bed:bool,
+    pub together:bool,
+    pub feet_down:bool,
+    pub pivot:Vec3,
+    pub yaw:f32,
+    pub aisle:Vec3,
+    pub sit:f32,
+    pub swing:f32,
+    pub tilt:f32,
+    pub roll:f32,
+    pub bath:bool,
+    pub bath_turn:f32,
+    pub transfer:f32,
+    pub rim:Vec3,
+    pub feet:f32,
+}
+
+impl RelaxPose {
+    pub fn rotation(self)->Quat {
+        Quat::from_rotation_y(self.yaw)*Quat::from_rotation_z(self.roll)*Quat::from_rotation_x(self.tilt)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct RoomMotion {
+    pub relax: Option<RelaxPose>,
+    pub perch: Option<BeanbagPose>,
+    pub chess_reach: Option<(Vec3,f32,f32)>,
     pub carry: Option<(CarryKind,f32)>,
-    pub serving: Option<(Vec3,f32)>,
+    pub serving: Option<KettleGrip>,
+    pub fixture: Option<(Vec3,f32,bool)>,
     pub idle: f32,
     pub rear: bool,
     pub phase: f32,
+    pub travel:Vec3,
     pub stride: f32,
     pub weight: f32,
     pub bed: f32,
@@ -168,6 +228,8 @@ pub struct Rig {
     pub(super) live_weight_shift: f32,
     pub(super) live_support: f32,
     pub(super) room_pose: Option<RoomMotion>,
+    #[cfg(feature="desktop")]
+    pub(super) interaction:Option<Arc<super::interactions::Pose>>,
     rest_ankles: [Option<Mat4>;2],
     /// Welcome mini-dance with spin followed by calm neutral
     /// idle sway `(elapsed_sec, weight)`, fading smoothly into OpenANI-1 live motion when ready.
@@ -210,6 +272,7 @@ pub struct Rig {
     hit_nodes: Vec<Option<Target>>,
     center: Vec3,
     rest_hips: Vec3,
+    rest_torso:f32,
     turn_pivots: [Vec3; 2],
     scale: f32,
     ground_y: f32,
@@ -3201,6 +3264,8 @@ impl Rig {
             live_weight_shift: 0.0,
             live_support: 0.0,
             room_pose: None,
+            #[cfg(feature="desktop")]
+            interaction:None,
             rest_ankles: [None;2],
             warmup: None,
             to_tpose: Default::default(),
@@ -3241,6 +3306,7 @@ impl Rig {
             hit_nodes,
             center: Vec3::ZERO,
             rest_hips: Vec3::ZERO,
+            rest_torso:0.635,
             turn_pivots: [Vec3::ZERO; 2],
             scale: 1.,
             ground_y: 0.,
@@ -3301,6 +3367,9 @@ impl Rig {
             .get("hips")
             .map_or(rig.center, |&hips| neutral_pre[hips].w_axis.truncate());
         rig.scale = 2. / norm_extent;
+        if let Some(&head)=rig.bones.get("head") {
+            rig.rest_torso=(neutral_pre[head].w_axis.y-rig.rest_hips.y).clamp(0.38,0.92);
+        }
         rig.turn_pivots = [("leftToes", "leftFoot"), ("rightToes", "rightFoot")].map(|(toe, foot)| {
             rig.bones.get(toe).or_else(|| rig.bones.get(foot))
                 .map_or(Vec3::ZERO, |&i| rig.scaled(neutral_pre[i].w_axis.truncate()) * 0.45)
@@ -5538,10 +5607,21 @@ impl Rig {
         self.evaluate_inner(clip, state, reach, motion, None, false, Some(nylon), Some(skirt), Some(grab))
     }
     #[cfg(feature = "desktop")]
+    pub(super) fn room_dimensions(&self)->[f32;2] {
+        [(self.rest_hips.y-self.ground_y).clamp(0.4,1.42),self.rest_torso]
+    }
+
+    #[cfg(feature = "desktop")]
     pub(super) fn can_carry(&self) -> bool {
         self.bones.contains_key("hips") && self.rest_ankles.iter().all(Option::is_some)
             && ["leftUpperArm","rightUpperArm","leftHand","rightHand"].iter()
                 .all(|&name| self.bones.contains_key(name))
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn can_reach_prop(&self) -> bool {
+        ["rightUpperArm","rightLowerArm","rightHand"].iter()
+            .all(|&name| self.bones.contains_key(name))
     }
 
     pub(super) fn room_look(&self, (point,weight): (Vec3,f32)) -> (Vec3,f32) {
@@ -5874,7 +5954,7 @@ impl Rig {
                 && self.act.is_none()
                 && self.knock_time.is_none()
         });
-        let ledge_motion = state.ledge_seat_blend > 0.
+        let ledge_motion = self.room_pose.is_none() && state.ledge_seat_blend > 0.
             && motion.is_none() && clip.is_none() && self.act.is_none()
             && self.knock_time.is_none() && state.activity() != Activity::Dance;
         let live_mix = if live.is_some() {
@@ -5932,12 +6012,16 @@ impl Rig {
                 self.apply_live(pose, &mut local);
             }
             world = self.world(&local);
+            // The resident already eases out of idle on contact. Preserve that
+            // ramp so a pat doesn't snap the hips back between the feet.
+            let room_pat = self.room_pose.is_some() && !state.hammer
+                && state.contact.as_ref().is_some_and(|c| c.target == Target::Head);
             if (self.live_weight_shift > 1e-4 || self.live_support.abs() > 1e-4)
                 && state.activity() == Activity::Idle
                 && self.room_pose.is_none_or(|r| r.idle>0.001 && r.carry.is_none() && r.bed==0.)
                 && !turn.active()
-                && reach.is_none()
-                && state.contact.is_none() && state.avatar_swap_time.is_none()
+                && (room_pat || (reach.is_none() && state.contact.is_none()))
+                && state.avatar_swap_time.is_none()
                 && !grab.as_deref().is_some_and(|g| g.active())
                 && warmup_active.is_none()
                 && task_frame.is_none()
@@ -5981,13 +6065,21 @@ impl Rig {
                         || matches!(k.as_str(), "aa" | "ih" | "ou" | "ee" | "oh"))
             })
         });
-        // Keep generated gestures and phonemes in charge. The silent layer
-        // uses expression shapes only, so it can never invent lip sync.
-        let quiet_room = self.room_pose.filter(|r| r.carry.is_none())
-            .filter(|_| state.activity()==Activity::Idle && !turn.active()
-                && state.contact.is_none() && reach.is_none() && state.avatar_swap_time.is_none()
-                && warmup_active.is_none() && task_frame.is_none() && !grab.as_deref().is_some_and(|g| g.active()))
-            .map_or(0.,|_| live.map_or(0.,|p| body_mix*p.room_idle.unwrap_or(1.)));
+        // A touch starts from the same low shoulders as the preceding idle
+        // frame. Correct the base before posing either arm, never after IK.
+        let room_rest = self.room_pose.filter(|r| r.carry.is_none() && r.serving.is_none() && r.fixture.is_none())
+            .filter(|_| state.activity() == Activity::Idle && !turn.active()
+                && state.avatar_swap_time.is_none() && warmup_active.is_none() && task_frame.is_none())
+            .map_or(0., |_| live.map_or(0., |p| body_mix * p.room_idle.unwrap_or(1.)));
+        if let Some(bands) = garment.as_ref().filter(|_| room_rest > 0.001
+            && !live.is_some_and(|pose| pose.hem_contact)) {
+            self.relax_room_arms(&mut local, &mut world, bands, room_rest);
+        }
+        // The silent layer uses expression shapes only, so it cannot invent lip sync.
+        let quiet_room = if state.contact.is_none() && reach.is_none()
+            && !grab.as_deref().is_some_and(|g| g.active()) {
+            room_rest * (1. - state.affection)
+        } else { 0. };
         if quiet_room>0.001 && state.reaction()==Reaction::Neutral
             && self.speech==super::SpeechPose::default() && !live_mouth
         {
@@ -6015,8 +6107,9 @@ impl Rig {
             && self.knock_time.is_none() && warmup_active.is_none()
             && state.activity() == Activity::Idle && state.avatar_swap_time.is_none()
             && state.effect().is_none() && !turn.active()
+            && self.room_pose.is_none_or(|p| p.carry.is_none() && p.serving.is_none() && p.fixture.is_none())
         {
-            grab.as_deref_mut().map(|g| g.response(state))
+            grab.as_deref_mut().map(|g| g.response(state, self.room_pose.is_some()))
         } else { None };
         let mut speech_mouth_open = 0f32;
         if motion.is_none() {
@@ -6140,9 +6233,6 @@ impl Rig {
                 if let Some(simulation) = skirt.as_deref().filter(|_| live.is_some() && !turn.active()) {
                     self.include_skirt_motion(&mut bands, &world, state, simulation);
                 }
-                if quiet_room>0.001 {
-                    self.relax_room_arms(&mut local,&mut world,&bands,quiet_room);
-                }
                 self.clear_arms(&mut local, &mut world, &bands);
             }
             let authored = world.clone();
@@ -6153,7 +6243,8 @@ impl Rig {
                 if name.starts_with("look") {
                     continue;
                 }
-                let strength = Expression::strength_for(name, state, Vec3::ZERO);
+                let strength = Expression::strength_for(name, state, Vec3::ZERO,
+                    touch.as_ref().map_or(0., |r| r.ease_eyes));
                 if strength > 0. {
                     let e = vrm_channels.entry(name.clone()).or_insert(0.);
                     *e = e.max(strength);
@@ -6241,7 +6332,7 @@ impl Rig {
                 let mut pole_override: Option<(Vec3, f32)> = None;
                 let to = if let Some((_, p)) = reach.filter(|(t, _)| *t == part && grab.is_none()) {
                     Some(p)
-                } else if !foot
+                } else if !foot && self.room_pose.is_none()
                     && state.pet_joy() > 0.
                     && self.knock_time.is_none()
                     && !matches!(state.activity(), Activity::Lift(_))
@@ -6416,6 +6507,19 @@ impl Rig {
         if let Some(time) = self.knock_time.filter(|_| act.is_none()) {
             self.apply_knock(&mut local, &mut world, &mut vrm_channels, time);
         }
+        #[cfg(feature="desktop")]
+        if let Some(frame)=&self.interaction {
+            for (name,&value) in &frame.expressions {
+                let channel=vrm_channels.entry(name.clone()).or_default();
+                *channel=channel.max(value);
+            }
+            if frame.look.length_squared()>0. {
+                for (key,value) in [("lookLeft",frame.look.x),("lookRight",-frame.look.x),
+                        ("lookUp",frame.look.y),("lookDown",-frame.look.y)] {
+                    vrm_channels.insert(key.to_owned(),value.max(0.));
+                }
+            }
+        }
         self.apply_vrm_face(&mut weights, &vrm_channels, speech_mouth_open);
         let mut launch_window = None;
         let mut notebook = None;
@@ -6497,10 +6601,29 @@ impl Rig {
                 }
             }
         }
+        // Solve direct contacts on the pose the player actually picked. The
+        // previous frame and the release blend must share this same space.
+        if let Some(pose) = self.room_pose.filter(|p| motion.is_none() && clip.is_none()
+            && p.carry.is_none() && state.avatar_swap_time.is_none()) {
+            if let Some(relax)=pose.relax {
+                self.relax_pose(&mut local,&mut world,relax);
+            } else if let Some(perch)=pose.perch {
+                self.beanbag_pose(&mut local,&mut world,perch);
+            } else if let Some((angle, t)) = pose.pivot {
+                self.turn_step(&mut local, &mut world, angle, t);
+            } else if pose.weight > 0.001 {
+                self.walk_cycle(&mut local, &mut world, pose);
+            }
+        }
         if let Some(sample) = motion {
             self.clip_ground(&mut local, &mut world, sample.foot_ik);
         } else if ledge_motion {
             self.sit_on_ledge(&mut local, &mut world, state, reach.map(|(target, _)| target));
+        }
+        #[cfg(feature="desktop")]
+        if let Some(frame)=self.interaction.as_deref().filter(|_|motion.is_none()
+            && clip.is_none() && self.act.is_none() && state.avatar_swap_time.is_none()) {
+            self.apply_interaction(&mut local,&mut world,frame);
         }
         let used_grab = grab.is_some();
         if let Some(grab) = grab.as_deref_mut() {
@@ -6562,10 +6685,13 @@ impl Rig {
                     0.
                 } else {
                     (1. - limb_w).clamp(0., 1.) * (1. - 0.55 * carry).clamp(0., 1.)
+                        * (1. - touch.as_ref().map_or(0., |r| r.quiet_gaze))
                         * (1. - notebook.as_ref().map_or(0., |n| n.attention))
                         * (1. - launch_window.as_ref().map_or(0., |w| w.attention))
                         * (1. - turn.attention.max(turn.lead.abs()))
                 };
+                #[cfg(feature="desktop")]
+                let free=free*self.interaction.as_ref().map_or(1.,|p|p.gaze);
                 let (look_yaw, look_pitch) = self.look
                     .filter(|(_, w)| *w > 0. && free > 0.)
                     .map_or((0., 0.), |(point, weight)| {
@@ -6628,7 +6754,7 @@ impl Rig {
                             if !low.starts_with("look") && !low.starts_with("eyelook") {
                                 continue;
                             }
-                            let mut strength = Expression::strength_for(name, state, eye_gaze);
+                            let mut strength = Expression::strength_for(name, state, eye_gaze, 0.);
                             if binary {
                                 strength = if strength >= 0.5 { 1. } else { 0. };
                             }
@@ -6652,42 +6778,32 @@ impl Rig {
             self.curtain_pose(&mut local, &mut world, time);
         } else if let Some(pose) = self.room_pose {
             if let Some((kind,amount)) = pose.carry {
-                if pose.bed>0. {
+                if let Some(bed)=pose.relax.filter(|s|s.bed) {
                     // Both poses start from the same live skeleton. Blend joint
                     // rotations, never the positions of two skinned meshes.
                     if amount>0. {
                         let mut held=local.clone();
                         self.carry_pose(&mut held,&mut world,kind,1.);
                         self.world_into(&local,&mut world);
-                        self.bed_pose(&mut local,&mut world,1.,true);
+                        self.relax_pose(&mut local,&mut world,bed);
                         for (dst,src) in local.iter_mut().zip(held) {
                             dst.r=dst.r.slerp(src.r,amount).normalize();
                             dst.t=dst.t.lerp(src.t,amount);
                         }
                         self.world_into(&local,&mut world);
                     } else {
-                        self.bed_pose(&mut local,&mut world,1.,true);
+                        self.relax_pose(&mut local,&mut world,bed);
                     }
                 } else {
                     self.carry_pose(&mut local,&mut world,kind,amount);
                 }
-            } else if pose.bed>0. {
-                self.bed_pose(&mut local,&mut world,pose.bed,state.contact.is_none());
-            } else if let Some((angle,t))=pose.pivot {
-                self.turn_step(&mut local,&mut world,angle,t);
-            } else if pose.weight>0.001 {
-                self.walk_cycle(&mut local,&mut world,pose);
             }
-            if let (Some((goal,weight)),[Some(a),Some(b),Some(c)])=(pose.serving,
-                ["rightUpperArm","rightLowerArm","rightHand"].map(|name| self.bones.get(name).copied())) {
-                let mut origin=self.middle();
-                origin.y=self.ground_y;
-                let wrist=world[c].w_axis.truncate().lerp(origin+goal,weight);
-                self.solve_end(&mut local,&mut world,[a,b,c],wrist,Vec3::new(-0.74,-0.72,-0.2));
-                if let Some(hand)=self.hands.iter().find(|h| h.side=="right") {
-                    hand.grip_edge(self,&mut local,0.87*weight);
-                    self.world_into(&local,&mut world);
-                }
+            if let Some((point,weight,pinch))=pose.chess_reach {
+                self.move_chess_piece(&mut local,&mut world,point,weight,pinch);
+            } else if let Some(grip)=pose.serving {
+                self.hold_kettle(&mut local,&mut world,grip);
+            } else if let Some((point,weight,press))=pose.fixture {
+                self.reach_fixture(&mut local,&mut world,point,weight,press);
             }
         }
         if !self.correctives.is_empty() || !self.twists.is_empty() {
@@ -6745,6 +6861,9 @@ impl Rig {
         model.feet = self.foot_segments(&world);
         if let Some((kind,_))=self.room_pose.and_then(|r| r.carry) {
             model.carry_points=self.carry_points(&world,kind);
+        }
+        if let Some(grip)=self.room_pose.and_then(|r| r.serving) {
+            model.kettle_grip=self.kettle_contact(&world,grip);
         }
         model.launch_window = launch_window;
         model.notebook = notebook.and_then(|n| n.attach(self, &world));
@@ -6880,6 +6999,8 @@ impl Rig {
             && motion.is_none()
             && clip.is_none()
             && state.activity() != Activity::Dance;
+        let track_rear=seat && self.room_pose.is_some()
+            && state.contact.as_ref().is_some_and(|c|c.target==Target::Backside);
         let mut remaining = vec![0usize; group_count];
         let visible = |part: &Primitive| !self.bound || part.tags.visible(state);
         let mut capacity = 0;
@@ -6890,6 +7011,10 @@ impl Rig {
         model.faces.reserve(capacity);
         model.head_axes = self.bones.get("head").map(|&id|
             (hands::rotation(world[id]) * self.rest_rotations[id].inverse()).normalize());
+        if self.room_pose.is_some() {
+            model.limb_axes = ["leftHand", "rightHand", "leftFoot", "rightFoot"].map(|name|
+                self.bones.get(name).map_or(Quat::IDENTITY, |&id| hands::rotation(world[id])));
+        }
         if self.fragments.is_some(){
             model.fragment_faces.reserve(capacity);
         }
@@ -7569,6 +7694,9 @@ impl Rig {
                     model
                         .indexed
                         .push(start.filter(|_| !split).map_or([u32::MAX; 3], |s| [s + t[0], s + t[1], s + t[2]]));
+                    if back_tap && track_rear {
+                        model.rear_faces.push(model.faces.len());
+                    }
                     model.faces.push(Face {
                         vertices,
                         color: face_color,

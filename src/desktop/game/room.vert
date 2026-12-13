@@ -6,7 +6,18 @@ layout(location=4) in vec2 bindingIds;
 layout(location=5) in vec2 occlusion;
 uniform mat4 vp, cup, hand, body, support, pot;
 uniform mat4 games[3], books[2], ashtray, lighter, packBox, cigarette;
-uniform vec4 lounge, liquid, serving, smoking, props;
+uniform mat4 chessBoard, chessLid;
+uniform vec4 men[32];
+uniform int pieceBase;
+uniform vec4 lounge, opponent, liquid, serving, smoking, props;
+uniform vec4 home;
+uniform vec4 zones;
+uniform float hallCurtain;
+uniform vec4 water; // level, duck visibility, player soaking, companion bathing
+uniform bool tubFilling;
+uniform mat4 bathToys[2];
+uniform vec4 splashes[2];
+uniform bool southStage;
 uniform float roomTime, packFold;
 uniform mat4 remoteModel;
 uniform mat4 lampArm, deskLamp;
@@ -20,13 +31,64 @@ out vec3 world, tint, N;
 out vec2 uv;
 out vec2 visibility;
 flat out int kind;
+flat out int assembly;
 flat out float opacity;
 mat2 bend(float a){
     float c=cos(a), s=sin(a);
     return mat2(c,s,-s,c);
 }
+// The outer hem falls below the knees. Raise the inner edge and gather it
+// around the shoulders, leaving the camera just above the collar.
+vec3 wrapThrow(vec2 st) {
+    float u=2.*st.x-1., v=st.y;
+    float shoulder=smoothstep(1.,2.,home.z);
+    float hood=smoothstep(2.,3.,home.z);
+    float upper=smoothstep(.48,1.,v);
+    float sides=smoothstep(.5,.99,abs(u));
+    float knee=smoothstep(.0,.39,v);
+    float angle=u*(1.16+upper*shoulder*.96);
+    float x=sin(angle)*mix(.422,.327-.042*hood,upper);
+    float y=.147+.458*knee+.119*smoothstep(.33,.85,v);
+    float z=-.586+.128*knee+.312*smoothstep(.36,1.,v);
+    float collar=smoothstep(.74,1.,v)*shoulder;
+    float neck=1.-smoothstep(.14,.46,abs(u));
+    y+=upper*shoulder*(.304+.083*hood);
+    y+=collar*(.028-.069*neck+.029*hood*(1.-neck));
+    y-=sides*mix(.124,.043,upper*shoulder);
+    z+=.086*sides+upper*shoulder*(.149*(1.-cos(angle))-.039);
+    z-=hood*.047*smoothstep(.38,.85,v);
+    float ripple=.009*sin(13.*u+3.*v)+.0043*sin(24.*u-5.*v)+.0023*sin(41.*u+2.*v);
+    y+=ripple*(.43+.57*knee);
+    z-=ripple*(1.-knee+upper*shoulder);
+    return vec3(x,y,z);
+}
+// Height and both partial derivatives. Water and foam ride the same waves.
+vec3 tubWave(vec2 p,bool pouring){
+    vec2 d=p-vec2(6.052,5.808);
+    float a=dot(d,vec2(8.,13.))+roomTime*1.77;
+    float b=dot(d,vec2(21.,-7.))-roomTime*2.14;
+    vec3 wave=vec3(.0026*sin(a)+.0016*sin(b),vec2(.0208,.0338)*cos(a)+vec2(.0336,-.0112)*cos(b));
+    if(pouring){
+        vec2 v=p-vec2(6.221,5.22);
+        float r=length(v);
+        float phase=68.*r-14.*roomTime;
+        float fade=.0054/(1.+12.*r*r);
+        wave+=fade*vec3(sin(phase),68.*cos(phase)*v/max(r,.003));
+    }
+    for(int i=0;i<2;++i){
+        vec4 hit=splashes[i];
+        if(hit.w<=0.) continue;
+        vec2 v=p-hit.xy;
+        float r=length(v),u=r-.87*hit.z;
+        float fade=hit.w*(1.-smoothstep(.0,1.55,hit.z))*exp(-58.*u*u)/(1.+2.*r);
+        float h=sin(59.*u);
+        wave+=.016*fade*vec3(h,(59.*cos(59.*u)-116.*u*h)*v/max(r,.005));
+    }
+    return wave*water.x;
+}
 void main(){
     int part=int(bindingIds.y+0.5);
+    assembly=part;
     kind=int(bindingIds.x+0.5);
     opacity=contact.y;
     visibility=clamp(occlusion,0.,1.);
@@ -63,16 +125,42 @@ void main(){
         p.x+=gust*(.084+.044*wave+.026*sin(roomTime*3.75-5.3*point.z));
         p.y+=.029*gust*(1.+wave);
         N.z-=.18*gust*cos(roomTime*2.08+point.z*4.9+slack*2.8);
+    }else if(part==82){
+        // The hem shares U with the cloth. Each hanger follows one fold rigidly.
+        float side=sign(point.x-1.23);
+        bool hanger=kind==46;
+        float u=hanger?round((2.49-abs(point.x-1.23))*5./.422)/5.:uv.x;
+        float v=hanger?0.:(kind==3?uv.y:.977);
+        float width=.422+.213*v+.064*sin(v*6.2831853);
+        float span=mix(width,2.508,hallCurtain);
+        p.x-=side*u*(span-width);
+        if(!hanger){
+            N.x*=width/span;
+            p.z+=.012*side*hallCurtain*u;
+        }
     }else if(part==6){
         p.z+=joints.z;
     }else if(part==7){
         if(contact.x==9.) p.y-=contact.z;
+    }else if(part==83){
+        if(contact.x!=83.){gl_Position=vec4(0.,0.,2.,1.);world=vec3(0.);return;}
+        if(uv0.x>.5){
+            vec3 scale=vec3(1.-contact.z,1.+.26*contact.z,1.+.26*contact.z);
+            vec3 center=vec3(0.,.145,0.);
+            p=center+scale*(p-center);
+            N/=scale;
+        }
+        p=(support*vec4(p,1.)).xyz;
+        N=mat3(support)*N;
     }else if(part==8 || part==9 || part==21 || part==22 || part==23 || part==46 || part==53 || part==54 || part==58 || part==59 || part==60){
         bool carrying=contact.x==23. && (part==21 || part==23);
-        bool assisting=(part==46 || part==59) && contact.z==float(part) && props.w>.002;
+        if(carrying && contact.w==0. && part==23) opacity=contact.z;
+        bool assisting=props.w>.002 && ((part==23 && contact.z<2.) ||
+            ((part==46 || part==59) && contact.z==float(part)));
         bool thumb=part==54 && contact.x==53.;
         if(assisting) opacity=props.w;
-        if(opacity<.002 || (!assisting && !carrying && !thumb && abs(float(part)-contact.x)>.1)){
+        bool toyGrip=part==8 && contact.x==83.;
+        if(opacity<.002 || (!assisting && !carrying && !thumb && !toyGrip && abs(float(part)-contact.x)>.1)){
             gl_Position=vec4(0.,0.,2.,1.);
             world=vec3(0.);
             return;
@@ -86,25 +174,63 @@ void main(){
             p.x+=.028*open;
             p.z+=mix(-.042,.029,smoothstep(.011,.038,point.z))*open;
             p.y+=point.y*.23*open;
-        }else if(part==22){
-            float tips=1.-smoothstep(.005,.062,p.z);
+        }else if(part==22 && uv0.y>1.5 && (uv0.x==1. || uv0.x==5.)){
+            // Opposing hinges keep the two pads together without stretching
+            // the fingertips or driving the index knuckle backwards.
+            bool indexFinger=uv0.x==1.;
+            vec2 pivot=indexFinger?vec2(-.018,.093):vec2(-.034,.093);
             float spread=1.-smoothstep(.24,.96,opacity);
-            p.y+=sign(p.y)*tips*(.013*spread-.002*contact.z);
-            p.x+=.006*tips*spread;
-        }else if(part==21 && !carrying){
-            float tips=1.-smoothstep(.0,.076,p.z);
-            float curl=contact.z==3.?.012:(contact.z==2.?.018:.007);
-            if(contact.z==4.) curl=.003;
-            p.y-=tips*curl*opacity;
-            p.x+=tips*(p.x-.02)*(contact.z==4.?.27:.09)*opacity;
-            N.yz=bend(curl*12.*tips*opacity)*N.yz;
+            // A rigid edge supplies its thickness in metres. Fabric can
+            // compress between the two pads as tension increases.
+            float opening=asin(clamp(-contact.z/.176,0.,.44));
+            float angle=(indexFinger?1.:-1.)*(opening+.152*spread-.018*max(contact.z,0.));
+            angle*=1.-smoothstep(pivot.y-.014,pivot.y+.008,point.z);
+            if(indexFinger){
+                float middle=smoothstep(.004,.036,point.z)*(1.-smoothstep(.036,.061,point.z));
+                p.y-=.010*middle;
+            }
+            p.yz=pivot+bend(angle)*(p.yz-pivot);
+            N.yz=bend(angle)*N.yz;
+        }else if((part==21 || (part==23 && assisting)) && uv0.y>1.5 && !carrying){
+            // The UV tag follows the whole digit, nail included. Rotate the
+            // distal phalanx first, then carry it with the proximal hinge.
+            float outer=(uv0.x-1.)/3.;
+            float close=smoothstep(.43-.14*outer,1.-.08*outer,opacity);
+            float curl=assisting?.65:contact.z==5.?1.:contact.z==6.?.65:contact.z==7.?1.18:
+                       contact.z==4.?.045:contact.z==3.?.24:contact.z==2.?.31:.14;
+            if(uv0.x==5.){
+                float angle=.49*close*curl*(1.-smoothstep(.062,.103,point.z));
+                vec2 pivot=vec2(-.008,.096);
+                p.xz=pivot+bend(angle)*(p.xz-pivot);
+                N.xz=bend(angle)*N.xz;
+                p.y-=.012*close*curl*(1.-smoothstep(.043,.092,point.z));
+            }else{
+                float joint=uv0.x==4.?.043:uv0.x==2.?.0335:.0365;
+                vec2 hinge=vec2(.002,joint);
+                vec2 pivot=vec2(0.,.065);
+                float tip=-.78*curl*close*(1.-smoothstep(joint-.009,joint+.01,point.z));
+                float angle=-curl*close*(.46+.16*outer)*(1.-smoothstep(.055,.073,point.z));
+                p.yz=hinge+bend(tip)*(p.yz-hinge);
+                p.yz=pivot+bend(angle)*(p.yz-pivot);
+                N.yz=bend(angle+tip)*N.yz;
+            }
         }
-        if(thumb){
-            float distal=1.-smoothstep(.012,.053,point.z);
-            vec2 target=vec2(buttons.x*contact.w,buttons.y);
-            p.x+=.018*distal*contact.z*(1.-buttons.z);
-            p.xz+=(target-vec2(.019,.008))*distal*buttons.z;
-            p.y+=distal*(.005*(1.-buttons.z)-.002*buttons.z);
+        if(part==53 || thumb){
+            // Pivot at the thumb base. Slide the whole grip along the remote
+            // for the part of the button travel the thumb cannot reach.
+            vec2 pivot=vec2(.042,.057);
+            vec2 rest=vec2(.019,.008)-pivot;
+            vec2 delta=vec2(buttons.x*contact.w,buttons.y)-pivot;
+            float x=clamp(delta.x,-.047,-.021);
+            vec2 aim=vec2(x,-sqrt(max(0.,dot(rest,rest)-x*x)));
+            if(thumb){
+                float angle=atan(rest.x*aim.y-rest.y*aim.x,dot(rest,aim));
+                mat2 turn=bend(mix(.36*contact.z,angle,buttons.z));
+                p.xz=pivot+turn*(p.xz-pivot);
+                N.xz=turn*N.xz;
+                p.y+=(1.-smoothstep(.012,.053,point.z))*mix(.005,-.002,buttons.z);
+            }
+            p.xz+=(delta-aim)*buttons.z;
         }
         mat4 grip=(part==23 || assisting)?support:hand;
         p=(grip*vec4(p,1.)).xyz;
@@ -131,16 +257,20 @@ void main(){
         N=mat3(link)*normal;
         if(part==19) kind=26;
     }else if(part==24 || part==25){
-        float pressure=part==24?lounge.x:lounge.y;
+        bool agent=opponent.w>0. && int(opponent.z)==part-24;
+        float pressure=agent?opponent.w:(part==24?lounge.x:lounge.y);
         if(pressure>0.){
-            vec2 offset=p.xz-body[3].xz;
-            float x=dot(offset,body[0].xz), z=dot(offset,body[2].xz);
+            vec2 origin=agent?opponent.xy:body[3].xz;
+            vec2 back=agent?normalize(origin-vec2(2.225,-1.105)):body[2].xz;
+            vec2 right=vec2(back.y,-back.x);
+            vec2 offset=p.xz-origin;
+            float x=dot(offset,right), z=dot(offset,back);
             float seat=1.-smoothstep(.16,.47,length(vec2(x,z*.84)));
             float front=(1.-smoothstep(.13,.33,abs(x)))*(1.-smoothstep(-.31,-.02,z));
             float d=pressure*smoothstep(.025,.31,p.y)*(1.-smoothstep(.48,.86,p.y));
             p.y-=d*(.102*seat+.052*front);
-            p.xz+=body[0].xz*x*d*.027;
-            p.xz+=body[2].xz*pressure*smoothstep(.41,1.12,p.y)*.048;
+            p.xz+=right*x*d*.027;
+            p.xz+=back*pressure*smoothstep(.41,1.12,p.y)*.048;
             N.xz-=pressure*.32*seat*offset;
         }
     }else if(part==26 || part==27 || part==28){
@@ -168,12 +298,22 @@ void main(){
             gl_Position=vec4(0.,0.,2.,1.); world=vec3(0.); return;
         }
         if(part==30){
+            if(kind==50){
+                // Intersect a world-horizontal surface with the glass bore.
+                vec3 up=vec3(pot[0].y,pot[1].y,pot[2].y);
+                if(point.y>.10){
+                    float h=serving.w-dot(up.xz,point.xz)/max(.38,up.y);
+                    p.y=clamp(h,.031,.173);
+                    if(abs(normal.y)>.6) N=up;
+                }
+                tint=serving.z>.5?vec3(.86,.43,.115):vec3(.342,.13,.06);
+            }
             p=(pot*vec4(p,1.)).xyz;
             N=mat3(pot)*N;
         }else{
             kind=36;
             float down=-point.y;
-            vec3 tip=(pot*vec4(0.,.162,-.18,1.)).xyz;
+            vec3 tip=(pot*vec4(0.,.195,-.114,1.)).xyz;
             vec3 target=cup[3].xyz+vec3(0.,max(-.049,liquid.z),0.);
             p=mix(tip,target,down);
             p.y+=.39*down*(1.-down)*(tip.y-target.y);
@@ -245,6 +385,93 @@ void main(){
         N=mat3(remoteModel)*N;
     }else if(part==55){
         kind=38;
+    }else if(part==68){
+        p.x-=home.x*.98;
+    }else if(part==69){
+        p.z+=home.y*.98;
+    }else if((part==70 || part==71) && float(part-70)==home.w && home.z>0.){
+        float pull=smoothstep(0.,1.,home.z);
+        vec3 draped=wrapThrow(uv);
+        vec3 du=wrapThrow(uv+vec2(.001,0.))-draped;
+        vec3 dv=wrapThrow(uv+vec2(0.,.001))-draped;
+        vec3 cloth=mat3(body)*normalize(cross(dv,du));
+        p=mix(p,(body*vec4(draped,1.)).xyz,pull);
+        p.y+=sin(3.141593*pull)*(.25+.32*uv.y);
+        N=mix(N,part==70?cloth:-cloth,pull);
+        visibility=mix(visibility,vec2(.994,.961),pull);
+    }else if(part==74 && southStage){
+        p=vec3(point.z+2.7,point.y,6.8-point.x);
+        N=vec3(normal.z,normal.y,-normal.x);
+    }else if(part==76){
+        bool bath=p.z>4.;
+        float activeZone=bath?zones.w:(p.x>4.?zones.z:(p.x>0.?zones.x:zones.y));
+        mat2 angle=bend(activeZone>.001?-.154:.154);
+        if(bath){
+            p.xy=vec2(3.912,1.14)+angle*(p.xy-vec2(3.912,1.14));
+            N.xy=angle*N.xy;
+        }else{
+            vec2 hinge=vec2(1.14,p.x>4.?3.208:3.088);
+            p.yz=hinge+angle*(p.yz-hinge);
+            N.yz=angle*N.yz;
+        }
+    }else if(part>=77 && part<=81){
+        float level=water.x;
+        bool pouring=tubFilling && level<.999;
+        if((part<=79 && level<.001) || (part==78 && !pouring) ||
+           (part>=80 && water.y<.001)){
+            gl_Position=vec4(0.,0.,2.,1.); world=vec3(0.); return;
+        }
+        float h=mix(.12,.43,level);
+        float t=roomTime;
+        vec2 centre=vec2(6.052,5.808);
+        // Follow the three changes in slope of the inner enamel profile.
+        vec2 width=mix(vec2(.231,.661),vec2(.285,.744),clamp((h-.12)/.051,0.,1.));
+        width+=vec2(.022,.042)*clamp((h-.171)/.054,0.,1.)+vec2(.033,.068)*clamp((h-.225)/.205,0.,1.);
+        if(part==78){
+            float a=clamp((.748-p.y)/.318,0.,1.);
+            p.y=mix(.748,h,a);
+            p.xz=vec2(6.221,5.22)+(p.xz-vec2(6.221,5.22))*smoothstep(0.,.09,1.-level);
+            p.x+=.0017*sin(28.*t-10.*a)*a;
+        }else if(part<=79){
+            vec2 d=(p.xz-centre)*width/vec2(.340,.854);
+            if(part==79){
+                d+=.007*level*vec2(sin(t*.69+13.*d.y),cos(t*.81-11.*d.x));
+            }
+            p.xz=centre+d;
+            vec3 wave=tubWave(p.xz,pouring);
+            p.y=h+wave.x;
+            if(part==79){
+                float loft=smoothstep(.04,.47,level);
+                p.y+=mix(-.009,point.y-.43,loft);
+                N=normalize(N-vec3(wave.y,0.,wave.z)*N.y);
+            }else{
+                N=normalize(vec3(-wave.y,1.,-wave.z));
+            }
+        }else{
+            mat4 toy=bathToys[part-80];
+            p=(toy*vec4(p,1.)).xyz;
+            N=mat3(toy)*(N/max(vec3(.001),vec3(dot(toy[0].xyz,toy[0].xyz),
+                dot(toy[1].xyz,toy[1].xyz),dot(toy[2].xyz,toy[2].xyz))));
+        }
+    }else if(part==75 && seated.x>0. && body[3].z>5. && body[3].x<2.){
+        vec3 off=p-body[3].xyz;
+        float weight=seated.x*(1.-smoothstep(.17,.448,abs(off.z)));
+        float seat=smoothstep(.32,.51,p.y)*(1.-smoothstep(.55,.65,p.y));
+        p.y-=.034*weight*seat*(1.-smoothstep(.16,.42,abs(off.x)));
+        p.x-=.024*weight*smoothstep(.49,.69,p.x)*(1.-smoothstep(.22,.41,abs(p.y-.887)));
+    }else if(part==43 || part==61){
+        mat4 halfBoard=part==43?chessBoard:chessLid;
+        p=(halfBoard*vec4(p,1.)).xyz;
+        N=mat3(halfBoard)*N;
+    }else if(part>=62 && part<=67){
+        vec4 piece=men[pieceBase+gl_InstanceID];
+        if(piece.w<0.){
+            p.xz=-p.xz;
+            N.xz=-N.xz;
+            if(kind==49) tint=vec3(.113,.145,.218);
+        }
+        p=(chessBoard*vec4(piece.xyz+p*abs(piece.w),1.)).xyz;
+        N=mat3(chessBoard)*N;
     }else if(part>=41 && part<=45){
         mat4 item;
         if(part<=43) item=games[part-41];
@@ -253,6 +480,7 @@ void main(){
         N=mat3(item)*N;
     }else if((part>=14 && part<=16) || part==20){
         float occupied=((part==15)==(contact.w<0.))?contact.y:props.w;
+        if(contact.x==23. && contact.w==0.) occupied=part==15?contact.z:contact.y;
         opacity=seated.x*((part==15 || part==16)?1.-occupied:1.);
         if(opacity<.002){
             gl_Position=vec4(0.,0.,2.,1.);
@@ -261,23 +489,40 @@ void main(){
         }
         // Keep the same limbs throughout the swing onto the bed. The shin
         // rotates about the moving knee and the upper body about the pelvis.
-        float rest=seated.z;
+        bool soaking=water.z>.0;
+        float rest=soaking?water.z:seated.z;
         float effort=abs(seated.w);
         const vec2 hip=vec2(.72,0.);
         if(part==14){
             const vec2 knee=vec2(.558,-.406);
-            float lift=sin(3.14159265*smoothstep(.0,.82,rest));
-            float thigh=.439*rest+.77*lift;
-            float shin=1.493*smoothstep(.02,.73,rest)+.30*lift;
+            bool trailing=point.x<0.;
+            float delay=trailing?(soaking?.225:.093):0.;
+            float lift=smoothstep(.015+delay,.27+delay,rest);
+            float settle=soaking?(trailing?smoothstep(.70,.96,rest):smoothstep(.55,.83,rest)):
+                                   smoothstep(.47+delay,.88+delay,rest);
+            float thigh=soaking ? 1.17*lift-.39*settle : .918*lift-.479*settle;
+            float shin=soaking ? 1.06*lift+.098*settle : 1.468*lift+.025*settle;
+            // In a shared bath the player's shins flank the inside pair.
+            float pair=soaking?smoothstep(.22,.62,water.w):0.;
+            thigh+=.264*pair*settle;
+            shin-=.267*pair*settle;
+            p.x+=sign(point.x)*pair*lift*.097*(1.-smoothstep(-.367,-.054,point.z));
             float lower=1.-smoothstep(.491,.63,p.y);
             vec2 high=hip+bend(thigh)*(p.yz-hip);
             vec2 low=hip+bend(thigh)*(knee-hip)+bend(shin)*(p.yz-knee);
             p.yz=mix(high,low,lower);
             N.yz=bend(mix(thigh,shin,lower))*N.yz;
+            if(soaking && trailing){
+                float plant=(1.-lift)*(1.-smoothstep(-.36,-.04,point.z));
+                mat2 turn=bend(-1.570796*smoothstep(.15,.67,rest)*plant);
+                p.xz=turn*p.xz;
+                N.xz=turn*N.xz;
+            }
             p.z+=lower*seated.w*(p.x>0.?.095:-.087);
             p.y+=lower*effort*(p.x>0.?.023:.007);
         }else{
-            float tilt=1.48*smoothstep(.18,1.,rest)-.104*effort;
+            float tilt=soaking?seated.z:
+                1.48*smoothstep(.44,1.,rest)-.115*sin(3.141593*min(rest/.58,1.))-.104*effort;
             p.yz=hip+bend(tilt)*(p.yz-hip);
             N.yz=bend(tilt)*N.yz;
             if(part!=20){
@@ -287,12 +532,44 @@ void main(){
             }
         }
         p.y+=seated.y*smoothstep(.15,.71,p.y);
+        if(soaking && (part==15 || part==16)){
+            float side=part==15?-1.:1.;
+            float release=part==15?smoothstep(.72,.97,rest):smoothstep(.27,.59,rest);
+            p+=vec3(.076*side,.143,-.064)*release;
+            float brace=smoothstep(.0,.17,rest)*(1.-release);
+            if(brace>0.){
+                vec3 palm=vec3(.138*side,.772,-.248);
+                vec3 flatHand=point-palm;
+                flatHand.yz=bend(.48)*flatHand.yz;
+                vec3 held=(support*vec4(flatHand+vec3(side*.228,0.,0.),1.)).xyz;
+                p=mix(p,held,brace);
+                p.y+=.084*sin(3.141593*brace);
+                vec3 n=normal;
+                n.yz=bend(.48)*n.yz;
+                N=normalize(mix(N,mat3(support)*n,brace));
+            }
+        }
+        if((part==15 || part==16) && home.z>0.){
+            float side=part==15?-1.:1.;
+            float up=smoothstep(0.,1.,home.z);
+            float chest=smoothstep(1.,2.,home.z);
+            float tuck=smoothstep(2.,2.79,home.z);
+            float move=up*(1.-tuck);
+            float arc=sin(3.141593*up);
+            vec3 grip=wrapThrow(vec2(.5+side*.153,.71+.138*chest));
+            vec3 palm=vec3(side*.138,.772+seated.y,-.248);
+            float roll=(.31-.82*chest)*move;
+            p.yz=palm.yz+bend(roll)*(p.yz-palm.yz);
+            N.yz=bend(roll)*N.yz;
+            p+=(grip+vec3(0.,.044,-.021*chest)-palm)*move;
+            p+=vec3((home.w-.5)*.24,.162,.062)*arc;
+        }
         float bag=max(lounge.x,lounge.y);
         if(part==14){
             float knee=1.-smoothstep(.015,.26,abs(point.y-.555));
             p.y+=.151*bag*knee;
             p.x+=bag*sign(point.x)*.063*(1.-smoothstep(-.4,-.08,point.z));
-            p.z-=bag*(.094*(1.-smoothstep(.19,.58,point.y))+.034*knee);
+            p.z+=bag*(.044*(1.-smoothstep(.19,.58,point.y))+.007*knee);
         }else{
             p.z+=bag*.139*smoothstep(.709,1.26,point.y);
             if(part!=20) p.y+=bag*.112*(1.-smoothstep(.79,1.07,point.y));

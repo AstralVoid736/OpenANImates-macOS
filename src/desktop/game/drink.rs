@@ -1,7 +1,8 @@
 //! Metres and seconds. The surface is a plane in the tapered cup, described
 //! by its centre height and two slopes. Only the shader draws the meniscus.
-use super::{Action, HandSide, Mat4, Model, Object, Quat, Room, Vec3, TABLE, russian, smooth, vec3};
+use super::{Action, HandSide, Mat4, Model, Object, Quat, Room, Vec3, placement::Surface, russian, smooth, vec3};
 use glam::Vec2;
+use super::super::rig::KettleGrip;
 use std::f32::consts::PI;
 
 pub(super) struct Mug {
@@ -10,11 +11,12 @@ pub(super) struct Mug {
     rest_yaw: f32,
     last_sip: Option<HandSide>,
     pub held: bool,
-    pub table: bool,
+    pub place: Surface,
     pub level: f32,
     pub before_sip: f32,
     pub tea: bool,
     pub service: Option<Service>,
+    pub aligned: bool,
     last: Option<Vec3>,
     velocity: Vec3,
     tilt: Vec2,
@@ -24,8 +26,8 @@ pub(super) struct Mug {
 impl Default for Mug {
     fn default() -> Self {
         Self { hand:HandSide::Right, handle_side:HandSide::Right, rest_yaw:0., last_sip:None,
-            held:false, table:false, level:1., before_sip:1., tea:false, service:None,
-            last:None, velocity:Vec3::ZERO, tilt:Vec2::ZERO, angular:Vec2::ZERO }
+            held:false, place:Surface::Desk, level:1., before_sip:1., tea:false, service:None,
+            aligned:false, last:None, velocity:Vec3::ZERO, tilt:Vec2::ZERO, angular:Vec2::ZERO }
     }
 }
 
@@ -35,6 +37,7 @@ pub(super) struct Service {
     pub age: f32,
     pub pour: f32,
     pub start: f32,
+    pub initial: f32,
 }
 
 impl Service {
@@ -47,8 +50,8 @@ impl Service {
     }
 }
 
-const SPOUT: Vec3=vec3(0.,0.162,-0.18);
-const HANDLE: Vec3=vec3(0.,0.094,0.158);
+const SPOUT: Vec3=vec3(0.,0.195,-0.114);
+const HANDLE: Vec3=vec3(0.,0.106,0.121);
 const RADIUS:f32=0.049;
 const BASE:f32= -0.051;
 const LIP:f32=0.057;
@@ -75,7 +78,7 @@ impl Room {
         if m.level>0.001 { actions.push(Drink); }
         if !m.held {
             actions.push(TakeCup);
-            if !m.table { actions.push(Move); }
+            if m.place==Surface::Desk { actions.push(Move); }
         }
         if m.level<0.999 && self.recline==0. {
             if m.level<0.001 || !m.tea { actions.push(PourCoffee); }
@@ -100,16 +103,11 @@ impl Room {
         format!("{label} · {:.0} {}",300.*m.level,if ru {"мл"} else {"ml"})
     }
 
-    pub(super) fn at_rest(&self, table:bool) -> Vec3 {
-        if table { TABLE+vec3(-0.238,0.059,-0.026) }
-        else { vec3(0.45+0.29*self.mug,0.845-0.006*self.mug,-2.21) }
-    }
-
     pub(super) fn mug_hand(&self, action:Action, desk:Vec3) -> HandSide {
         let m=&self.drink;
         if m.held { return m.hand; }
-        let cup=self.at_rest(m.table);
-        let lateral=self.reach_offset(cup,if m.table { TABLE } else { desk });
+        let cup=m.place.cup(self.mug);
+        let lateral=self.reach_offset(cup,m.place.facing(self.eye,desk));
         let near=if lateral< -0.012 { HandSide::Left } else { HandSide::Right };
         // A fresh reach can change hands. A held cup never changes hands mid-sip.
         if action==Action::Drink && m.last_sip==Some(near) && lateral.abs()<0.56 {
@@ -132,11 +130,13 @@ impl Room {
         // follows the gaze a little, but the liquid stays level.
         let aim=Quat::from_rotation_y(self.yaw)*Quat::from_rotation_x((self.pitch*0.56).clamp(-0.49,0.37));
         let mut p=self.eye+aim*vec3(0.178*self.drink.hand.sign(),-0.211,-0.427);
-        p.x=p.x.clamp(-2.51,2.61);
-        p.z=p.z.clamp(-2.50,2.64);
+        if self.eye.z<3. {
+            p.x=p.x.clamp(-2.51,2.61);
+            p.z=p.z.max(-2.50);
+        }
         if p.z< -1.932 && p.x.abs()<1.29 { p.y=p.y.max(0.935); }
         if self.on_bed && self.seat.is_some() { p.y=p.y.max(0.83); }
-        p
+        self.clear_grip(p)
     }
 
     fn sip_angle(&self) -> f32 {
@@ -159,7 +159,7 @@ impl Room {
         let hand=Quat::from_rotation_y(self.yaw+if handle<0. { PI } else { 0. });
         let rest=Quat::from_rotation_y(m.rest_yaw);
         let mut rot=if m.held { hand } else { rest };
-        let mut p=if m.held { self.in_hand() } else { self.at_rest(m.table) };
+        let mut p=if m.held { self.in_hand() } else { m.place.cup(self.mug) };
         if let Some(motion)=&self.motion {
             let t=motion.time;
             let f=smooth(((t.min(motion.duration-t)-0.25)/0.58).clamp(0.,1.));
@@ -176,10 +176,14 @@ impl Room {
                     ((t.min(motion.duration-t)-0.25)/0.27).clamp(0.,1.),
                 Action::TakeCup | Action::SetCup=>{
                     let taking=motion.action==Action::TakeCup;
-                    let table=if taking { m.table } else { motion.object==Object::CoffeeTable };
+                    let place=if taking { m.place } else { Surface::from_object(motion.object).unwrap_or(m.place) };
                     let phase=smooth(((t-0.25)/(motion.duration-0.5)).clamp(0.,1.));
                     let u=if taking { phase } else { 1.-phase };
-                    p=self.at_rest(table).lerp(self.in_hand(),u)+Vec3::Y*(0.146*(u*PI).sin());
+                    let from=place.cup(self.mug);
+                    let to=self.in_hand();
+                    let lower=smooth(((u-0.63)/0.37).clamp(0.,1.));
+                    let lift=0.146*(u*PI).sin()+(from.y-to.y).max(0.)*(u-lower);
+                    p=from.lerp(to,u)+Vec3::Y*lift;
                     rot=if taking { rest.slerp(hand,u) } else { hand };
                 }
                 _=>{}
@@ -211,7 +215,7 @@ impl Room {
             if a==Drink { self.drink.last_sip=Some(self.drink.hand); }
             if a==SetCup {
                 self.drink.held=false;
-                self.drink.table=obj==Object::CoffeeTable;
+                self.drink.place=Surface::from_object(obj).unwrap_or(self.drink.place);
                 self.drink.rest_yaw=self.yaw+if self.drink.handle_side==HandSide::Left { PI } else { 0. };
                 self.drink.last_sip=None;
             }
@@ -251,11 +255,12 @@ impl Room {
         if m.level>0.001 && m.tea!=tea {
             return Err(if ru { "Сначала допей напиток в кружке" } else { "Finish your current drink first" });
         }
-        if !self.can_serve || self.carry.is_some() || self.holding() || self.recline>0. {
+        if !self.can_serve || self.carry.is_some() || self.holding() || self.recline>0.
+            || self.chess.viewing() || self.resident.bag.is_some() || self.resident.rest.is_some() || self.apartment.reserved(Object::Resident) {
             return Err(if ru { "Для подачи нужен свободный агент с ригом, лицом вперёд" }
                        else { "Serving needs an idle, forward-facing rigged companion" });
         }
-        if self.motion.is_some() || self.stand_requested || self.airtime>0. || self.wheel.is_some() {
+        if self.motion.is_some() || self.stand_requested || self.airtime>0. || self.wheel.is_some() || self.panel_open() {
             return Err(if ru { "Дождись завершения текущего действия" } else { "Finish the current action first" });
         }
         Ok(())
@@ -268,15 +273,16 @@ impl Room {
         serde_json::json!({
             "capacity_ml":300, "remaining_ml":(300.*m.level).round() as u32,
             "drink":(m.level>0.001).then(||name(m.tea)),
-            "location":if m.held { "hand" } else if m.table { "coffee_table" } else { "desk" },
+            "location":if m.held { "hand" } else { m.place.name() },
             "order":m.service.map(|s| name(s.tea)), "available":available,
         })
     }
 
     pub(in crate::ui) fn request_drink(&mut self,tea:bool)->Result<(),&'static str> {
         self.order_allowed(tea)?;
-        self.drink.service=Some(Service { tea, age:0., pour:0., start:self.drink.level });
-        self.resident.stop_walking();
+        self.drink.aligned=false;
+        self.drink.service=Some(Service { tea, age:0., pour:0., start:self.drink.level, initial:self.drink.level });
+        self.resident.redirect();
         if let Some(a)=&self.audio { a.prepare_name("Pour"); }
         self.notice(self.mug_title());
         Ok(())
@@ -286,29 +292,43 @@ impl Room {
         if self.drink.service.take().is_some() { self.resident.stop_walking(); }
     }
 
-    fn pot_rotation(&self, s:Service)->Quat {
-        Quat::from_rotation_y(self.resident.yaw+PI)*Quat::from_rotation_x(-0.97*s.tip())
-    }
-
-    pub(super) fn serving_arm(&self, s:Service)->Vec3 {
+    pub(super) fn serving_arm(&self, s:Service)->KettleGrip {
         let forward=Quat::from_rotation_y(self.resident.yaw);
-        let wrist=self.cup()+Vec3::Y*0.234+self.pot_rotation(s)*(HANDLE-SPOUT);
-        let reach=forward.inverse()*(wrist-self.resident.position);
-        let raise=smooth((s.pour/0.72).min(1.))*smooth(((3.3-s.pour)/0.72).clamp(0.,1.));
-        vec3(-0.246,1.04,0.297).lerp(reach,raise)
+        let reach=smooth((s.pour/0.72).min(1.))*smooth(((3.3-s.pour)/0.72).clamp(0.,1.));
+        let poured=(self.drink.level-s.initial).max(0.);
+        let load=1.-0.39*poured;
+        let tilt=(0.79+0.21*poured)*s.tip();
+        let rotation=Quat::from_rotation_y(PI+0.34+0.51*reach)*Quat::from_rotation_x(-tilt);
+        let cup=forward.inverse()*(self.cup()-self.resident.position);
+        let height=(0.50-0.31*cup.y).clamp(0.126,0.328);
+        let goal=cup+Vec3::Y*height+rotation*(HANDLE-SPOUT);
+        let travel=vec3(-0.27,1.071-0.039*load,0.265);
+        let mut centre=travel.lerp(goal,reach);
+        centre.y+=0.069*(PI*reach).sin();
+        KettleGrip { centre,rotation,radius:0.012,load,weight:s.blend(),reach,
+            spout_from_grip:SPOUT-HANDLE,clearance:height }
     }
 
-    // Follow the evaluated wrist, including the rig's own reach limits. The stream
-    // starts at the actual spout and converges on the mouth of the receiving cup.
+    fn kettle_pose(&self, model:&Model, transform:Mat4) -> Option<Mat4> {
+        let (point,rotation)=model.kettle_grip?;
+        let centre=transform.transform_point3(point);
+        let rot=Quat::from_rotation_y(self.resident.yaw)*rotation;
+        Some(Mat4::from_rotation_translation(rot,centre-rot*HANDLE))
+    }
+
+    pub(super) fn pour_aligned(&self, model:&Model, transform:Mat4)->bool {
+        let Some(pose)=self.kettle_pose(model,transform) else { return false; };
+        let delta=pose.transform_point3(SPOUT)-self.cup();
+        (0.069..0.40).contains(&delta.y) && delta.x.hypot(delta.z)<RADIUS*0.90
+    }
+
     pub(super) fn pot_pose(&self, model:&Model, transform:Mat4) -> (Mat4, [f32;4]) {
-        let Some(s)=self.drink.service else { return (Mat4::IDENTITY,[0.;4]); };
-        let wrist=model.anchor(crate::Target::RightHand)
-            .map(|w| transform.transform_point3(w)).unwrap_or_else(||
-                self.resident.position+Quat::from_rotation_y(self.resident.yaw)*self.serving_arm(s));
-        let rot=self.pot_rotation(s);
-        let pour=smooth(((s.pour-0.77)/0.14).clamp(0.,1.))*smooth(((2.53-s.pour)/0.14).clamp(0.,1.));
-        let scale=s.blend();
-        let pose=Mat4::from_scale_rotation_translation(Vec3::splat(scale),rot,wrist-rot*HANDLE*scale);
-        (pose,[scale,pour,if s.tea { 1. } else { 0. },0.])
+        let (Some(s),Some(pose))=(self.drink.service,self.kettle_pose(model,transform))
+            else { return (Mat4::IDENTITY,[0.;4]); };
+        let pour=if self.drink.aligned {
+            smooth(((s.pour-0.77)/0.14).clamp(0.,1.))*smooth(((2.53-s.pour)/0.14).clamp(0.,1.))
+        } else { 0. };
+        let level=0.132-0.033*(self.drink.level-s.initial).max(0.);
+        (pose,[s.blend(),pour,if s.tea { 1. } else { 0. },level])
     }
 }

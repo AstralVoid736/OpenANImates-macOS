@@ -2,7 +2,7 @@
   "target": "book",
   "actions": [
     {
-      "ru": "Рассмотреть", "en": "Examine", "icon": "book",
+      "ru": "Рассмотреть", "en": "Examine",
       "steps": [{"motion": "read_book", "seconds": 3.48}]
     }
   ]

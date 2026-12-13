@@ -12,6 +12,9 @@ mod audio;
 mod hammer;
 #[cfg(feature = "desktop")]
 mod game;
+#[cfg(feature = "desktop")]
+#[path = "interactions/mod.rs"]
+mod interactions;
 #[path = "bench.rs"]
 mod bench;
 #[path = "backdrop.rs"]
@@ -273,6 +276,12 @@ enum Resource {
     Static(Model),
     Animated(Rig),
 }
+#[cfg(feature="desktop")]
+enum BathLook {
+    Unavailable,
+    Loading(crate::Outfit, std::sync::mpsc::Receiver<Result<Box<Rig>,String>>),
+    Ready(crate::Outfit, Option<Box<Rig>>),
+}
 pub fn validate_model(path: &Path) -> Result<(), String> {
     Resource::open(path).map(drop)
 }
@@ -489,7 +498,7 @@ const SETTINGS_SEARCH: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         title: "Поведение",
         section: "Персонаж",
-        keywords: "behavior follow cursor gaze eyes поведение курсор взгляд глаза следить",
+        keywords: "behavior follow cursor gaze eyes apartment agent autonomy llm dsh поведение курсор взгляд глаза следить квартира агент сценарии",
         page: SettingsPage::Avatar,
         scene: None,
         engine: None,
@@ -754,6 +763,8 @@ fn choose_model_file(directory: &Path) -> Option<PathBuf> {
 struct App {
     #[cfg(feature = "desktop")]
     game: game::Room,
+    #[cfg(feature = "desktop")]
+    bath_look:Option<BathLook>,
     gpu: Option<(std::sync::Arc<eframe::glow::Context>,std::sync::Arc<surface_gl::Renderer>)>,
     #[cfg(not(target_os = "android"))]
     account_panel: Option<crate::dsh::account::Panel>,
@@ -897,7 +908,7 @@ struct App {
     #[cfg(feature = "desktop")]
     speech: speech::Speech,
     #[cfg(feature = "desktop")]
-    prop_audio: Option<audio::Music>,
+    prop_audio: Option<game::audio::Audio>,
     #[cfg(feature = "desktop")]
     global_ptt: bool,
     physics: crate::profile::PhysicsSettings,
@@ -919,6 +930,8 @@ impl Default for App {
             gpu:None,
             #[cfg(feature = "desktop")]
             game: Default::default(),
+            #[cfg(feature = "desktop")]
+            bath_look:None,
             #[cfg(not(target_os = "android"))]
             account_panel: None,
             #[cfg(all(feature="desktop",not(target_os="android")))]
@@ -1277,6 +1290,7 @@ impl App {
         #[cfg(feature = "desktop")]
         {
             self.speech.settings = p.speech.clone();
+            self.game.set_wallpapers(p.wallpapers);
             self.global_ptt = p.alt_chat.unwrap_or(true);
         }
         self.profile_path = path;
@@ -1337,6 +1351,15 @@ impl App {
             self.playback = None;
         }
         if let Some((i, rx)) = &self.loading {
+            // Leave the loaded clip in the channel until the ordinary get-up
+            // transition releases the furniture frame. Audio starts with it.
+            #[cfg(feature = "desktop")]
+            if self.window_mode == WindowMode::Game && self.requested == Some(*i)
+                && !self.game.dance_on_floor() && self.playback.is_none()
+            {
+                ctx.request_repaint_after(Duration::from_millis(16));
+                return Ok(());
+            }
             let done = match rx.try_recv() {
                 Ok(result) => Some(result),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -1509,6 +1532,8 @@ impl App {
         }
         #[cfg(feature = "desktop")]
         if self.window_mode == WindowMode::Game { self.end_room_touch(); }
+        #[cfg(feature="desktop")]
+        self.clear_bath_look();
         self.mesh = next;
         self.window_press=None;
         self.frame = Default::default();
@@ -1541,6 +1566,68 @@ impl App {
                 .collect();
             rig.apply_body_sliders(&values);
         }
+    }
+    #[cfg(feature="desktop")]
+    fn clear_bath_look(&mut self) {
+        if self.bath_look.take().is_some() {
+            if let Some((gl,renderer))=&self.gpu { unsafe { renderer.clear_alternate(gl); } }
+        }
+    }
+
+    #[cfg(feature="desktop")]
+    fn begin_bath_look(&self)->Result<BathLook,String> {
+        let Some(outfit)=self.state.base_body() else { return Ok(BathLook::Unavailable); };
+        let mut preview=self.state.clone();
+        preview.outfit=outfit;
+        let Some(path)=self.saved.selected_asset(&preview) else {return Ok(BathLook::Unavailable);};
+        if path.to_string_lossy()==self.loaded_path {
+            if outfit!=self.state.outfit && !matches!(&self.mesh,Some(Resource::Animated(r)) if r.has_outfits()) {
+                return Ok(BathLook::Unavailable);
+            }
+            return Ok(BathLook::Ready(outfit,None));
+        }
+        // Decode during the walk. Texture uploads still belong to the UI thread.
+        let path=path.to_owned();
+        let gpu=self.gpu.is_some();
+        let (tx,rx)=std::sync::mpsc::channel();
+        std::thread::Builder::new().name("bath-outfit".into()).spawn(move || {
+            let _=tx.send(Rig::open_for_window(&path,gpu).map(Box::new));
+        }).map_err(|e|e.to_string())?;
+        Ok(BathLook::Loading(outfit,rx))
+    }
+
+    #[cfg(feature="desktop")]
+    fn sync_bath_look(&mut self,ctx:&egui::Context) {
+        if !self.game.bath_requested() || self.avatar_change.is_some() {
+            self.clear_bath_look();
+            return;
+        }
+        let next=match self.bath_look.as_ref() {
+            None=>self.begin_bath_look(),
+            Some(BathLook::Loading(outfit,rx))=>match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty)=>return,
+                Err(_)=>Err("Загрузка базового костюма прервалась".into()),
+                Ok(result)=>result.and_then(|mut r| {
+                    if !r.can_carry() { return Err("Базовый костюм не содержит полного скелета".into()); }
+                    r.upload(ctx)?;
+                    if let Some(values)=self.saved.body_sliders_by_character.get(&self.saved.body_slider_profile_id()) {
+                        r.apply_body_sliders(values);
+                    }
+                    if let (Some((gl,renderer)),Some(assets))=(&self.gpu,&r.fragments) {
+                        unsafe { renderer.install_alternate(gl,assets)?; }
+                    }
+                    Ok(BathLook::Ready(*outfit,Some(r)))
+                }),
+            },
+            Some(_)=>return,
+        };
+        self.bath_look=Some(match next {
+            Ok(look)=>look,
+            Err(error)=>{
+                self.notice=error;
+                BathLook::Unavailable
+            }
+        });
     }
     fn sync_runtime_capabilities(&mut self) {
         self.sync_body_sliders();
@@ -1774,6 +1861,7 @@ impl App {
         #[cfg(feature = "desktop")]
         {
             current.speech = self.speech.settings.clone();
+            current.wallpapers = self.game.wallpapers();
             if current.alt_chat.unwrap_or(true) != self.global_ptt {
                 current.alt_chat = Some(self.global_ptt);
                 current.global_ptt = self.global_ptt;
@@ -2046,14 +2134,18 @@ impl App {
         #[cfg(feature = "desktop")]
         if self.window_mode == WindowMode::Game {
             self.end_room_touch();
+            self.clear_bath_look();
             self.game.leave(ctx);
             if let Some(Resource::Animated(r)) = &mut self.mesh {
                 r.room_pose = None;
+                r.interaction=None;
                 r.look = None;
             }
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
         self.window_mode = mode;
+        #[cfg(all(feature="desktop",not(target_os="android")))]
+        self.chat.set_apartment(mode==WindowMode::Game);
         self.spanned = None;
         self.ledge.clear();
         #[cfg(all(feature = "desktop", target_os = "linux"))]
@@ -2071,6 +2163,9 @@ impl App {
             #[cfg(feature = "desktop")]
             WindowMode::Game => {
                 self.end_contact();
+                self.state.ledge_seated = false;
+                self.state.ledge_seat_blend = 0.;
+                self.state.ledge_style = None;
                 self.breast_grab = None;
                 self.window_press = None;
                 ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(false));
@@ -2206,7 +2301,7 @@ impl App {
             use crate::Reaction;
             use rig::grab::{Event, Mood};
             #[cfg(feature="desktop")]
-            if matches!(&event,Event::Mood(Mood::Puzzled)) {
+            if self.window_mode == WindowMode::Game && matches!(&event,Event::Mood(Mood::Puzzled)) {
                 self.game.puzzled_voice(self.speech.active());
             }
             match event {
@@ -4073,6 +4168,19 @@ impl App {
                                     theme::card(ui, |ui| {
                                         theme::toggle(ui, &mut this.behavior.follow_cursor, "Следить взглядом за курсором");
                                         theme::note(ui, "Когда включено, персонаж следит глазами и головой за курсором при наведении.");
+                                        #[cfg(all(feature="desktop",not(target_os="android")))]
+                                        {
+                                            theme::rule(ui);
+                                            theme::toggle(ui, &mut this.behavior.apartment_autonomy, "LLM выбирает действия в квартире");
+                                            let note=if !this.behavior.apartment_autonomy {
+                                                "Экономный режим. Сценарии ведут быт и играют в шахматы. Агент по-прежнему отвечает и выполняет просьбы через DSH."
+                                            } else if this.state.harness!="dsh" || !this.chat.dsh.stock() || this.state.model.trim().is_empty() {
+                                                "Для самостоятельных решений выбери встроенный DSH и модель. Пока работают локальные сценарии."
+                                            } else {
+                                                "В открытой комнате агент сам выбирает занятия. Запрос к модели до одного раза в 45 секунд и один на ход чёрных. Возможны расходы на API."
+                                            };
+                                            theme::note(ui,note);
+                                        }
                                     });
 
                                     if !this.notice.is_empty() {
@@ -4788,6 +4896,16 @@ impl App {
                                                 theme::value_row(ui, "avatar-state (моделька, наряд, касания)", |ui| {
                                                     ui.label(egui::RichText::new(i18n::tr("Включён")).strong().color(theme::accent()));
                                                 });
+                                                #[cfg(all(feature="desktop",not(target_os="android")))]
+                                                {
+                                                    theme::rule(ui);
+                                                    theme::value_row(ui,"ani-apartment · Квартира",|ui| {
+                                                        let enabled=is_dsh && dsh_stock && this.window_mode==WindowMode::Game;
+                                                        let text=if enabled { "Включён" } else { "В игровом режиме DSH" };
+                                                        ui.label(egui::RichText::new(i18n::tr(text)).strong()
+                                                            .color(if enabled {theme::accent()} else {theme::subtle()}));
+                                                    });
+                                                }
                                                 #[cfg(target_os = "linux")]
                                                 {
                                                     theme::rule(ui);
@@ -5450,6 +5568,14 @@ impl eframe::App for App {
         while let Some(call)=self.chat.next_avatar_call(){
             self.apply_avatar_call(ctx,call);
         }
+        #[cfg(all(feature="desktop",not(target_os="android")))]
+        while let Some(call)=self.chat.next_apartment_call() {
+            call.process(|command| {
+                if self.window_mode!=WindowMode::Game { return Err("Apartment closed".into()); }
+                self.game.apartment_tool(command)
+            });
+            ctx.request_repaint();
+        }
         #[cfg(not(target_os = "android"))]
         if let Some(panel)=&self.account_panel {
             if let crate::dsh::account::Status::Finished(result)=panel.status(){
@@ -5553,15 +5679,27 @@ impl eframe::App for App {
         let release_tap = if self.global_ptt { release_tap } else { Some(false) };
         #[cfg(feature = "desktop")]
         let in_room = self.window_mode == WindowMode::Game;
+        #[cfg(feature="desktop")]
+        if !in_room && self.state.hammer {
+            self.prop_audio.get_or_insert_with(|| {
+                let player = game::audio::Audio::open(self.speech.reference.clone());
+                player.prepare_name("ToyHammer");
+                player
+            });
+        } else if in_room || !matches!(self.state.effect(), Some((crate::Effect::Hammer, _))) {
+            self.prop_audio = None;
+        }
+        #[cfg(feature="desktop")]
+        {
+            let rig=match &self.mesh {Some(Resource::Animated(r))=>Some(r),_=>None};
+            let refresh=ctx.input(|i|i.focused && i.key_pressed(egui::Key::F5))
+                && !self.settings && !self.chatting && self.menu.is_none() && self.game.can_reload_interactions();
+            if let Some(message)=self.game.refresh_interactions(&self.state.model,rig,refresh) {
+                if in_room {self.game.notice(message);} else {self.notice=message;}
+            }
+        }
         #[cfg(not(feature = "desktop"))]
         let in_room = false;
-        #[cfg(feature="desktop")]
-        if !in_room {
-            let contact=self.contact.map(|c|c.0).or_else(||self.breast_grab.map(|c|c.0));
-            let (down,travel)=ctx.input(|i|(i.pointer.primary_down(),i.pointer.delta().length()));
-            self.game.desktop_touch_audio(&self.speech.reference,
-                contact.filter(|_| down && !self.state.hammer),travel);
-        }
         if !in_room && !self.chatting && !self.settings && self.contact.is_none() {
             if let Some(position) = bridge_menu {
                 if !self.ui_rects.iter().any(|r| r.contains(position)) {
@@ -5619,46 +5757,83 @@ impl eframe::App for App {
                 if self.window_mode == WindowMode::Game {
                     let screen_rect = self.visible_screen(ctx).intersect(screen_rect);
                     body = std::sync::Arc::from([screen_rect]);
-                    let sample = self.playback.as_ref().map(|p| p.motion.sample(p.elapsed()));
+                    let rising = (self.requested.is_some() || self.state.activity() == Activity::Dance)
+                        && !self.game.dance_on_floor();
+                    if rising {
+                        self.game.stand_for_dance();
+                        self.clip_started = self.state.now();
+                    }
+                    let sample = self.playback.as_ref().filter(|_| !rising).map(|p| p.motion.sample(p.elapsed()));
                     let fallback;
                     let mut surface = None;
                     let dt = (ms as f32 * 0.001).min(0.06);
                     self.room_touch_input(ctx,screen_rect,blocked || bridge_menu.is_some(),ms);
-                    let clip = (self.state.activity() == Activity::Dance
-                        && self.playback.is_none() && self.requested.is_none())
+                    let clip = (self.state.activity() == Activity::Dance && !rising && self.playback.is_none())
                         .then_some((self.selected_clip,
                             self.state.now().saturating_sub(self.clip_started) as f32 / 1000.));
                     let reach = self.interaction_reach(ms,clip,sample.as_ref());
-                    let ready = self.state.activity()==Activity::Idle
-                        && !self.game.holding() && reach.is_none() && !self.frame.grab_active()
+                    let ready = (self.state.activity()==Activity::Idle || (rising && self.state.activity()==Activity::Dance))
+                        && (!self.game.holding() || self.game.brushing()) && reach.is_none() && !self.frame.grab_active()
                         && self.avatar_change.is_none() && self.switching.is_none()
-                        && self.playback.is_none() && self.performing.is_none()
+                        && (self.playback.is_none() || rising) && self.performing.is_none()
                         && rig::task_anim::frame().is_none()
                         && matches!(&self.mesh, Some(Resource::Animated(r)) if r.act.is_none()
                             && r.knock_time.is_none() && r.warmup.is_none());
+                    if ready && (rising || self.game.needs_approach()) && self.state.pose==crate::Pose::Back {
+                        self.state.turn_to(crate::Pose::Front);
+                    }
                     let free = ready && !blocked && self.state.turn_fraction()<0.001
                         && self.state.back_recoil()<=0. && ctx.input(|i| i.focused);
                     let can_lift = ready && matches!(&self.mesh, Some(Resource::Animated(r)) if r.can_carry());
-                    let room_pose = self.game.advance_resident(dt,free,can_lift,self.state.turn_yaw());
+                    let can_reach = can_lift && matches!(&self.mesh, Some(Resource::Animated(r)) if r.can_reach_prop());
+                    #[cfg(not(target_os="android"))]
+                    self.game.plan_apartment(dt,free,can_lift,self.behavior.apartment_autonomy,
+                        &self.state.harness,&self.state.model,&self.chat);
+                    if let Some(Resource::Animated(r))=&self.mesh {
+                        self.game.size_resident(r.room_dimensions());
+                    }
+                    let room_pose = self.game.advance_resident(dt,free,ready,can_lift,can_reach,self.state.turn_yaw());
+                    self.sync_bath_look(ctx);
                     let view = self.game.avatar_view(screen_rect, self.state.turn_yaw());
                     let model: &Model = match &mut self.mesh {
                         Some(Resource::Animated(r)) => {
+                            let (outfit,other)=match self.bath_look.as_mut() {
+                                Some(BathLook::Ready(outfit,other)) if self.game.bathing()=>
+                                    (Some(*outfit),other.as_deref_mut()),
+                                _=>(None,None),
+                            };
+                            let r=if let Some(other)=other {
+                                other.live_pose=r.live_pose.clone();
+                                other.live_blend=r.live_blend;
+                                other
+                            } else {r};
                             r.speech = self.speech.pose(Instant::now());
                             r.room_pose = Some(room_pose);
+                            let contact=self.game.scene_contact();
+                            r.interaction=self.game.interaction_pose(r,contact,dt,
+                                sample.is_none() && clip.is_none() && self.avatar_change.is_none() && !self.state.hammer
+                                && self.switching.is_none() && room_pose.carry.is_none() && r.act.is_none());
                             r.look = (self.avatar_change.is_none() && self.state.activity()==Activity::Idle)
                                 .then(|| r.room_look(self.game.look_at_player()));
                             r.dance_index = self.playback.as_ref().map(|p| p.index);
                             r.hide_shadow = true;
-                            let prepared = self.frame.prepare_nylon(r, &self.state, clip, reach, sample.as_ref(),
-                                view, None, Some(&mut self.nylon)).0;
+                            let prepared=if let Some(outfit)=outfit {
+                                let saved=std::mem::replace(&mut self.state.outfit,outfit);
+                                let frame=self.frame.prepare(r,&self.state,clip,reach,sample.as_ref(),view,None).0;
+                                self.state.outfit=saved;
+                                frame
+                            } else {
+                                self.frame.prepare_nylon(r,&self.state,clip,reach,sample.as_ref(),
+                                    view,None,Some(&mut self.nylon)).0
+                            };
                             if let (Some((_, renderer)), Some(assets)) = (&self.gpu, &r.fragments) {
-                                surface = Some((renderer, assets, prepared, view, self.lighting));
+                                surface = Some((renderer, assets, view, self.lighting));
                             }
                             &prepared.model
                         }
                         Some(Resource::Static(m)) => m,
                         None => {
-                            fallback = Model::mannequin(&self.state, reach);
+                            fallback = Model::room_mannequin(&self.state, reach);
                             &fallback
                         }
                     };
@@ -5672,9 +5847,6 @@ impl eframe::App for App {
                         blocked, self.menu.is_some(), (bridge_menu,bridge_wheel),
                         dt, &self.speech.reference, _frame, self.avatar_change.as_mut(),&outputs,window) {
                         self.open_menu(at);
-                    }
-                    if self.game.slap_landed() && self.state.press_visible(Target::Backside,true).is_ok() {
-                        let _=self.state.release();
                     }
                     self.handle_grab_events();
                     self.state.nylon_torn = self.nylon.damaged();
@@ -5990,6 +6162,15 @@ impl eframe::App for App {
                 let nylon_pointer = pointer.filter(|_| clear && self.nylon_contact
                     && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released()));
                 self.nylon.input(nylon_pointer.map(|p| view.world(p)), ms);
+                #[cfg(feature="desktop")]
+                if let Some(Resource::Animated(r))=&mut self.mesh {
+                    let grip=self.contact.map(|(target,at)|(target,if self.nylon_contact {
+                        self.nylon.grip().map_or_else(||nylon_pointer.map_or(at,|p|view.world(p)),|g|g.0)
+                    } else {at}));
+                    r.interaction=self.game.interaction_pose(r,grip,(ms as f32*0.001).min(0.06),
+                        sample.is_none() && clip.is_none() && self.avatar_change.is_none()
+                        && self.switching.is_none() && !self.state.hammer && r.act.is_none() && r.warmup.is_none());
+                }
                 if !clear || !primary_down || self.state.hammer {
                     self.breast_grab = None;
                 }
@@ -6170,8 +6351,6 @@ impl eframe::App for App {
                 }
                 if self.nylon.ruptured {
                     self.state.log("stocking_tear".into());
-                    #[cfg(feature="desktop")]
-                    self.game.contact_sound(&self.speech.reference,"NylonTear");
                     let _ = self.state.release();
                     self.end_contact();
                 }
@@ -6225,9 +6404,9 @@ impl eframe::App for App {
                                     ((p.x - center.x) / radius).clamp(-1., 1.));
                                 if self.state.press(Target::Head).is_ok() {
                                     let _ = self.state.release();
-                                    #[cfg(feature = "desktop")]
-                                    {
-                                        self.prop_audio = audio::hammer_squeak(self.speech.reference.clone()).ok();
+                                    #[cfg(feature="desktop")]
+                                    if let Some(player) = &self.prop_audio {
+                                        player.play("ToyHammer", Vec3::new(0., 0., -0.65));
                                     }
                                     ctx.request_repaint();
                                 }
@@ -6237,16 +6416,12 @@ impl eframe::App for App {
                                 && self.state.press(Target::Torso).is_ok() => {
                                 self.window_press = Some((p, true));
                                 self.contact = Some((Target::Torso, Vec3::ZERO));
-                                #[cfg(feature="desktop")]
-                                self.game.desktop_press(&self.speech.reference,Target::Torso);
                                 self.releasing = None;
                             }
                             (Some(p), Some(Some(target @ Target::Breast { .. })))
                                 if !self.state.hammer && self.state.permits_target(target) =>
                             {
                                 self.breast_grab = Some((target, p));
-                                #[cfg(feature="desktop")]
-                                self.game.desktop_press(&self.speech.reference,target);
                                 self.releasing = None;
                                 ctx.request_repaint();
                             }
@@ -6259,8 +6434,6 @@ impl eframe::App for App {
                                     self.grab_origin=at;
                                     self.contact=Some((Target::Backside,at));
                                     self.releasing=None;
-                                    #[cfg(feature="desktop")]
-                                    self.game.desktop_press(&self.speech.reference,Target::Backside);
                                     ctx.request_repaint();
                                 }
                             }
@@ -6287,10 +6460,6 @@ impl eframe::App for App {
                                     self.nylon.release();
                                 }
                                 if pressed {
-                                    #[cfg(feature="desktop")]
-                                    if !self.state.hammer {
-                                        self.game.desktop_press(&self.speech.reference,part);
-                                    }
                                     self.stroke_sample = press.filter(|_| part == Target::Head && !self.state.hammer)
                                         .filter(|p| head_circle.is_none_or(|(center, radius)| {
                                             let offset = (*p - center) / radius;
@@ -6511,10 +6680,6 @@ impl eframe::App for App {
                     self.torso_drag_last = None;
                     self.drag_win_origin = None;
                     self.wayland_drag_started = None;
-                    #[cfg(feature="desktop")]
-                    if !self.nylon.ruptured && matches!(self.contact,Some((Target::Hem(_) | Target::Stocking{..},_))) {
-                        self.game.release_cloth(&self.speech.reference);
-                    }
                     let _ = self.state.release();
                     if held_hand || self.contact.is_some_and(|(t, _)| matches!(t,Target::Torso|Target::Backside)) {
                         // These holds ease back in the rig.
@@ -6705,7 +6870,11 @@ impl eframe::App for App {
             let _ = self.state.stop_dance();
         }
         self.store_profile(Some(ctx));
-        if self.contact.is_some()
+        #[cfg(feature="desktop")]
+        let reacting=matches!(&self.mesh,Some(Resource::Animated(r)) if r.interaction.is_some());
+        #[cfg(not(feature="desktop"))]
+        let reacting=false;
+        if reacting || self.contact.is_some()
             || self.breast_grab.is_some()
             || self.nylon.active()
             || self.frame.grab_active()

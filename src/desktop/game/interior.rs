@@ -1,7 +1,24 @@
 //! The room uses a shared index buffer. Relative motion is applied in room.vert.
 use super::{Action, HandSide, Mat4, Model, Object, Quat, Room, Vec3, vec3};
+use super::super::hammer;
 
 pub(super) type Vertex = [f32; 15];
+
+// Keep a fixed roll even when reaching almost vertically or from behind.
+pub(super) fn wrist_frame(axis:Vec3,up:Vec3)->Quat {
+    let z=axis.try_normalize().unwrap_or(Vec3::Z);
+    let x=up.cross(z).try_normalize().unwrap_or_else(|| z.any_orthonormal_vector());
+    Quat::from_mat3(&glam::Mat3::from_cols(x,z.cross(x),z))
+}
+
+// The palm mesh uses +Y for the nails and +Z for the wrist. Lock the pad to
+// the surface first, then project the wrist onto it. Mirror only the mesh.
+pub(super) fn palm_frame(normal:Vec3,wrist:Vec3)->Quat {
+    let y=normal.try_normalize().unwrap_or(Vec3::Y);
+    let x=y.cross(wrist).try_normalize()
+        .or_else(|| Vec3::Y.cross(y).try_normalize()).unwrap_or(Vec3::X);
+    Quat::from_mat3(&glam::Mat3::from_cols(x,y,x.cross(y)))
+}
 
 pub(super) struct Scene {
     pub vertices: Vec<Vertex>,
@@ -9,6 +26,7 @@ pub(super) struct Scene {
     pub sections: Vec<Section>,
     pub opaque: i32,
     pub body_start: i32,
+    pub water_start: i32,
 }
 
 // Opaque groups have contiguous indices. Keep a conservative envelope for
@@ -17,7 +35,16 @@ pub(super) struct Section {
     pub end: i32,
     pub bounds: Option<(Vec3,Vec3)>,
     pub casts: bool,
+    pub wing: u8,
+    pub piece: Option<usize>,
+    pub panorama: bool,
 }
+
+pub(super) const BEDROOM:u8=1;
+pub(super) const LIVING:u8=2;
+pub(super) const BATH:u8=4;
+pub(super) const SUDS:u8=8;
+pub(super) const TOYS:u8=16;
 
 impl Section {
     fn new(name:&str,part:usize,lo:Vec3,hi:Vec3,end:i32)->Self {
@@ -32,6 +59,7 @@ impl Section {
                 "Seat"|"Base"|"Drawer0"|"Drawer1"|"Drawer2"=>Some(vec3(0.,0.035,0.53)),
                 "CurtainA"|"CurtainB"=>Some(vec3(0.18,0.07,0.04)),
                 "Beanbag0"|"Beanbag1"=>Some(vec3(0.08,0.18,0.08)),
+                "Sofa"=>Some(vec3(0.04,0.05,0.)),
                 "Sash0"|"Sash1"|"Slider"=>Some(vec3(0.,0.,1.1)),
                 "Ceiling"|"Strip"|"PowerButton"|"CaseLed"=>Some(Vec3::splat(0.01)),
                 _ if part==0=>Some(Vec3::ZERO),
@@ -39,9 +67,25 @@ impl Section {
             };
             extra.map(|margin|(centre,extent+margin))
         };
-        let casts=!outside && !matches!(name,"CurtainA"|"CurtainB"|"CaseFans"|"Strip"|"SpeakerRing"
-            |"Liquid"|"Pot"|"Stream"|"Stick"|"Ember"|"Stub");
-        Self {end,bounds,casts}
+        // Fixed meshes stay in their wing. Hand-held items, partition skins
+        // and the shared ceiling can be seen from either side of a doorway.
+        let wing=match name {
+            "BathShell"|"Bath"|"Vanity"|"Toilet"=>BATH,
+            "BathJet"|"BathFoam"=>SUDS,
+            "DuckA"|"DuckB"=>TOYS,
+            "HallFloor"|"HallShell"|"HallRug"|"Kitchen"|"DiningTable"|"DiningChairs"|
+            "MediaUnit"|"Console"|"Television"|"Workbench"|"Sofa"|"ThrowA"|"ThrowB"|
+            "EntryShell"|"Entrance"|"HallRockers"|"HallCurtains"=>LIVING,
+            "BathDoor"|"HallLights"=>LIVING|BATH,
+            "Roof"|"DoorTrim"|"StudioDoor"|"Cup"|"Liquid"|"Remote"|"Pot"|"Stream"|
+            "Stick"|"Ember"|"Smoke"=>BEDROOM|LIVING|BATH,
+            _ if hi.z<=3.01 || outside=>BEDROOM,
+            _=>BEDROOM|LIVING|BATH,
+        };
+        let casts=wing & (BEDROOM|LIVING)!=0 && !outside && !matches!(name,"CurtainA"|"CurtainB"|"CaseFans"|"Strip"|"SpeakerRing"
+            |"HallCurtains"|"Liquid"|"Pot"|"Stream"|"Stick"|"Ember"|"Stub");
+        let piece=(62..68).contains(&part).then(|| part-62);
+        Self {end,bounds,casts,wing,piece,panorama:name=="Stage"}
     }
 }
 
@@ -53,26 +97,32 @@ const PARTS: &[&str] = &["Room","Base","Seat","Cup","CurtainA","CurtainB","Slide
     "Ashtray","Lighter","Lid","Pack","Stick","Ember","Smoke","Flame","SpeakerRing",
     "Game0","Game1","Game2","Book0","Book1","LeftGrip","Stub","PackLid",
     "CaseLed","PowerButton","CaseFans","Remote","RemoteGrip","RemoteThumb","Strip",
-    "TaskArm","TaskShade","StickGrip","PackGrip","CupGrip"];
+    "TaskArm","TaskShade","StickGrip","PackGrip","CupGrip","ChessLid",
+    "ChessPawn","ChessKnight","ChessBishop","ChessRook","ChessQueen","ChessKing",
+    "StudioDoor","BathDoor","ThrowA","ThrowB","Roof","HallLights","Stage","Sofa","HallRockers",
+    "BathWater","BathJet","BathFoam","DuckA","DuckB","HallCurtains"];
 const MATERIALS: &[&str] = &["solid","wood","metal","fabric","flowers","ceramic","drape",
     "left","right","glow","bulb","poster","rug","net","wall","sky","field","paper",
     "flute","pane","sun","shadow","hand","canopy","shade","locator","reflector",
     "liquid","glass","wool","ember","mist","grille","flame","mesh",
     // 35..41 are also selected dynamically by the corresponding rig parts.
     "meter","pour","power","strip","pilot","level","label",
-    "print","pages","leaf","key","walnut","plaster","suede","enamel"];
+    "print","pages","leaf","key","walnut","plaster","suede","enamel","brew",
+    "hall","entry","bath","television","lit","throw","tile","water","foam","mirror"];
 
 impl Scene {
-    pub fn load(bytes: &[u8]) -> Result<Self,String> {
+    pub fn load(bytes: &[u8], furniture:&[u8]) -> Result<Self,String> {
         let doc = gltf::Gltf::from_slice(bytes).map_err(|e| e.to_string())?;
+        let skins=super::furniture::Skins::load(furniture,&doc)?;
         let data = doc.blob.as_deref().ok_or("missing geometry")?;
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         let mut sections = Vec::new();
         let mut transparent = Vec::new();
         let mut body = Vec::new();
+        let mut water = Vec::new();
         for mesh in doc.meshes() {
-            let name = mesh.name().unwrap_or_default();
+            let Some(name)=skins.binding(mesh.name().unwrap_or_default()) else { continue; };
             let part = PARTS.iter().position(|&s| s==name).unwrap_or(0);
             let first=indices.len();
             let mut lo=Vec3::splat(f32::INFINITY);
@@ -107,6 +157,7 @@ impl Scene {
                         material as f32,part as f32,near,wide]);
                 }
                 let destination = match kind {
+                    "water" if name=="BathWater" => &mut water,
                     "hand" => &mut body, "shadow" | "glass" | "mist" | "flame" => &mut transparent,
                     _ => &mut indices,
                 };
@@ -161,11 +212,23 @@ impl Scene {
             }
         }
         if indices.is_empty() { return Err("empty room".into()); }
+        for face in hammer::mesh() {
+            let first=vertices.len() as u32;
+            let [r,g,b]=face.color.map(|c| c as f32/255.);
+            let [nx,ny,nz]=face.normal.to_array();
+            for p in face.points {
+                vertices.push([p.x,p.y,p.z,nx,ny,nz,if face.head {1.} else {0.},0.,
+                               r,g,b,0.,83.,1.,1.]);
+            }
+            body.extend([0u32,1,2,0,2,3].map(|i|first+i));
+        }
         let opaque = indices.len() as i32;
         indices.append(&mut transparent);
         let body_start = indices.len() as i32;
         indices.append(&mut body);
-        Ok(Self { vertices, indices, sections, opaque, body_start })
+        let water_start = indices.len() as i32;
+        indices.append(&mut water);
+        Ok(Self { vertices, indices, sections, opaque, body_start, water_start })
     }
 }
 
@@ -188,7 +251,8 @@ impl Room {
     // always lies on the camera midline, even when looking sideways in a chair.
     pub(super) fn reach_offset(&self,point:Vec3,facing:Vec3)->f32 {
         let (origin,right)=if self.seat.is_some() {
-            (self.hips,self.body_pose().x_axis.truncate())
+            let body=self.body_pose();
+            (body.w_axis.truncate(),body.x_axis.truncate())
         } else {
             let right=(facing-self.eye).cross(Vec3::Y).try_normalize()
                 .unwrap_or(Quat::from_rotation_y(self.yaw)*Vec3::X);
@@ -201,10 +265,22 @@ impl Room {
         if self.reach_offset(point,facing)< -0.012 { HandSide::Left } else { HandSide::Right }
     }
 
+    fn curtain_grip(&self,eye:Vec3)->Vec3 {
+        // The last raised pleat, including the same window gust as room.vert.
+        let panel=if eye.z < -1.6 { -1. } else { 1. };
+        let z=-1.6+panel*(1.15-1.159*0.99*(0.22+0.78*self.curtain));
+        let slack=super::smooth((2.63-1.31)/1.87);
+        let gust=self.sash.abs()*slack*slack;
+        let wave=(self.clock*2.08+z*4.9+slack*2.8).sin();
+        let dx=gust*(0.084+0.044*wave+0.026*(self.clock*3.75-5.3*z).sin());
+        vec3(-2.659+dx,1.31+0.029*gust*(1.+wave),z)
+    }
+
     pub(super) fn action_hand(&self,obj:Object,action:Action)->HandSide {
         if self.drink.held { return self.drink.hand; }
         if self.kit.in_hand() { return self.kit.hand; }
         if self.remote.held { return self.remote.hand; }
+        if self.water.held.is_some() { return self.water.hand; }
         let ahead=|direction:Vec3| self.eye+direction;
         // From the front the shoulders are parallel to the drawer faces.
         // Turning the view to the handle must not change which hand is nearer.
@@ -215,14 +291,24 @@ impl Room {
             Object::Lamp=>(super::LAMP,desk),
             Object::Kit(i)=>(self.kit_at(i,self.kit.out[i]),desk),
             Object::Mug=>return self.mug_hand(action,desk),
-            Object::Remote=>(self.remote.home(),if self.remote.desk {desk} else {ahead(-Vec3::X)}),
-            Object::Game(i)=>(Self::game_at(i,action==Action::StoreGame),ahead(Vec3::X)),
+            Object::Remote=>(self.remote.home(),self.remote.place.facing(self.eye,desk)),
+            Object::Game(i)=>(Self::game_at(i,self.game_box==Some(i)),ahead(Vec3::X)),
             Object::Book(i)=>(Self::book_at(i),ahead(-Vec3::X)),
             Object::Chair=>(self.chair_pos(),ahead(-Vec3::Z)),
             Object::Closet=>(vec3(2.011,1.14,0.832+self.slide),ahead(Vec3::X)),
-            Object::Curtain=>(super::WINDOW,ahead(-Vec3::X)),
+            Object::Curtain=>(self.curtain_grip(self.eye),ahead(-Vec3::X)),
+            Object::HallCurtain=>(self.home.curtain_grip(self.eye.x),ahead(Vec3::Z)),
             Object::Window(i)=>(self.window_grip(i),ahead(-Vec3::X)),
+            Object::Door(i)=>{
+                let at=self.home.handle(i,self.eye);
+                let normal=if i==0 {Vec3::Z} else {Vec3::X};
+                (at,ahead(normal*(at-self.eye).dot(normal).signum()))
+            }
             Object::CeilingSwitch=>(super::WALL_SWITCH,ahead(Vec3::Z)),
+            Object::Light(i)=>{
+                let (p,n)=super::home::SWITCHES[i];
+                (p,ahead(-n))
+            }
             _=>return HandSide::Right,
         };
         self.hand_near(point,facing)
@@ -230,6 +316,7 @@ impl Room {
 }
 
 pub(super) struct Pose {
+    pub chess: super::chess::Layout,
     pub service: (Mat4,[f32;4]),
     pub cup: Mat4,
     pub hand: Mat4,
@@ -241,6 +328,14 @@ pub(super) struct Pose {
     pub contact: [f32;4],
     pub rocker: f32,
     pub lounge: [f32;4],
+    pub opponent: [f32;4],
+    pub home: [f32;4],
+    pub water: [f32;4],
+    pub filling: bool,
+    pub ducks: [Mat4;2],
+    pub ripples: [[f32;4];2],
+    pub papers: [[f32;4];4],
+    pub edit_bounds: [f32;4],
     pub liquid: [f32;4],
     pub games: [Mat4;3],
     pub books: [Mat4;2],
@@ -252,7 +347,7 @@ pub(super) struct Pose {
     pub computer: [f32;4],
     pub remote: Mat4,
     pub buttons: [f32;4],
-    pub landing: [f32;4],
+    pub landing: [[f32;4];5],
     pub clock: f32,
 }
 
@@ -264,36 +359,71 @@ impl Pose {
         let (accessories,cigarette,smoking,draw)=room.smoking_pose();
         let bag=room.bag();
         let pressure=|i| if bag==Some(i) { room.sitting } else { 0. };
+        let opponent=room.resident.bag.map_or([0.;4],|i| {
+            let at=super::walk::Resident::bag_anchor(i);
+            [at.x,at.z,i as f32,super::smooth(((room.resident.sit-0.45)/0.42).clamp(0.,1.))]
+        });
+        let games=[0,1,2].map(|i| room.game_pose(i));
         let mut pose = Self {
+            chess:room.chess.layout(games[2]),
             service:room.pot_pose(model,transform),
             cup, hand:Mat4::IDENTITY, support:Mat4::IDENTITY,
-            lounge:[pressure(0),pressure(1),room.sash,room.latch],
+            lounge:[pressure(0),pressure(1),room.sash,room.latch],opponent,
+            home:room.home.pose(),
+            water:room.water_pose(),
+            filling:room.water.filling,
+            ducks:[Mat4::IDENTITY;2],ripples:room.water.ripples,
+            papers:room.decor.papers(),edit_bounds:room.decor.bounds(),
             liquid:room.liquid(cup),
-            games:[0,1,2].map(|i| room.game_pose(i)),
+            games,
             books:[0,1].map(|i| room.book_pose(i)),
             accessories, cigarette, smoking, pack_fold:room.pack_fold(),
             props:[draw,room.kit.stubs as f32,room.speaker.level(),0.],
             computer:room.displays.case_pose(),
-            remote:room.remote_pose(),buttons:room.remote.buttons(),landing:room.remote_landing(),
+            remote:room.remote_pose(),buttons:room.remote.buttons(),landing:room.landings(),
             clock:room.clock,
             body: room.body_pose(),
             drawers: [room.drawers[0],room.drawers[1],room.drawers[2],0.],
-            seated: [room.sitting,if bag.is_some() { -0.332 } else if room.on_bed { 0. } else { -0.112 },room.recline,0.],
+            seated: [room.sitting,if bag.is_some() { -0.332 } else if room.on_bed { 0. }
+                else if room.at_fixture(Object::Toilet) { -0.154 }
+                else if room.at_fixture(Object::Bath) { -0.008 }
+                else if room.on_sofa() { -0.137 } else { -0.112 },
+                if room.water.soak>0. {room.tub_tilt()} else {room.recline},0.],
             joints: [room.chair*0.5,room.curtain,room.slide,if room.seat==Some(Object::Chair) { 0.024 } else { 0. }],
             contact: [0.,0.,0.,1.],
             rocker: if room.ceiling { TILT } else { -TILT },
         };
+        room.duck_pose(&mut pose);
+        if let Some(([right,left],[r,l]))=room.scene_hands(model,transform) {
+            pose.hand=right;
+            pose.support=left;
+            pose.contact=[23.,r,l,0.];
+            return pose;
+        }
         if let Some(([right,left],amount))=room.support_hands(model,transform) {
             pose.hand=right;
             pose.support=left;
             pose.contact=[23.,amount,0.,1.];
             return pose;
         }
+        if let Some((hit,reach,squash))=room.hammer.filter(|_|room.motion.is_none() && !room.busy_hand()) {
+            let camera=room.rotation();
+            let rest=room.eye+camera*vec3(0.194,-0.196,-0.405);
+            let rot=camera*Quat::from_rotation_y(-0.74-0.52*reach)
+                *Quat::from_rotation_z(-0.24+0.76*reach);
+            let tip=hammer::CAP*vec3(1.-squash,1.,1.);
+            let grip=rest.lerp(hit-rot*tip,reach);
+            pose.support=Mat4::from_rotation_translation(rot,grip);
+            let wrist=palm_frame(rot*Vec3::Y,camera*Vec3::Z);
+            pose.hand=Mat4::from_rotation_translation(wrist,grip-wrist*vec3(0.092,0.,0.));
+            pose.contact=[83.,1.,squash,1.];
+            return pose;
+        }
         if room.task_lamp.reach>0. && room.motion.is_none() && room.hand.is_none() && !room.busy_hand() {
             let amount=super::smooth(room.task_lamp.reach);
             let knob=room.task_lamp.arm().transform_point3(super::lighting::NECK);
             let toward=(room.eye-knob).normalize_or_zero();
-            let wrist=Quat::from_rotation_arc(Vec3::Z,toward);
+            let wrist=wrist_frame(toward,room.rotation()*Vec3::Y);
             pose.hand=Mat4::from_rotation_translation(wrist,knob+toward*(0.024+0.146*(1.-amount)))
                 *room.task_lamp.hand.mirror();
             pose.contact=[22.,amount,0.,room.task_lamp.hand.sign()];
@@ -323,22 +453,40 @@ impl Pose {
             pose.contact=[53.,1.,room.remote.focus,room.remote.hand.sign()];
         }
         let Some(m) = &room.motion else { return pose };
+        if matches!(m.action,Soak|SitRim) && room.water.soak>0. {
+            // Express the fixed rim in the moving lap's frame for both palms.
+            let rim=super::rest::RIM+Vec3::Y*(2.*super::furniture::BATH.y+0.035);
+            pose.support=pose.body.inverse()*Mat4::from_rotation_translation(
+                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),rim);
+            return pose;
+        }
         let t = m.time;
         let grip = super::smooth((t.min(m.duration-t)/0.25).clamp(0.,1.));
         let side=m.hand.sign();
         let wrist=room.eye+room.rotation()*vec3(0.19*side,-0.24,-0.18);
-        let approach=|at:Vec3,dir:Vec3,amount:f32| {
+        let approach=|at:Vec3,dir:Vec3,up:Vec3,amount:f32| {
             let frame=room.rotation();
             let axis=dir.try_normalize().unwrap_or(frame*Vec3::Z);
-            let rot=Quat::from_rotation_arc(frame*Vec3::Z,axis)*frame;
-            let p=at+(wrist-at).clamp_length_max(0.204)*(1.-amount);
+            let rot=frame.slerp(wrist_frame(axis,up),amount);
+            let p=at+((wrist-at).clamp_length_max(0.15)+axis*0.058)*(1.-amount);
             Mat4::from_rotation_translation(rot,p)*m.hand.mirror()
         };
         let mut point = |p:Vec3, direction:Vec3| {
-            pose.hand=approach(p,direction,grip);
+            pose.hand=approach(p,direction,room.rotation()*Vec3::Y,grip);
             pose.contact=[9.,grip,0.,side];
         };
+        let grasp=|at:Vec3,n:Vec3,along:Vec3| {
+            let rot=room.rotation().slerp(palm_frame(n,along),grip);
+            let pad=vec3(0.023*side,-0.025,0.049);
+            let p=at-rot*pad+((wrist-at).clamp_length_max(0.11)+n*0.088)*(1.-grip);
+            Mat4::from_rotation_translation(rot,p)*m.hand.mirror()
+        };
         match m.action {
+            ShowDucks | HideDucks=>{
+                let at=vec3(5.842,0.18+0.32*pose.water[0],5.386);
+                pose.hand=grasp(at,Vec3::Y,room.eye-at-Vec3::Y*(room.eye.y-at.y));
+                pose.contact=[21.,grip,6.,side];
+            }
             Drink | Move | TakeCup | SetCup => {
                 let grip=match m.action {
                     TakeCup=>super::smooth((t/0.25).min(1.)),
@@ -356,20 +504,38 @@ impl Pose {
                     *Mat4::from_translation(vec3(0.09,0.07,0.025)*(1.-hold));
                 pose.contact=[53.,hold,0.,side];
             }
-            TakeKit | StowKit if m.object==Object::Kit(2) => {
-                pose.hand=accessories[2]*m.hand.opposite().mirror()
-                    *Mat4::from_translation(vec3(-0.104,0.01,0.084)*(1.-grip));
-                pose.contact=[59.,grip,0.,side];
+            TakeKit | StowKit if matches!(m.object,Object::Kit(1|2)) => {
+                // Both fitted meshes are authored for the left hand.
+                let (i,part,offset)=if m.object==Object::Kit(1) {
+                    (1,46.,vec3(-0.078,0.03,0.081))
+                } else {
+                    (2,59.,vec3(-0.104,0.01,0.084))
+                };
+                pose.hand=accessories[i]*m.hand.opposite().mirror()
+                    *Mat4::from_translation(offset*(1.-grip));
+                pose.contact=[part,grip,0.,side];
+            }
+            Unfold | Fold => {
+                let lid=pose.chess.lid;
+                let edge=lid.transform_point3(vec3(0.132*side,0.013,-0.181));
+                let weight=grip*super::smooth(((0.51-room.chess.open)/0.18).clamp(0.,1.));
+                pose.hand=approach(edge,-lid.z_axis.truncate(),lid.y_axis.truncate(),weight);
+                pose.contact=[22.,weight,-0.026,side];
             }
             PlaceGame | StoreGame | ReadBook | TakeKit | StowKit => {
-                let at=match m.object {
-                    Object::Game(i)=>pose.games[i].transform_point3(vec3(-0.035,0.,0.124)),
-                    Object::Book(i)=>pose.books[i].transform_point3(vec3(0.084,-0.049,0.022)),
-                    Object::Kit(i)=>pose.accessories[i].transform_point3(if i==0 { vec3(0.053*side,0.027,0.) } else { vec3(0.,0.,0.008) }),
-                    _=>room.eye,
+                let (item,p,axis,jaw,width)=match m.object {
+                    Object::Game(i)=>{
+                        let (edge,width)=if i==2 {(0.075,0.053)} else {(0.112,0.074)};
+                        (pose.games[i],Vec3::Z*(side*edge),Vec3::Z*side,Vec3::X,width)
+                    }
+                    Object::Book(i)=>(pose.books[i],vec3(0.071,-0.049,0.),Vec3::X,-Vec3::Z*side,0.062),
+                    Object::Kit(0)=>(pose.accessories[0],vec3(0.052*side,0.022,0.024),
+                        Vec3::Y,vec3(side,0.,0.46),0.010),
+                    _=>return pose,
                 };
-                pose.hand=approach(at,wrist-at,grip);
-                pose.contact=[22.,grip,0.42,side];
+                pose.hand=approach(item.transform_point3(p),item.transform_vector3(axis),
+                    item.transform_vector3(jaw),grip);
+                pose.contact=[22.,grip,-width,side];
             }
             TakeStick | Ignite | Inhale | Snuff => {
                 let hold=match m.action {
@@ -396,28 +562,65 @@ impl Pose {
             }
             Pull | Push => {
                 let p = room.chair_pos()+vec3(0.129*side,0.544,0.314);
-                point(p,room.eye-p);
+                pose.hand=grasp(p,Vec3::Z,Vec3::Y);
+                pose.contact=[21.,grip,6.,side];
             }
             ScootIn | ScootOut => {
                 let direction = if m.action==ScootIn { 1. } else { -1. };
                 pose.seated[3] = direction*(t/m.duration*std::f32::consts::PI).sin();
             }
+            Open | Close if matches!(m.object,Object::Curtain|Object::HallCurtain) => {
+                let (p,n)=if m.object==Object::HallCurtain {
+                    (room.home.curtain_grip(m.start.x),Vec3::NEG_Z)
+                } else {
+                    (room.curtain_grip(m.start),Vec3::X)
+                };
+                // Oppose thumb and index across a vertical fold. The remaining
+                // fingers hang below the pinch on either side of the window.
+                let outside=Vec3::Y.cross(n)*side;
+                let axis=n+outside*0.43-Vec3::Y*0.10;
+                let rot=wrist_frame(axis,outside+Vec3::Y*(0.36*(1.-grip)));
+                pose.hand=Mat4::from_rotation_translation(rot,p+axis*(0.16*(1.-grip)))*m.hand.mirror();
+                pose.contact=[22.,grip,0.38,side];
+            }
             Open | Close => {
-                let p = if let Object::Window(i)=m.object {
+                let p = if let Object::Door(i)=m.object {
+                    room.home.handle(i,room.eye)
+                } else if let Object::Window(i)=m.object {
                     room.window_grip(i)
-                } else if m.object==Object::Curtain {
-                    let side = if room.eye.z < -1.6 { -1. } else { 1. };
-                    vec3(-2.659,1.31,-1.6+side*(0.913-0.887*room.curtain))
                 } else if let Object::Drawer(i) = m.object {
                     room.drawer(i)+Vec3::Z*0.058
                 } else { vec3(2.011,1.14,0.832+room.slide) };
-                point(p,room.eye-p);
+                let n=match m.object {
+                    Object::Drawer(_)=>Vec3::Z,
+                    Object::Window(_)=>Vec3::X,
+                    Object::Door(0)=>Vec3::Z*(m.start.z-p.z).signum(),
+                    Object::Door(_)=>Vec3::X*(m.start.x-p.x).signum(),
+                    _=>-Vec3::X,
+                };
+                let drawer=matches!(m.object,Object::Drawer(_));
+                let along=if drawer {Vec3::Y} else {Vec3::Y.cross(n)*side-Vec3::Y*0.32};
+                if matches!(m.object,Object::Door(_)) && room.busy_hand() {
+                    pose.support=grasp(p,n,along);
+                    pose.props[3]=grip;
+                } else {
+                    pose.hand=grasp(p,n,along);
+                    pose.contact=[21.,grip,if drawer { 7. } else { 6. },side];
+                }
             }
             On | Off if m.object == Object::Tower => {
                 let press=0.004*super::smooth((1.-(t-0.27).abs()/0.084).clamp(0.,1.));
                 pose.computer[1]=press;
                 let p=super::POWER_BUTTON-Vec3::Z*press;
                 point(p,wrist-p+Vec3::Z*0.39);
+            }
+            On | Off if matches!(m.object,Object::Light(_)) => {
+                if let Object::Light(i)=m.object {
+                    let (p,n)=super::home::SWITCHES[i];
+                    let at=p+Vec3::Y*if m.action==On { 0.027 } else { -0.027 };
+                    let press=super::smooth((1.-(t-0.27).abs()/0.095).clamp(0.,1.));
+                    point(at+n*(0.017-0.007*press),n+(wrist-at).clamp_length_max(0.52));
+                }
             }
             On | Off if m.object == Object::CeilingSwitch => {
                 let side = if m.action == On { 1. } else { -1. };

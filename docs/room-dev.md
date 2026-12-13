@@ -1,6 +1,6 @@
 # Game Room development
 
-[Русское руководство](room-dev.ru.md)
+[Русское руководство](room-dev.ru.md) · [Local scenes, Blender and Unity](interactions.md)
 
 The `game-room` branch adds a first-person room to the desktop app. The scene, textures, shaders, interaction scripts and Blender source are included. You can work on the room without a music account, a sound library, a particular window manager or an AI backend.
 
@@ -10,10 +10,67 @@ Follow the [desktop prerequisites](../README.md#prerequisites). From the reposit
 
 ```sh
 git switch game-room
+cargo build --locked --profile room-dev --features room-dev --bin openanimates
 cargo run --locked --profile room-dev --features room-dev --bin openanimates-desktop
 ```
 
-Right-click the companion and choose **Window Mode → Game Mode**. Use **WASD** and the mouse to move and look around. Press **E** on an object to use it or open its action wheel. Click a sector or release **E** over it. **Space** jumps or gets you up from a seat or bed. Hold the left mouse button near the companion and move across the top of the head to try a stroke. Right-click to return to the window mode menu.
+Right-click the companion and choose **Window Mode → Game Mode**. Use **WASD** and the mouse to move and look around. Press **E** on an object to use it or open its action wheel. Move the mouse, use the arrow keys or scroll to highlight a sector. The center shows the selected action. Click, press **Enter** or release a held **E** to confirm. Keys **1–9** select actions clockwise starting just left of the gap at the bottom. PC control always requires a click or **Enter**. **Space** jumps or gets you up from a seat or bed. Hold the left mouse button near the companion and move across the top of the head to try a stroke. Right-click to return to the window mode menu.
+
+Keep both binaries up to date. The desktop app launches the adjacent `openanimates` executable for its DSH plugins.
+
+## Hands and props
+
+Approach a standing companion with both hands free. Choose **E → Scenes → Face-to-face hug**, **Hug from behind** or **Crouch down**, then **Start**. For a hug from behind, leave room in front of you. The companion steps there and faces away so you can wrap your arms around them. During either hug, use **E → Change phase** to switch sides or **Stroke each other**. You can also **Lean in** during a face-to-face hug. Built-in scenes use a fixed tempo. **E → Finish** releases the pose gently. **Space** cancels the scene immediately. When the companion faces away, a short left click on the buttocks triggers a slap. Hold and move to stroke instead.
+
+Move the mouse to adjust your view during a hand animation. When touching the companion, the camera follows the hand gently. Hold **Shift** and move the mouse to look around without dragging the hand. This also works while adjusting the desk lamp.
+
+With the mug or RGB remote in hand, look for marked spots on the desk, coffee table, bedside cabinet, dining table and kitchen counter. Markers appear up to 6.6 m away in the current room and brighten within reach. Aim at the spot and press **E** to put the item down. Each item has its own spot, leaving the middle of the coffee table free.
+
+You can ask for more coffee or tea from the mug wheel. The companion approaches with a glass kettle, grips the handle and aims the spout above the rim. Stand still during the pour. Moving the mug away interrupts the stream.
+
+## Living room and kitchen
+
+Press **E** on the sliding door beside the light switch. The kitchen and dining table are behind the sofa. To the left of the TV are the recessed front door and the sliding bathroom door. The street exit stays locked.
+
+All lamps and RGB lighting start off. Press **E** at the switches flanking the bedroom door on the living room side for the living room and kitchen. The entry and bathroom each have a separate switch. Aim at either curtain beside the panoramic window and press **E** to open or close both panels. The living room curtains (`living_curtains`) and bedroom curtains (`curtains`) work independently. Street sounds from the open bedroom window fade with distance and through closed doors.
+
+Press **E** at the bed or on the TV side of the sofa and choose **Lie down together**. You can also invite a free companion while seated or lying alone. On the sofa, the player puts the throw aside and both lie lengthwise. Once both are in place, choose **E → Scenes → Cuddle → Start**. Use **E → Change phase** to turn towards each other, rest a head on your shoulder or **Stroke each other**. Both keep their places when the scene ends.
+
+To sit, choose **Sit** at the sofa. Press **E** again to open the TV or choose a blanket. Cover your legs, pull the throw up to your shoulders, or choose **Cocoon**. Switch throws or uncover from the same wheel. **Space** removes the throw before standing.
+
+From the sofa, use **E** to invite a free companion to lean on your shoulder or lie at your feet. Ask them to get up from the same wheel or stand up yourself. With **Lie down together** or **Invite · lie at feet**, the companion randomly rests their feet on the floor or on the cushion. This choice lasts until they get up.
+
+Press **E** at the long side of the tub to sit on the rim, soak or invite a companion. Choose **Face each other** or **Lie down together** to share the tub. In the second position, the companion leans back against you. Hold the left mouse button and drag to stroke them. Choose **E → Scenes → Hug from behind → Start** to wrap your arms around them. Dragging moves one hand while the other holds the hug. For **Wash their back**, the companion sits up so you can wash their back, then settles against you again. Both stay in the water when the scene ends. Use the same wheel to change positions. If the companion is already in the water, select **Join in**. You can also invite them from the bathroom door. The bath temporarily uses the model's own base body preset if available. Otherwise the outfit stays unchanged. Press **E** at the toilet to sit. Press **Space** to stand.
+
+Choose **Add ducks** to fill the tub. It stays full while anyone is bathing or the ducks are out. Aim at either duck and press **E**, or pick the nearest one from the tub wheel. Click the **left mouse button** to squeeze it and hear a quack. Aim at the water and press **E** to toss it back. Pick it up again once it floats, or aim away from both ducks to remove them from the wheel. The two toys use external `DuckQuack` and `DucklingQuack` recordings. If only one set is available, both toys use it.
+
+Open the TV controls from the sofa or by pressing **E** at the screen. Choose or drop a video file, or enter a direct HTTP(S) video or HLS stream URL. **Esc** hides the controls. **Stop** ends playback. The TV is independent of the bedroom computer. The console has no games yet.
+
+Select **Lampa** to open the [online catalog](https://lampa.app/) on the TV. Use the mouse or arrow keys and **Enter**. Right-click or press **Backspace** to go back. **Esc** hides the remote and **Stop** closes Lampa. Playback depends on your sources in Lampa. This option starts Electron on demand with a separate profile under `OpenANImates/Lampa` in the system app data directory. Set `OPENANIMATES_ELECTRON` to an absolute executable path if Electron is not on your path.
+
+The remote reports page, script download, catalog and first-frame progress. Allow up to two minutes on a cold start. A network failure triggers one retry within this time. If the screen stays dark, note the last stage and the `OpenANImates Lampa` line in the terminal. **Stop** cancels the session during startup too. When the screen is out of sight, the game can skip picture transfers while the audio continues.
+
+Files and direct streams load libmpv on demand. Provide `libmpv.so.2` on Linux, `libmpv.2.dylib` on macOS, or `libmpv-2.dll` or `mpv-2.dll` beside the executable on Windows. The profile and DSH snapshots exclude filenames, stream URLs and frames.
+
+Press **E** at the sample workbench in the corner to open the angled cutaway view. Choose a room and preview a swatch. **Apply** saves all four room choices to the profile. **Cancel** or **Esc** discards the preview. **Original** restores a room's stock finish. Bathroom tiles keep their glaze.
+
+## Chess
+
+Press **E** on the wooden **CHESS** case above the beanbags to bring it to the coffee table. Press **E** on the case and select **Unfold board**. You play White. Click a piece and a highlighted square. To castle, move the king to its destination. Choose a promotion with the mouse or **1–4**.
+
+Keep an aisle clear for the companion to take the opposite beanbag. The camera moves in once the companion sits. Drag with the right or middle mouse button, or use the arrow keys to orbit and tilt. Scroll to zoom. **R** restores the starting view.
+
+**Esc** or **Space** cancels promotion selection or returns you to the room. Use **E** to resume play, fold the board or start a new game. **N** starts another game after checkmate or a draw. The position survives folding and shelving the board until the app closes.
+
+## Apartment behavior
+
+In **Settings → Character → Behavior**, **Let the LLM choose apartment activities** is off by default. Local scripts handle daily routines and a local chess engine plays Black. Chat requests through the built-in DSH still work in this mode.
+
+If enabled, the configured DSH model can choose an activity at most once every 45 seconds in the active room. Black can make one additional request per turn. API charges may apply. The model receives structured game state, without monitor contents or chat history. Leaving the room, losing focus or starting a chat cancels a pending decision. A timeout or unusable decision falls back to local play.
+
+Edit `agent_routine` in [room.json](../src/desktop/game/room.json) to change the looping script. Each entry has an object ID and action, for example `{"target":"window","action":"walk"}`. Unavailable actions are skipped.
+
+The `ani-apartment` MCP plugin is available to built-in DSH chat in Game Mode. Call `apartment_state` for current object IDs, positions in metres, states, available actions and the chess position. Request a listed action through `apartment_act`, for example `{"request_id":"lamp-01","target":"lamp","action":"off"}` when the lamp is on. Reuse the ID for retries within the same turn. A pending receipt confirms acceptance. Read the next snapshot for the outcome.
 
 ## Edit while playing
 
@@ -23,8 +80,11 @@ The development build watches [src/desktop/game](../src/desktop/game/) while Gam
 | --- | --- |
 | Time of day, lights and movement | In [room.json](../src/desktop/game/room.json), set `hour` to `12` for noon, `2` for night or `null` for local time. |
 | Action timing and audio cues | In [actions/mug.json](../src/desktop/game/actions/mug.json), each step gives a motion and duration in seconds. Each sound pairs an offset within the step with a WAV key. Reopen the wheel after editing. |
-| Materials and lighting | Edit `room.vert`, `room.frag` or the three PNG atlases in `assets/`. |
+| Materials and lighting | Edit `room.vert`, `room.frag` or the three PNG atlases in `assets/`. Changes to the shared `living.glsl` functions require rebuilding the app. |
+| Furniture variants | Map slot IDs to style names in [furniture.json](../src/desktop/game/furniture.json). |
 | Meshes and baked occlusion | Edit [tools/apartment](../tools/apartment/). The generator below replaces `assets/studio.glb`. Keep moving part names in sync with [interior.rs](../src/desktop/game/interior.rs). |
+
+[Furniture slots](../src/desktop/game/furniture.rs) own the object ID, type, collision volume and mesh names. The default mapping is `{}`. Add a mesh named `Bed@oak` to the GLB and set `{"bed":"oak"}` to select it. For `{"desk":"oak"}`, supply all four meshes `Desk@oak`, `Drawer0@oak`, `Drawer1@oak`, and `Drawer2@oak`. Use the same metre-space footprint, moving part locations and contact points. Incomplete selections leave the last valid scene active during development. Remove a mapping to restore that slot. The in-game workbench currently edits wallpaper only.
 
 ```sh
 blender -b --factory-startup --python-exit-code 1 --python tools/apartment/model.py
@@ -33,6 +93,19 @@ blender -b --factory-startup --python-exit-code 1 --python tools/apartment/model
 ## Optional integrations
 
 * **Sound effects.** Set `OPENANIMATES_AUDIO_DIR` to a directory of your own WAV files, or place an `audio` folder next to the executable. For example, `Footstep_01.wav` and `Footstep_02.wav` supply two takes for walking. Press **F5** to rescan. Commercial recordings are excluded.
+* **Bathroom.** Place edited WAVs in `audio/Room/Bathroom`. Clips with the `Bath` prefix and the two duck squeaks retain their full attack and decay. Use 1.76 s for `BathFill` and 2.62 s for `BathDrain` so playback can follow a partially filled tub. `BathFoam` plays once when the tub fills. Time the sliding door stop at 0.85 s. Water and toy sounds require external recordings.
+
+| Bathroom action | WAV keys |
+| --- | --- |
+| Feet, immersion, rising and shifting | `BathStepIn`, `BathEnter`, `BathExit`, `BathStepOut`, `BathShift` |
+| Washing | `BathWashStart`, `BathWashDown`, `BathWashUp`, `BathWashEnd` |
+| Embrace | `BathEmbrace`, `BathStroke`, `BathRelease` |
+| Squeezing a toy | `DuckQuack`, `DucklingQuack` |
+| Adding, lifting, tossing and resurfacing | `BathDucks`, `BathLift`, `BathSplash`, `BathPlop`, `BathBob` |
+| Tile floor | `BathTileStep`, `BathTileTurn`, `BathTileJump`, `BathTileLand` |
+| Tub rim and toilet seat | `BathRimSit`, `BathRimRise`, `BathSeatSit`, `BathSeatRise` |
+| Sliding door and light switch | `BathDoorOpen`, `BathDoorClose`, `BathLightOn`, `BathLightOff` |
+
 * **Speaker.** Choose local tracks or use the KISA catalog. The catalog contains playlist metadata. Streaming fetches cover art and audio from [KISA](https://music.deploychan.webcam/).
 * **Monitors.** Use **E** on the PC tower, then select screen sharing on a virtual monitor. On Linux the chooser uses the desktop ScreenCast portal, PipeWire, Python 3, PyGObject and GStreamer with `pipewiresrc`. Pick a window or display that excludes the game. On macOS the capture backend uses ScreenCaptureKit and requires screen recording permission. Screen sharing and control are separate actions.
 * **PC control is experimental.** It hands the pointer to the real desktop. Automatic placement depends on the compositor and the geometry supplied by the capture backend. Return using the on-screen button. ShojiWM can handle the optional `game` mode hint to place portal dialogs above the fullscreen window and hide the dock on its output. Window manager configuration is external to this repository.

@@ -158,17 +158,6 @@ pub fn knock(volume: f32, pitch: f32, reference: super::listening::Reference) ->
     Music::play(Wav { rate, channels: 1, samples }, reference)
 }
 
-pub fn hammer_squeak(reference: super::listening::Reference) -> Result<Music, String> {
-    let rate = 24_000;
-    let samples = (0..rate / 8).map(|sample| {
-        let t = sample as f32 / rate as f32;
-        let phase = std::f32::consts::TAU * (1100. * t - 2800. * t * t);
-        let envelope = (t * 650.).min(1.) * (-31. * t).exp();
-        ((phase.sin() + 0.26 * (phase * 2.).sin()) * 6_000. * envelope) as i16
-    }).collect();
-    Music::play(Wav { rate, channels: 1, samples }, reference)
-}
-
 pub fn play(bytes: Vec<u8>, reference: super::listening::Reference) -> Result<Music, String> {
     let start = Start::default();
     let track = Arc::new(std::sync::OnceLock::new());

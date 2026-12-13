@@ -212,10 +212,14 @@ impl FrameCache {
         nylon: Option<&mut super::nylon::Simulator>,
     ) -> (&Prepared, Option<Option<Target>>, [Duration; 4]) {
         let start = Instant::now();
+        #[cfg(feature="desktop")]
+        let staged=rig.interaction.is_some();
+        #[cfg(not(feature="desktop"))]
+        let staged=false;
         let key = IdleKey::new(
             state,
             view,
-            clip.is_some()
+            staged || clip.is_some()
                 || reach.is_some()
                 || sample.is_some()
                 || rig.live_pose.is_some()
@@ -249,15 +253,20 @@ impl FrameCache {
             let cast = model.ground.is_some() && rig.fragments.as_ref().is_some_and(|assets| assets.lit());
             let shadow = if cast || model.hide_shadow { Arc::default() } else { Arc::new(view.shadow_mesh(&model)) };
             let shaded = Instant::now();
-            let faces = if rig.fragments.is_some() {
+            // The apartment builds camera geometry only for visible actors. Its
+            // picking path reprojects the current model on the press itself.
+            let room=rig.room_pose.is_some();
+            let faces = if room {
+                Vec::new()
+            } else if rig.fragments.is_some() {
                 view.project_gl(&model)
             } else {
                 view.project_lit(&model, true)
             };
             let projected = Instant::now();
-            let meshes = if rig.fragments.is_some(){Vec::new()}else{View::meshes(&faces, &model, true, batches)};
-            let masks = view.censor_rects(&model);
-            let hit = super::input_mask::pick(&faces, &model, rig, cursor,view);
+            let meshes = if room || rig.fragments.is_some(){Vec::new()}else{View::meshes(&faces, &model, true, batches)};
+            let masks = if room {Vec::new()} else {view.censor_rects(&model)};
+            let hit = if room {None} else {super::input_mask::pick(&faces, &model, rig, cursor,view)};
             self.prev = Some(Prepared {
                 geometry:Default::default(),
                 input: Default::default(),

@@ -16,7 +16,7 @@ impl Target {
             | (Self::Mug,Object::Mug) | (Self::Lamp,Object::Lamp)
             | (Self::Ceiling,Object::CeilingSwitch) | (Self::Tower,Object::Tower)
             | (Self::Remote,Object::Remote) | (Self::BedCabinet,Object::BedCabinet)
-            | (Self::Curtain,Object::Curtain) | (Self::Closet,Object::Closet)
+            | (Self::Curtain,Object::Curtain|Object::HallCurtain) | (Self::Closet,Object::Closet)
             | (Self::Drawer,Object::Drawer(_)) | (Self::Window,Object::Window(_))
             | (Self::Beanbag,Object::Beanbag(_)) | (Self::Game,Object::Game(_))
             | (Self::Book,Object::Book(_)) | (Self::Desk,Object::Desk)
@@ -30,10 +30,8 @@ impl Target {
             Self::Chair => matches!(motion,Sit|Stand|Pull|Push|ScootIn|ScootOut),
             Self::Bed => matches!(motion,Rest|Stand|Lie|LieAlone),
             Self::Mug => matches!(motion,Drink|Move|TakeCup),
-            Self::Desk => matches!(motion,SetCup|SetRemote),
-            Self::CoffeeTable => motion==SetCup,
+            Self::Desk | Self::CoffeeTable | Self::BedCabinet => matches!(motion,SetCup|SetRemote),
             Self::Remote => motion==TakeRemote,
-            Self::BedCabinet => motion==SetRemote,
             Self::Beanbag => matches!(motion,Sit|Stand),
             Self::Game => matches!(motion,PlaceGame|StoreGame),
             Self::Book => motion==ReadBook,
@@ -87,6 +85,10 @@ pub(super) struct Choice {
 
 impl Choice {
     pub fn label(self, room: &Room) -> &str {
+        if let Action::Scene(c)=self.action {return room.interactions.label(c);}
+        if self.action==Action::Soak && room.resident.rest.is_some_and(|s|s.bath()) {
+            return if russian() {"Присоединиться"} else {"Join in"};
+        }
         let Some(i) = self.index else { return self.action.label() };
         let text = &room.scripts[i].definition;
         if russian() { &text.ru } else { &text.en }
@@ -140,10 +142,13 @@ pub(super) fn initial() -> Vec<Script> { Vec::new() }
 
 impl Room {
     pub(super) fn actions(&self, obj: Object) -> Vec<Choice> {
+        let (exclusive,scene)=self.scene_actions(obj);
+        let scene=scene.into_iter().map(|action|Choice{action,index:None});
+        if exclusive {return scene.collect();}
         let allowed = self.available(obj);
         let mut choices = Vec::new();
         for (i,s) in self.scripts.iter().enumerate() {
-            if obj==Object::Mug && (self.drink.held || self.drink.table || self.drink.service.is_some()) {
+            if obj==Object::Mug && (self.drink.held || self.drink.place!=super::placement::Surface::Desk || self.drink.service.is_some()) {
                 continue;
             }
             if s.target.matches(obj) && (s.first==Action::Wait || allowed.contains(&s.first)) {
@@ -157,10 +162,12 @@ impl Room {
                 choices.push(Choice { action,index:None });
             }
         }
+        choices.extend(scene);
         choices
     }
 
     pub(super) fn choose(&mut self, obj: Object, choice: Choice) {
+        if let Action::Scene(c)=choice.action {self.scene_command(obj,c);return;}
         self.steps.clear();
         if let Some(i) = choice.index {
             self.steps.extend(self.scripts[i].definition.steps.iter().cloned());
@@ -188,15 +195,18 @@ impl Room {
             Object::Mug => self.cup(), Object::Chair => self.chair_pos(),
             Object::Bed => self.hips+super::Vec3::Y*0.62, Object::Drawer(i) => self.drawer(i),
             Object::Lamp => super::LAMP, Object::CeilingSwitch => super::WALL_SWITCH,
+            Object::Light(i) => super::home::SWITCHES[i].0,
             Object::Tower => super::POWER_BUTTON,
             Object::Closet => super::CLOSET,
             Object::Curtain => super::WINDOW, Object::Window(i) => self.window_grip(i),
+            Object::HallCurtain => self.home.curtain_grip(self.eye.x),
             Object::Beanbag(i) => super::BAGS[i]+super::Vec3::Y*0.32,
             Object::Game(i) => self.game_pose(i).w_axis.truncate(),
             Object::Book(i) => self.book_pose(i).w_axis.truncate(),
-            Object::Desk if self.remote.held => self.remote_pose().w_axis.truncate(),
-            Object::BedCabinet | Object::Remote => self.remote_pose().w_axis.truncate(),
-            Object::Desk | Object::CoffeeTable => self.cup(),
+            Object::Remote => self.remote_pose().w_axis.truncate(),
+            Object::Desk | Object::CoffeeTable | Object::BedCabinet => {
+                if self.remote.held { self.remote_pose().w_axis.truncate() } else { self.cup() }
+            }
             Object::Kit(i) => self.smoking_pose().0[i].w_axis.truncate(),
             Object::Cigarette => self.smoking_pose().1.w_axis.truncate(),
             _ => return,

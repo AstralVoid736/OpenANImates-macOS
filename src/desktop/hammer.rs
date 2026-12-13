@@ -1,4 +1,4 @@
-//! Vinyl toy for the desktop pointer.
+//! One vinyl toy for the desktop pointer and the room's depth-tested player pass.
 use crate::Effect;
 use eframe::egui::{self, Color32, Pos2};
 use glam::{vec3, Quat, Vec3};

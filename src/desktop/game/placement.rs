@@ -1,0 +1,159 @@
+//! A prop's rest, grip, targeting and projected footprint share the same socket.
+use super::{Mat4, Object, Room, TABLE, Vec3, russian, smooth, vec3};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, Stroke, vec2};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Surface { Desk, Table, Cabinet, Dining, Kitchen }
+
+const PLACES: [Surface; 5] = [Surface::Desk, Surface::Table, Surface::Cabinet,Surface::Dining,Surface::Kitchen];
+
+impl Surface {
+    pub fn from_object(object: Object) -> Option<Self> {
+        match object {
+            Object::Desk => Some(Self::Desk),
+            Object::CoffeeTable => Some(Self::Table),
+            Object::BedCabinet => Some(Self::Cabinet),
+            Object::DiningTable => Some(Self::Dining),
+            Object::Kitchen => Some(Self::Kitchen),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self { Self::Desk => "desk", Self::Table => "coffee_table", Self::Cabinet => "bed_cabinet",
+            Self::Dining=>"dining_table",Self::Kitchen=>"kitchen" }
+    }
+
+    pub fn remote(self) -> Vec3 {
+        match self {
+            Self::Desk => vec3(0.984,0.7925,-2.16),
+            Self::Table => TABLE+vec3(-0.297,0.0125,0.184),
+            Self::Cabinet => vec3(-2.569,1.331,2.104),
+            Self::Dining => vec3(-1.217,0.791,6.035),
+            Self::Kitchen => vec3(-3.39,0.9405,6.815),
+        }
+    }
+
+    pub fn cup(self, slide: f32) -> Vec3 {
+        match self {
+            Self::Desk => vec3(0.45+0.29*slide,0.845-0.006*slide,-2.21),
+            Self::Table => TABLE+vec3(-0.283,0.059,-0.109),
+            Self::Cabinet => vec3(-2.548,1.3775,2.44),
+            Self::Dining => vec3(-1.201,0.8375,6.437),
+            Self::Kitchen => vec3(-3.388,0.987,6.244),
+        }
+    }
+
+    pub fn facing(self, eye: Vec3, desk: Vec3) -> Vec3 {
+        match self { Self::Desk => desk, Self::Table => TABLE, Self::Cabinet | Self::Kitchen => eye-Vec3::X,
+            Self::Dining=>vec3(-1.568,0.78,6.252) }
+    }
+
+    pub fn object(self) -> Object {
+        match self { Self::Desk => Object::Desk, Self::Table => Object::CoffeeTable, Self::Cabinet => Object::BedCabinet,
+            Self::Dining=>Object::DiningTable, Self::Kitchen=>Object::Kitchen }
+    }
+}
+
+impl Room {
+    fn socket(&self, place: Surface) -> Vec3 {
+        if self.remote.held { place.remote() } else { place.cup(self.mug) }
+    }
+
+    pub(super) fn can_place(&self, object: Object) -> bool {
+        (self.remote.held || (self.drink.held && self.drink.service.is_none()))
+            && Surface::from_object(object).is_some_and(|place|
+                self.eye.distance(self.socket(place)) <= self.settings.reach_m)
+    }
+
+    // The projected chevron sits above the real surface. A ray aimed at
+    // its centre can pass just above the cabinet or hit something behind it.
+    pub(super) fn aimed_marker(&self, hit:Option<Object>, distance:f32)->Option<Object> {
+        if !(self.remote.held || self.drink.held) || self.drink.service.is_some() { return None; }
+        let ray=self.rotation()*-Vec3::Z;
+        let rise=if self.remote.held { 0.0745 } else { 0.028 };
+        let mut closest=6.6;
+        let mut result=None;
+        for place in PLACES {
+            let offset=self.socket(place)+Vec3::Y*rise-self.eye;
+            let depth=offset.dot(ray);
+            if depth<0.15 || depth>=closest { continue; }
+            if hit.is_some() && hit!=Some(place.object()) && distance<depth-0.032 { continue; }
+            if (offset-ray*depth).length()<(0.021+depth*0.025).min(0.135) {
+                closest=depth;
+                result=Some(place.object());
+            }
+        }
+        result
+    }
+
+    pub(super) fn clear_grip(&self, mut to:Vec3)->Vec3 {
+        for (object,centre,half) in self.volumes() {
+            if matches!(object,Object::Door(_)|Object::Solid|Object::Entrance) {
+                let delta=to-self.eye;
+                let bounds=half+Vec3::splat(0.116);
+                let a=(centre-bounds-self.eye)/delta;
+                let b=(centre+bounds-self.eye)/delta;
+                let t=a.min(b).max_element();
+                if t>0. && t<1. && t<a.max(b).min_element() { to=self.eye+t*delta; }
+                continue;
+            }
+            if Surface::from_object(object).is_none() { continue; }
+            let edge=(to-centre).abs()-half;
+            let near=smooth(((0.16-edge.x.max(edge.z))/0.09).clamp(0.,1.));
+            let height=centre.y+half.y+0.094;
+            let above=smooth(((self.eye.y-height+0.074)/0.12).clamp(0.,1.));
+            to.y+=(height-to.y).max(0.)*near*above;
+            if object==Object::BedCabinet {
+                to.x+=(centre.x+half.x+0.097-to.x).max(0.)*near*(1.-above);
+            }
+        }
+        to
+    }
+
+    // Preview the whole room, but only the near, targeted socket accepts E.
+    pub(super) fn landings(&self) -> [[f32;4];5] {
+        if !(self.remote.held || self.drink.held) || self.drink.service.is_some()
+            || self.remote.inspecting() || self.airtime>0. || self.motion.is_some()
+            || self.panel_open() || self.wheel.is_some() || self.pointer.panel().is_some() {
+            return [[0.;4];5];
+        }
+        let (hit,distance)=self.aim(true);
+        let aimed=self.aimed_marker(hit,distance).or(hit);
+        PLACES.map(|place| {
+            let at=self.socket(place);
+            if super::home::zone(at)!=super::home::zone(self.eye) { return [0.;4]; }
+            let d=self.eye.distance(at);
+            let near=d<=self.settings.reach_m;
+            let intensity=if near && aimed==Some(place.object()) { 1. }
+                else if near { 0.72 } else { 0.48*smooth(((6.6-d)/1.8).clamp(0.,1.)) };
+            let foot=if self.remote.held { 0.0125 } else { 0.059 };
+            (at-Vec3::Y*foot).extend(intensity).to_array()
+        })
+    }
+
+    pub(super) fn placement_hud(&self, p: &egui::Painter, rect: Rect, matrix: Mat4) {
+        for [x,y,z,alpha] in self.landings() {
+            if alpha<=0.01 { continue; }
+            let clip=matrix*vec3(x,y+0.087+0.008*(self.clock*3.6).sin(),z).extend(1.);
+            if clip.w<0.15 || clip.x.abs()>clip.w || clip.y.abs()>clip.w { continue; }
+            let pos=rect.center()+vec2(clip.x*rect.width(),-clip.y*rect.height())*(0.5/clip.w);
+            let near=alpha>0.5;
+            let r=if near { 9. } else { 6.5 };
+            let ink=if near { Color32::from_rgb(146,255,225) } else { Color32::from_rgb(205,228,235) };
+            let ink=ink.gamma_multiply((alpha*1.95).min(1.));
+            p.circle_filled(pos,r+2.,Color32::from_black_alpha((alpha*240.).min(188.) as u8));
+            p.circle_stroke(pos,r,Stroke::new(1.1_f32,ink));
+            let arrow=|x: f32,y: f32| pos+vec2(x,y)*r;
+            for x in [-0.46,0.46] {
+                p.line_segment([arrow(x,-0.13),arrow(0.,0.31)],Stroke::new(1.7_f32,ink));
+            }
+            if !near && pos.distance(rect.center())<60. {
+                let text=if russian() { "Подойди ближе" } else { "Move closer" };
+                let at=pos-vec2(0.,25.);
+                p.rect_filled(Rect::from_center_size(at,vec2(132.,23.)),6.,Color32::from_black_alpha(167));
+                p.text(at,Align2::CENTER_CENTER,text,FontId::proportional(13.),ink);
+            }
+        }
+    }
+}

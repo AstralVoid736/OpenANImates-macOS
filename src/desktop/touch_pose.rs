@@ -30,6 +30,8 @@ pub(super) struct Motion {
     pet_start: Option<u64>,
     variant: usize,
     lead: f32,
+    path: f32,
+    pace: f32,
     follow: Vec3,
     play: f32,
     rest: f32,
@@ -51,34 +53,78 @@ pub(super) struct Response {
     arms: [Arm; 2],
     pub blink: f32,
     pub brow: f32,
+    pub ease_eyes: f32,
     held_curl: f32,
     pub held_side: f32,
+    pub quiet_gaze: f32,
 }
 
 impl Motion {
-    pub(super) fn sample(&mut self, state: &Companion, hold: Option<Hold>) -> Response {
+    pub(super) fn sample(&mut self, state: &Companion, room: bool, hold: Option<Hold>) -> Response {
         let now = state.now();
         let dt = self.at.replace(now).map_or(0., |t| now.saturating_sub(t) as f32 * 0.001).min(0.10);
         let mut pose = Response::default();
         let contact = state.contact.as_ref();
         let head = contact.filter(|c| c.target == Target::Head && !state.hammer);
+        if let Some(c) = head.filter(|_| room) {
+            // Meet the descending palm, then settle even if the player holds still.
+            let t = now.saturating_sub(c.started) as f32 * 0.001;
+            pose.angles.x = 0.054 * beat(t, 0.09, 0.19, 0.51);
+            pose.blink = 0.57 * beat(t, 0.09, 0.16, 0.32);
+        }
         if state.affection > 0. {
+            let (path, side) = head.map(|c| (c.stroke_travel, c.stroke_side))
+                .or_else(|| state.hover_stroke.map(|(_, travel, side)| (travel, side)))
+                .unwrap_or((self.path, state.head_lean));
             if self.pet_start.is_none() {
-                let side = head.map(|c| c.stroke_side)
-                    .or_else(|| state.hover_stroke.map(|(_, _, side)| side))
-                    .unwrap_or(state.head_lean);
                 self.pet_start = Some(now);
                 self.variant = (self.variant + 1) % 3;
                 self.lead = if side.abs() > 0.09 { side.signum() }
                     else if self.variant == 1 { -1. } else { 1. };
+                self.path = path;
+                self.pace = 0.;
             }
+            // Path is measured in head radii. Do not count the first sample
+            // or a reset of the stroke accumulator as a burst of speed.
+            let speed = (path - self.path).max(0.) / (dt.max(0.001) * 4.8);
+            self.path = path;
+            self.pace = (self.pace + (speed - self.pace) * (1. - (-8. * dt).exp())).min(1.);
             let t = now.saturating_sub(self.pet_start.unwrap_or(now)) as f32 * 0.001;
+            let soft = ease(state.affection / 0.63);
             let lead = self.lead;
             let lean = state.head_lean;
             let inhale = beat(t, 0., 0.48, 1.42);
             let settle = (t * [2.41, 1.82, 2.16][self.variant]).sin();
-            pose.angles = state.affection * Vec3::new(-0.087 - 0.032 * inhale,
-                0.048 * lead * inhale, 0.227 * lean + 0.022 * settle);
+            if room {
+                let dip = [0.085, -0.042, 0.026][self.variant];
+                pose.angles += soft * Vec3::new(
+                    dip - 0.064 * inhale + 0.030 * settle + 0.041 * self.pace,
+                    0.13 * lean + 0.052 * lead * inhale,
+                    0.18 * lean + lead * (0.036 + 0.026 * settle),
+                );
+                // Open the eyes again during a sustained stroke. A quick
+                // sweep produces a shorter squeeze than a slow caress.
+                let cycle = t.rem_euclid([2.77, 3.53, 3.15][self.variant]);
+                let close = beat(cycle, 0., 0.39, 1.73 - 0.56 * self.pace);
+                pose.ease_eyes = 0.78 * (1. - close);
+                pose.quiet_gaze = soft * (0.36 + 0.43 * close);
+                for (i, sign) in [1., -1.].into_iter().enumerate() {
+                    let near = sign == lead;
+                    let delay = if near { 0.10 } else { 0.29 };
+                    let weight = ease((t - delay) / 0.64) * ease((state.affection - 0.04) / 0.73);
+                    let fold = if near { [0.56, 0.14, 0.93][self.variant] } else { 0.10 };
+                    pose.arms[i] = Arm {
+                        weight: weight * if near { 0.98 } else { 0.61 },
+                        fold: fold * (0.91 + 0.07 * settle),
+                        spread: if near { 0.08 } else { 0.13 + 0.30 * self.pace },
+                        curl: 0.29 + 0.24 * fold + 0.12 * inhale,
+                    };
+                }
+            } else {
+                // Keep the cheek gesture in the two flat views.
+                pose.angles = state.affection * Vec3::new(-0.087 - 0.032 * inhale,
+                    0.048 * lead * inhale, 0.227 * lean + 0.022 * settle);
+            }
         } else {
             self.pet_start = None;
         }
@@ -112,12 +158,12 @@ impl Motion {
             pose.held_side = side;
             pose.held_curl = engage * (0.34 + 0.26 * pause + 0.27 * pull + 0.12 * self.play);
             let free = usize::from(side > 0.);
-            if state.affection == 0. {
+            if room || state.affection == 0. {
                 let folded = [0.16, 0.61, 0.36][hold.variant];
                 let spread = 0.18 + 0.45 * outward.max(0.) + 0.38 * lift.max(0.)
                     + 0.36 * pull + 0.26 * self.follow.length() + 0.12 * self.play;
                 pose.arms[free] = Arm {
-                    weight: ease((hold.age - 0.09) / 0.41) * 0.54,
+                    weight: ease((hold.age - 0.09) / 0.41) * if room { 0.94 } else { 0.54 },
                     fold: (0.13 + folded * pause + 0.17 * question + 0.22 * pull).min(1.),
                     spread: spread.min(1.),
                     curl: 0.23 + 0.24 * pause + 0.43 * pull,
@@ -143,14 +189,18 @@ impl Response {
         let up = body.map_or(Vec3::Y, |b| b.up);
         let front = body.map_or(Vec3::Z, |b| b.front);
         let left = body.map_or(Vec3::X, |b| b.side);
+        let lying = rig.room_pose.map_or(0., |r| r.bed);
+        // Keep the pelvis and both feet planted. On the pillow most of the
+        // response belongs to the neck and head, with very little trunk roll.
         if turning {
             // Chest and neck are optional on humanoid rigs. Transfer their
             // share to the neighbouring joint instead of losing the motion.
+            let trunk = 1. - 0.92 * lying;
             let chest = rig.bones.get("chest").or_else(|| rig.bones.get("upperChest"));
             let neck = rig.bones.get("neck");
             for (bone, share) in [
-                (rig.bones.get("spine"), if chest.is_some() { 0.12 } else { 0.29 }),
-                (chest, 0.17),
+                (rig.bones.get("spine"), trunk * if chest.is_some() { 0.12 } else { 0.29 }),
+                (chest, trunk * 0.17),
                 (neck, 0.29),
                 (rig.bones.get("head"), if neck.is_some() { 0.42 } else { 0.71 }),
             ] {
@@ -165,13 +215,14 @@ impl Response {
         for (i, (side, sign, names)) in super::arm_stance::ARMS.into_iter().enumerate() {
             let hand = rig.hands.iter().find(|h| h.side == side);
             let arm = self.arms[i];
-            // Closing the fingers must not move the held wrist.
+            // The solver owns the held wrist, and the bed pose both elbows.
+            // Fingers can still respond without changing either contact.
             let held = sign == self.held_side;
             if let Some(h) = hand.filter(|_| held || arm.weight >= 0.001) {
                 let (weight, curl) = if held { (self.held_curl, 1.) } else { (arm.weight, arm.curl) };
                 h.soft_grip(rig, local, weight, curl);
             }
-            let w = arm.weight;
+            let w = arm.weight * (1. - lying);
             if held || w < 0.001 { continue; }
             let [Some(a), Some(b), Some(c)] = names.map(|n| rig.bones.get(n).copied()) else { continue };
             let clavicle = if i == 0 { "leftShoulder" } else { "rightShoulder" };

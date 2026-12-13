@@ -577,7 +577,7 @@ impl Grab {
         smoother(now.saturating_sub(self.transition_at) as f32 / self.transition_ms.max(ACT_TRANSITION_MS) as f32)
     }
 
-    pub(super) fn response(&mut self, state: &crate::Companion) -> super::touch_pose::Response {
+    pub(super) fn response(&mut self, state: &crate::Companion, room: bool) -> super::touch_pose::Response {
         // Read the previous solve, before the next arm IK pass. Working in arm
         // lengths makes a change of window scale independent of the reaction.
         let hold = self.held.as_ref().and_then(|held| {
@@ -596,7 +596,7 @@ impl Grab {
                 variant: self.hand_variant,
             })
         });
-        self.touch.sample(state, hold)
+        self.touch.sample(state, room, hold)
     }
     /// The hand under the pointer: along the palm as well as at the wrist, whatever covers it. Its
     /// reach follows the size of the model and of the view.
@@ -1510,6 +1510,18 @@ impl Grab {
         )
         .cross(Vec3::Y)
         .try_normalize().unwrap_or(Vec3::Z);
+        if pose.rig.room_pose.is_some_and(|p| p.bed > 0.99) {
+            // In bed the back carries the weight. The mattress lies behind
+            // the avatar in rig space, so keep the heel above that plane.
+            let mut delta = (goal - stand.start).clamp_length_max(0.42 * length);
+            delta += body_forward * (-delta.dot(body_forward)).max(0.);
+            stand.goal = stand.goal.lerp(stand.start + delta, 1. - (-19. * dt).exp());
+            let raised = &stand.raised;
+            let target = stand.goal - pose.rotation(raised.foot) * stand.contact_local;
+            let rotation = pose.rotation(raised.foot);
+            raised.place(pose, target, body_forward, rotation);
+            return;
+        }
         // A lifted foot comes forward in front of her, including when it started stepped back
         // (such as the right foot in `Idle_Loop`).
         let lift = inverse_lerp(stand.start.y, stand.start.y + length, goal.y);

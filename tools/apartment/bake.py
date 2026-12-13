@@ -12,12 +12,17 @@ FIXED = {
     "Shell", "Door", "WallPlate", "Wardrobe", "Library", "Planters", "Bed",
     "BedCabinet", "GameShelf", "LowTable", "Beanbag0", "Beanbag1", "Rug",
     "Desk", "Tower", "DeskSpeaker", "Wastebasket", "Ceiling",
+    "HallShell", "HallFloor", "Roof", "DoorTrim", "EntryShell", "Entrance",
+    "Sofa", "MediaUnit", "Television", "Console", "HallRug", "Workbench",
+    "Kitchen", "DiningTable", "DiningChairs", "BathShell", "Bath", "Toilet", "Vanity",
 }
 SKIP = {
     "Stage", "Sun", "Track", "Liquid", "Stream", "Smoke", "Flame", "Ember",
     "SpeakerRing", "Strip", "CaseLed", "CaseFans", "RemoteThumb", "TaskLiner",
+    "ThrowA", "ThrowB", "HallLights", "HallRockers",
+    "BathWater", "BathJet", "BathFoam", "DuckA", "DuckB",
 }
-TRANSPARENT = {"hand", "mist", "liquid", "net", "glass", "mesh", "glow", "shadow", "flame"}
+TRANSPARENT = {"hand", "mist", "liquid", "brew", "net", "glass", "mesh", "glow", "shadow", "flame"}
 
 
 def build_tree(groups, names):

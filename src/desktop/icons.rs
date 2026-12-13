@@ -1,11 +1,11 @@
 //! Line icons, drawn as strokes with round ends. The general ones are the SL UI Library's own
-//! drawings (MIT); those for the character are drawn here to match them.
+//! drawings (MIT); character and room actions are drawn here to match them.
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
 #[repr(u8)]
+#[serde(rename_all = "snake_case")]
 pub(in crate::ui) enum Icon {
     Check,
     Chevron,
@@ -42,6 +42,69 @@ pub(in crate::ui) enum Icon {
     Cursor,
     Mouse,
     GetUp,
+    Sitting,
+    Sofa,
+    SharedSofa,
+    DoubleBed,
+    LayDown,
+    Rise,
+    RollIn,
+    RollOut,
+    DoorOpen,
+    DoorClosed,
+    Casement,
+    TakeMug,
+    SetMug,
+    SipMove,
+    Tea,
+    Coffee,
+    Clock,
+    TakeRemote,
+    SetRemote,
+    Table,
+    Shelf,
+    UnfoldBoard,
+    FoldBoard,
+    Chess,
+    NewChess,
+    Cigarette,
+    Flame,
+    Inhale,
+    Ashtray,
+    Inspect,
+    Tv,
+    Cradle,
+    CarryShoulder,
+    Hug,
+    BackHug,
+    Crouch,
+    Lean,
+    Feet,
+    BlanketLap,
+    BlanketShoulders,
+    Cocoon,
+    Uncover,
+    Swap,
+    Bath,
+    InviteBath,
+    FaceBath,
+    TandemBath,
+    Soap,
+    Duck,
+    AddDuck,
+    RemoveDuck,
+    Splash,
+    Scenes,
+    Play,
+    Stop,
+    Finish,
+    FastForward,
+    Phases,
+    Return,
+    ClosedWindow,
+    ClosedCurtain,
+    ClosedDrawer,
+    OpenWardrobe,
 }
 
 enum Part {
@@ -54,6 +117,13 @@ use Part::{Circle, Path};
 impl Icon {
     /// The side of the drawing's square and its parts.
     fn drawing(self) -> (f32, &'static [Part]) {
+        const CHAIR: Part = Path("M3 5v10a2 2 0 0 0 2 2h10M6 17v4M14 17v4M7 6v7h8");
+        const SOFA: Part = Path("M6 14v-2a2 2 0 0 0-4 0v4a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3v-4a2 2 0 0 0-4 0v2ZM5 19v2M19 19v2");
+        const CUP: Part = Path("M3 10h11v6a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4ZM14 12h1.5a2.5 2.5 0 0 1 0 5H14");
+        const REMOTE: Part = Part::Rect { x:3.,y:2.,w:10.,h:20.,r:3. };
+        const REMOTE_KEYS: Part = Path("M7 6h2M6.5 16v1.5M9.5 16v1.5");
+        const TUB: Part = Path("M2 12h20M3 12l1.5 5a4 4 0 0 0 4 2.5h7a4 4 0 0 0 4-2.5l1.5-5M7 20v1.5M17 20v1.5");
+        const DUCK: Part = Path("M6 12a4.5 4.5 0 1 1 7-3l-1 3c3 1 6 0 9-2 0 6-2 10-9 10H9a5 5 0 0 1-3-8ZM4 8l-2 2 3 1M7.5 8h.2M10 15c1.5 1.5 4 1.5 6 0");
         match self {
             Self::Book => (
                 24.,
@@ -206,12 +276,109 @@ impl Icon {
                 Part::Rect { x:5.5,y:2.,w:13.,h:20.,r:6.5 }, Path("M12 6v4"),
             ]),
             Self::GetUp => (24., &[Path("M5 19h14M12 15V4M7 9l5-5 5 5")]),
+            Self::Sitting => (24., &[
+                Circle(9., 4.6, 2.4), Path("M9 10v3a1 1 0 0 0 1 1h6l2 7h3M3 9l2 8h8M6 17v4M9 10l4 1h3"),
+            ]),
+            Self::Sofa => (24., &[SOFA, Path("M5 10V7a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v3M12 5v9")]),
+            Self::SharedSofa => (24., &[SOFA, Circle(8., 6., 2.8), Circle(16., 6., 2.8)]),
+            Self::DoubleBed => (24., &[
+                Path("M4 12V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v6M6 11V8h4v3M14 11V8h4v3M2 20v-6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v6M2 17h20"),
+            ]),
+            Self::LayDown => (24., &[Path("M3 8v12M3 17h18v3M3 13h7M6 10h2M16 3v10M12 9l4 4 4-4")]),
+            Self::Rise => (24., &[Circle(8., 7., 3.2), Path("M2 20v-2a6 5 0 0 1 12 0v2M18 15V4M14.5 7.5L18 4l3.5 3.5")]),
+            Self::RollIn => (24., &[CHAIR, Path("M12 8h9M17 4l4 4-4 4")]),
+            Self::RollOut => (24., &[CHAIR, Path("M21 8h-9M16 4l-4 4 4 4")]),
+            Self::DoorOpen => (24., &[Path("M4 20V4h14a2 2 0 0 1 2 2v14h-4M4 4l10-2v20L4 20M10.5 12v1")]),
+            Self::DoorClosed => (24., &[Path("M5 20V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v15M2 20h20M14 12h2")]),
+            Self::Casement => (24., &[Path("M3 4h18v16H3ZM12 4v16M3 4l6 3v10l-6 3M12 12h9")]),
+            Self::TakeMug => (24., &[CUP, Path("M18 9V2.5M15 5.5l3-3 3 3M7 7V5")]),
+            Self::SetMug => (24., &[CUP, Path("M18 2.5V9M15 6l3 3 3-3M7 7V5")]),
+            Self::SipMove => (24., &[CUP, Path("M7 7V4M11 5h10M18 2l3 3-3 3")]),
+            Self::Tea => (24., &[
+                Path("M5 18C.5 13 3 6 11 5c4-.5 7-.5 9-2 1 8-1 16-9 16-2 0-4 0-6-1ZM3 21l12-12M10 14h5"),
+            ]),
+            Self::Coffee => (24., &[
+                Path("M6 6C11 1 17 2 20 5c3 4 1 10-3 13c-4 3-10 5-13 1C1 15 2 10 6 6ZM19 4c-9 0-5 15-14 16"),
+            ]),
+            Self::Clock => (24., &[Circle(12., 12., 9.), Path("M12 6v6l4 2")]),
+            Self::TakeRemote => (24., &[REMOTE, REMOTE_KEYS, Circle(8., 11., 2.), Path("M19 17V6M16 9l3-3 3 3")]),
+            Self::SetRemote => (24., &[REMOTE, REMOTE_KEYS, Circle(8., 11., 2.), Path("M19 6v11M16 14l3 3 3-3")]),
+            Self::Table => (24., &[Path("M2 13h20v3H2ZM5 16v5M19 16v5M12 2v8M8 6l4 4 4-4")]),
+            Self::Shelf => (24., &[Path("M2 17h20M6 17v3M18 17v3M4 14V4h4v10M11 14V6M17 14l-3-9 4-1 3 9")]),
+            Self::UnfoldBoard => (24., &[Path("M2 11l10-3 10 3v10l-10-3-10 3ZM12 8v10M3 5h6M6 2 3 5l3 3M15 5h6M18 2l3 3-3 3")]),
+            Self::FoldBoard => (24., &[Path("M3 12l9-4 9 4v9l-9-4-9 4ZM12 8v9M2 5h6M5 2l3 3-3 3M22 5h-6M19 2l-3 3 3 3")]),
+            Self::Chess => (24., &[Path("M5 3h3v3h3V3h2v3h3V3h3v6l-3 3 1 6H7l1-6-3-3ZM8 12h8M6 18l-2 3h16l-2-3")]),
+            Self::NewChess => (24., &[
+                Circle(9., 6., 3.5), Path("M5 11h8M7 11c0 3-1 5-3 7l-1 3h12l-1-3c-2-2-3-4-3-7M18 4v7M14.5 7.5h7"),
+            ]),
+            Self::Cigarette => (24., &[Path("M2 15h20v4H2ZM7 15v4M19 15v4M19 11c0-4-6-3-6-8M22 9c0-3-4-3-4-6")]),
+            Self::Flame => (24., &[
+                Path("M10 2c1 6-6 7-6 12a8 8 0 0 0 16 0c0-3-2-6-4-7 0 3-1 4-2 4 0-4-2-7-4-9ZM12 21c-4-1-3-4 0-7 2 2 4 5 0 7Z"),
+            ]),
+            Self::Inhale => (24., &[
+                Path("M3 19c4-5 8-4 10-3h7M3 19c4 3 8 3 11 1M6 12c-2-4 3-5 2-9M12 12c-2-4 3-5 2-9M18 12c-2-3 2-4 2-7"),
+            ]),
+            Self::Ashtray => (24., &[Path("M2 15h20l-2 5H4ZM4 15v-3h5M12 11l7-8 3 3-7 8ZM16 7l3 3")]),
+            Self::Inspect => (24., &[Circle(10., 10., 7.), Path("M15 15l6 6")]),
+            Self::Tv => (24., &[Part::Rect { x:2.,y:4.,w:20.,h:14.,r:2. }, Path("M10 8l5 3-5 3ZM7 21h10")]),
+            Self::Cradle => (24., &[
+                Circle(12., 5., 2.8), Circle(4.5, 11., 2.3), Path("M9 10h6M3 16c3 2 7 3 10 2l6-3 2-5M8 13l5 2 4-4M7 18v3M17 16v5"),
+            ]),
+            Self::CarryShoulder => (24., &[
+                Circle(9., 5., 2.7), Circle(19., 11.5, 2.5), Path("M3 14V9l3 2 6-2a5 5 0 0 1 4 5v7M8 21v-6l3 1 3-3M4 17v4"),
+            ]),
+            Self::Hug => (24., &[
+                Circle(7.5, 6.5, 3.2), Circle(16.5, 6.5, 3.2), Path("M2 19v-4a4 4 0 0 1 6-3.5l8 4M22 19v-4a4 4 0 0 0-6-3.5L12 14M6 16l7 4a3 3 0 0 0 4-2"),
+            ]),
+            Self::BackHug => (24., &[
+                Circle(9., 5., 2.8), Circle(15., 10., 3.2), Path("M3 20v-6a4 4 0 0 1 6-3.6M6 14l5 4h6M19 14a5 5 0 0 1 2 4v3M9 17v4"),
+            ]),
+            Self::Crouch => (24., &[Circle(14., 5., 2.7), Path("M10 9l-5 7 9-2-4 7h6M10 9l4 2h6M3 21h3")]),
+            Self::Lean => (24., &[
+                Circle(7., 7., 3.5), Circle(15., 9., 3.2), Path("M2 20v-2a5 5 0 0 1 5-5h1c3 0 5 2 5 6v1M14 15c5-1 8 1 8 5"),
+            ]),
+            Self::Feet => (24., &[Circle(18., 11., 2.8), Path("M2 7v11h20M4 11l4 3 3-3 3 3M5 18v3M19 18v3")]),
+            Self::BlanketLap => (24., &[
+                Circle(12., 5., 2.8), Path("M6 13v-1a3 3 0 0 1 3-2h6a3 3 0 0 1 3 2v1M3 21l2-7h14l2 7ZM9 18v3M15 18v3"),
+            ]),
+            Self::BlanketShoulders => (24., &[Circle(12., 5.5, 3.3), Path("M3 21l2-10 7 3 7-3 2 10ZM12 14l-2 7M15 17l1 4")]),
+            Self::Cocoon => (24., &[Path("M2 20l5-13a5.5 5.5 0 0 1 10 0l5 13ZM9 16l5 4M15 16l-3 2"), Circle(12., 10., 3.)]),
+            Self::Uncover => (24., &[Path("M3 7h9v6h6v8H3ZM12 7l6 6M18 10V2M14.5 5.5L18 2l3.5 3.5")]),
+            Self::Swap => (24., &[Path("M3 10a9 9 0 0 1 15-4l3 3M21 3v6h-6M21 14a9 9 0 0 1-15 4l-3-3M3 21v-6h6")]),
+            Self::Bath => (24., &[TUB, Circle(7., 8., 2.), Circle(12., 4., 1.4), Circle(16., 9., 2.5)]),
+            Self::InviteBath => (24., &[TUB, Circle(8., 5., 2.6), Path("M3 12a5 3 0 0 1 10 0M18 3v6M15 6h6")]),
+            Self::FaceBath => (24., &[TUB, Circle(5.5, 5., 2.6), Circle(18.5, 5., 2.6), Path("M5 9l4 3M19 9l-4 3")]),
+            Self::TandemBath => (24., &[TUB, Circle(5., 4.5, 2.5), Circle(12., 7.5, 2.5), Path("M5 9l3 3M15 12l4-3")]),
+            Self::Soap => (24., &[
+                Part::Rect { x:3.,y:10.,w:18.,h:10.,r:5. }, Path("M8 15h8"), Circle(8., 6., 1.6), Circle(15., 4.5, 2.5),
+            ]),
+            Self::Duck => (24., &[DUCK]),
+            Self::AddDuck => (24., &[DUCK, Path("M19 2v6M16 5h6")]),
+            Self::RemoveDuck => (24., &[DUCK, Path("M16 5h6")]),
+            Self::Splash => (24., &[
+                Path("M2 19c3-4 7 3 10 0 3-3 7 4 10 0M5 15l-3-3M19 15l3-3M12 2c-2 3-4 6-4 8a4 4 0 0 0 8 0c0-2-2-5-4-8Z"),
+            ]),
+            Self::Scenes => (24., &[
+                Path("M3 10h18v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10l-1-4 18-4 1 4ZM7 5l4 3M13 4l4 3M10 14l4 2-4 2Z"),
+            ]),
+            Self::Play => (24., &[Path("M6 3l15 9-15 9Z")]),
+            Self::Stop => (24., &[Part::Rect { x:4.,y:4.,w:16.,h:16.,r:2.5 }]),
+            Self::Finish => (24., &[Path("M5 21V4c6-4 9 4 16 0v10c-7 4-10-4-16 0")]),
+            Self::FastForward => (24., &[Path("M4 5l7 7-7 7M13 5l7 7-7 7")]),
+            Self::Phases => (24., &[
+                Circle(6., 5., 2.5), Circle(18., 5., 2.5), Circle(6., 19., 2.5), Path("M6 8v8M6 15c4-5 12 0 12-7"),
+            ]),
+            Self::Return => (24., &[Path("M8 4l-6 6 6 6M3 10h11a7 7 0 0 1 7 7v2")]),
+            Self::ClosedWindow => (24., &[Path("M3 4h18v16H3ZM12 4v16M3 12h18M2 21h20")]),
+            Self::ClosedCurtain => (24., &[Path("M2 4h20M4 4v16h16V4M12 5v15M8 5 7 20M16 5l1 15")]),
+            Self::ClosedDrawer => (24., &[Part::Rect { x:3.,y:5.,w:18.,h:14.,r:2. }, Path("M9 10h6")]),
+            Self::OpenWardrobe => (24., &[Path("M2 3l7 3v15l-7-3ZM22 3l-7 3v15l7-3ZM3 3h18M9 18h6M6 12v2M18 12v2")]),
         }
     }
 
     /// The strokes of the icon in a unit square: each a run of points, closed or not.
     fn strokes(self) -> &'static [(Vec<[f32; 2]>, bool)] {
-        // Only flatten an icon when it is first drawn.
+        // Only flatten an icon when it is first drawn, including icons from action packs.
         type Strokes = Vec<(Vec<[f32; 2]>, bool)>;
         static CACHE: [OnceLock<Strokes>; 256] = [const { OnceLock::new() }; 256];
         CACHE[self as usize].get_or_init(|| {

@@ -139,6 +139,7 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct BehaviorSettings {
     pub follow_cursor: bool,
+    pub apartment_autonomy: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -189,6 +190,7 @@ pub struct Profile {
     pub ledge: LedgeSettings,
     #[serde(default)]
     pub behavior: BehaviorSettings,
+    pub wallpapers: [u8;4],
     pub global_ptt: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alt_chat: Option<bool>,
@@ -506,6 +508,7 @@ impl Default for Profile {
             frame: FrameSettings::default(),
             ledge: LedgeSettings::default(),
             behavior: BehaviorSettings::default(),
+            wallpapers: [0;4],
             global_ptt: false,
             alt_chat: None,
             speech: Settings::default(),

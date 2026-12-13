@@ -514,7 +514,7 @@ fn weld_positions(points: &[Vec3], active: &[bool], tol: f32) -> (Vec<u32>, usiz
 
 /// Exact closest point `q` and barycentric coordinates `[b0, b1, b2]` on triangle `(a, b, c)`
 /// via Voronoi feature regions (Ericson, *Real-Time Collision Detection*, §5.1.5).
-fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 3]) {
+pub(in crate::ui) fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 3]) {
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;

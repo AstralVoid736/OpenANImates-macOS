@@ -11,7 +11,7 @@ default-run = "openanimates"
 default = ["chat"]
 chat = ["dep:reqwest", "dep:tokio", "dep:serde", "dep:serde_json","dep:tempfile","dep:getrandom","dep:dirs","dep:sha2","dep:cap-std","dep:cap-fs-ext","dep:libc","dep:gltf","dep:base64"]
 ui = ["dep:eframe", "dep:glam", "dep:gltf", "dep:base64", "dep:image", "dep:dirs","chat"]
-desktop = ["ui", "eframe/x11", "eframe/wayland", "dep:cpal", "dep:symphonia", "dep:tempfile", "tokio/signal","duplex", "dep:raw-window-handle", "dep:x11rb", "dep:x11-dl", "dep:wayland-client", "dep:wayland-protocols-wlr", "dep:winit", "dep:windows-sys", "dep:objc2-app-kit", "packages"]
+desktop = ["ui", "eframe/x11", "eframe/wayland", "dep:cpal", "dep:symphonia", "dep:tempfile", "tokio/signal","duplex", "dep:raw-window-handle", "dep:x11rb", "dep:x11-dl", "dep:wayland-client", "dep:wayland-protocols-wlr", "dep:winit", "dep:windows-sys", "dep:objc2-app-kit", "packages", "dep:cozy-chess", "dep:libloading"]
 duplex = ["chat","dep:sonora","dep:earshot"]
 packages = ["dep:unity-rs-core","dep:zip","dep:serde_json"]
 room-dev = ["desktop"]
@@ -66,6 +66,8 @@ tokio = { version = "1", optional = true, features = ["rt", "io-util", "net", "t
 serde = { version = "1", optional = true, features = ["derive", "rc"] }
 serde_json = { version = "1", optional = true }
 cpal = { version = "0.16", optional = true }
+cozy-chess = { version = "0.3.4", optional = true }
+libloading = { version = "0.8.9", optional = true }
 symphonia = { version = "=0.6.1", optional = true, default-features = false, features = ["aac", "isomp4", "mp3", "flac", "pcm", "wav", "ogg", "vorbis"] }
 tempfile = { version = "3", optional = true }
 dirs = { version="6", optional=true }

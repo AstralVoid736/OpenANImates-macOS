@@ -233,6 +233,8 @@ mod rpc;
 pub mod account;
 #[cfg(not(target_os = "android"))]
 pub mod avatar;
+#[cfg(not(target_os = "android"))]
+pub(crate) mod apartment;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub(crate) mod screen;
 #[cfg(all(feature = "desktop", target_os = "linux"))]

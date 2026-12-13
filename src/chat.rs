@@ -55,6 +55,8 @@ pub struct Chat {
     dsh_workers: Vec<std::thread::JoinHandle<()>>,
     #[cfg(not(target_os = "android"))]
     dsh_daemon: Option<crate::dsh::Daemon>,
+    #[cfg(not(target_os = "android"))]
+    apartment_open: bool,
     last_complaint: Option<(u64, u64)>,
     wardrobe_topic: Option<(u64, u64)>,
     #[cfg(all(feature = "desktop", target_os = "linux"))]
@@ -66,6 +68,8 @@ struct Pending {
     screen: Option<Arc<AtomicBool>>,
     #[cfg(not(target_os="android"))]
     avatar: Option<crate::dsh::avatar::Owner>,
+    #[cfg(not(target_os="android"))]
+    apartment: Option<crate::dsh::apartment::Owner>,
     private: bool,
     depends_on_outfit: bool,
     optional: bool,
@@ -98,6 +102,8 @@ impl Default for Chat {
             dsh_workers: Vec::new(),
             #[cfg(not(target_os = "android"))]
             dsh_daemon: None,
+            #[cfg(not(target_os = "android"))]
+            apartment_open:false,
             last_complaint: None,
             wardrobe_topic: None,
             #[cfg(all(feature = "desktop", target_os = "linux"))]
@@ -200,7 +206,21 @@ impl Chat {
             model.trim().to_owned(),
             has_memory,
             has_avatar,
+            self.apartment_open && has_avatar,
         );
+    }
+
+    #[cfg(all(feature="desktop",not(target_os="android")))]
+    pub(crate) fn set_apartment(&mut self,open:bool) {
+        self.apartment_open=open;
+        if !open {
+            if let Some(pending)=self.pending.as_mut() { pending.apartment=None; }
+        }
+    }
+
+    #[cfg(all(feature="desktop",not(target_os="android")))]
+    pub(crate) fn next_apartment_call(&self)->Option<crate::dsh::apartment::Call> {
+        self.pending.as_ref()?.apartment.as_ref()?.try_recv().ok()
     }
 
     #[cfg(not(target_os="android"))]
@@ -413,6 +433,9 @@ impl Chat {
         #[cfg(not(target_os="android"))]
         let (body_client,body_queue)=body.filter(|_| user_turn && adapter=="dsh" && self.dsh.stock() && memory.is_none())
             .map(crate::dsh::avatar::connect).unzip();
+        #[cfg(not(target_os="android"))]
+        let (room_client,room_queue)=(self.apartment_open && body_client.is_some())
+            .then(crate::dsh::apartment::connect).unzip();
         #[cfg(target_os="android")]
         let _=body;
         let transport = if let Some(op) = memory {
@@ -440,6 +463,7 @@ impl Chat {
                             channel: self.channel,
                             phrase: question.to_owned(),
                             avatar: body_client,
+                            apartment: room_client,
                             #[cfg(all(feature = "desktop", target_os = "linux"))]
                             desktop: (self.desktop_screen && self.dsh.stock() && user_turn && !optional)
                                 .then(|| crate::dsh::desktop::Request::parse(question, &self.dsh.agent_channels))
@@ -547,6 +571,8 @@ impl Chat {
             screen,
             #[cfg(not(target_os="android"))]
             avatar:body_queue,
+            #[cfg(not(target_os="android"))]
+            apartment:room_queue,
             private,
             depends_on_outfit: false,
             optional,

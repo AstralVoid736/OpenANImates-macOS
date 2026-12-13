@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 const ENV: &str = "OPENANIMATES_MEMORY_BRIDGE";
 const AVATAR_ENV: &str = "OPENANIMATES_AVATAR_BRIDGE";
+const APARTMENT_ENV: &str = "OPENANIMATES_APARTMENT_BRIDGE";
 const MAX: usize = 1024 * 1024;
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 static CLI_ENTRY: AtomicBool = AtomicBool::new(false);
@@ -25,6 +26,7 @@ pub(crate) struct Input {
     pub channel: Channel,
     pub phrase: String,
     pub avatar: Option<crate::dsh::avatar::Client>,
+    pub apartment: Option<crate::dsh::apartment::Client>,
     #[cfg(all(feature = "desktop", target_os = "linux"))]
     pub desktop: Option<crate::dsh::desktop::Request>,
     #[cfg(all(feature = "desktop", target_os = "linux"))]
@@ -38,6 +40,7 @@ struct Turn {
     listed: AtomicBool,
     calls: AtomicUsize,
     avatar_calls: AtomicUsize,
+    apartment_calls: AtomicUsize,
     #[cfg(all(feature = "desktop", target_os = "linux"))]
     desktop_used: AtomicBool,
 }
@@ -46,6 +49,14 @@ impl Turn {
         self.active.load(Ordering::Acquire) && Instant::now() < self.deadline
     }
     fn handle(&self, req: &Value) -> Result<Value, String> {
+        if req["apartment"] == true {
+            let client=self.input.apartment.as_ref().ok_or("Apartment is not active in this turn")?;
+            if !self.live() { return Err("Apartment turn expired".into()); }
+            if self.apartment_calls.fetch_add(1,Ordering::Relaxed)>=12 {
+                return Err("Apartment operation limit reached".into());
+            }
+            return client.call(req["name"].as_str().unwrap_or(""),&req["arguments"],self.active.clone());
+        }
         if req["avatar"] == true {
             let host=self.input.avatar.as_ref().ok_or("Аватар недоступен этому ходу")?;
             if Instant::now()>=self.deadline{return Err("Ход аватара истёк".into());}
@@ -156,6 +167,7 @@ pub(crate) struct Bridge {
     slot: Arc<Mutex<Option<Arc<Turn>>>>,
     memory_enabled: bool,
     avatar_enabled: bool,
+    apartment_enabled: bool,
     memory_listed: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
     pub cli: PathBuf,
@@ -231,7 +243,7 @@ impl Bridge {
         let launcher_enabled = input.launcher_enabled;
         #[cfg(not(all(feature = "desktop", target_os = "linux")))]
         let launcher_enabled = false;
-        let bridge = Self::persistent(scope, memory_enabled, avatar_enabled, launcher_enabled)?;
+        let bridge = Self::persistent(scope, memory_enabled, avatar_enabled, input.apartment.is_some(), launcher_enabled)?;
         bridge.begin_turn(input, session)?;
         Ok(bridge)
     }
@@ -242,6 +254,7 @@ impl Bridge {
         scope: &Path,
         memory_enabled: bool,
         avatar_enabled: bool,
+        apartment_enabled: bool,
         launcher_enabled: bool,
     ) -> Result<Self, String> {
         let cli = cli()?;
@@ -299,7 +312,9 @@ impl Bridge {
                 };
                 let res = if req["token"].as_str() == Some(&token) {
                     if req["discover"] == true {
-                        if req["avatar"] == true {
+                        if req["apartment"] == true {
+                            if apartment_enabled { Ok(Value::Null) } else { Err("Apartment unavailable".into()) }
+                        } else if req["avatar"] == true {
                             let current = slot_task.lock().unwrap().clone();
                             #[cfg(all(feature = "desktop", target_os = "linux"))]
                             {
@@ -358,6 +373,7 @@ impl Bridge {
             slot,
             memory_enabled,
             avatar_enabled,
+            apartment_enabled,
             memory_listed,
             task,
             cli,
@@ -382,6 +398,7 @@ impl Bridge {
             listed: AtomicBool::new(self.memory_listed.load(Ordering::Acquire)),
             calls: 0.into(),
             avatar_calls: 0.into(),
+            apartment_calls: 0.into(),
             #[cfg(all(feature = "desktop", target_os = "linux"))]
             desktop_used: false.into(),
         });
@@ -414,6 +431,7 @@ impl Bridge {
     pub fn has_avatar(&self) -> bool {
         self.avatar_enabled
     }
+    pub fn has_apartment(&self) -> bool { self.apartment_enabled }
     pub fn avatar_error(&self) -> Option<(bool, String)> {
         let guard = self.slot.lock().unwrap();
         let host = guard.as_ref()?.input.avatar.as_ref()?;
@@ -426,6 +444,9 @@ impl Bridge {
             return String::new();
         };
         let mut text = format!("Host turn id: {}.", turn.origin.turn);
+        if self.has_apartment() {
+            text.push_str(" You are in a shared apartment. Use apartment_state for current room objects and permitted companion actions. For an in-game request, choose a listed target and action, then call apartment_act with a stable request_id. Only claim completion when confirmed. A game computer or monitor does not grant system access.");
+        }
         if self.has_memory() {
             let has_agent = turn.input.settings.allows_scope(turn.input.channel, super::Scope::Agent);
             let has_comp = turn.input.settings.allows_scope(turn.input.channel, super::Scope::Companion);
@@ -457,7 +478,9 @@ impl Bridge {
         let descriptor =
             serde_json::to_string(&self.descriptor).map_err(|_| "Некорректный путь к MCP")?;
         let mut text=format!("{base}\n- insert:\n");
-        for (enabled,id,server,env) in [(self.has_memory(),"ani-memory","memory",ENV),(self.has_avatar(),"avatar-state","avatar",AVATAR_ENV)]{
+        for (enabled,id,server,env) in [(self.has_memory(),"ani-memory","memory",ENV),
+            (self.has_avatar(),"avatar-state","avatar",AVATAR_ENV),
+            (self.has_apartment(),"ani-apartment","apartment",APARTMENT_ENV)]{
             if enabled{text.push_str(&format!("    - id: {id}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: {server}\n        transport: stdio\n        command: {cmd}\n        args: [{server}-mcp]\n        env:\n          {env}: {descriptor}\n        reconnect: {{enabled: false}}\n"));}
         }
         let mut file = tempfile::NamedTempFile::new_in(self.dir.path())
@@ -477,8 +500,12 @@ impl Drop for Bridge {
     }
 }
 
-fn exchange(mut msg: Value,avatar:bool) -> Result<Value, String> {
-    let path = std::env::var_os(if avatar{AVATAR_ENV}else{ENV}).ok_or("Хост не предоставил контекст MCP")?;
+#[derive(Clone,Copy,PartialEq)]
+enum Server { Memory, Avatar, Apartment }
+
+fn exchange(mut msg: Value,server:Server) -> Result<Value, String> {
+    let env=match server { Server::Memory=>ENV, Server::Avatar=>AVATAR_ENV, Server::Apartment=>APARTMENT_ENV };
+    let path = std::env::var_os(env).ok_or("Хост не предоставил контекст MCP")?;
     let mut data = vec![];
     fs::File::open(path)
         .and_then(|f| f.take(4097).read_to_end(&mut data))
@@ -492,7 +519,7 @@ fn exchange(mut msg: Value,avatar:bool) -> Result<Value, String> {
     let mut pipe =
         std::os::unix::net::UnixStream::connect(&c.endpoint).map_err(|_| "Ход памяти завершён")?;
     #[cfg(unix)]
-    pipe.set_read_timeout(Some(Duration::from_secs(if avatar{88}else{10})))
+    pipe.set_read_timeout(Some(Duration::from_secs(if server==Server::Avatar {88}else{10})))
         .map_err(|_| "Ошибка канала памяти")?;
     #[cfg(windows)]
     let mut pipe = fs::OpenOptions::new()
@@ -501,7 +528,8 @@ fn exchange(mut msg: Value,avatar:bool) -> Result<Value, String> {
         .open(&c.endpoint)
         .map_err(|_| "Ход памяти завершён")?;
     msg["token"] = c.token.into();
-    msg["avatar"] = avatar.into();
+    msg["avatar"] = (server==Server::Avatar).into();
+    msg["apartment"] = (server==Server::Apartment).into();
     writeln!(pipe, "{msg}").map_err(|_| "Хост памяти недоступен")?;
     let mut bytes = vec![];
     BufReader::new(pipe)
@@ -569,12 +597,19 @@ fn schemas() -> Value {
     json!({"tools":tools})
 }
 pub fn stdio() -> Result<(), String> {
-    run_stdio(false)
+    run_stdio(Server::Memory)
 }
 pub fn avatar_stdio() -> Result<(),String>{
-    run_stdio(true)
+    run_stdio(Server::Avatar)
 }
-fn run_stdio(avatar:bool) -> Result<(), String> {
+pub fn apartment_stdio() -> Result<(),String>{
+    run_stdio(Server::Apartment)
+}
+fn run_stdio(server:Server) -> Result<(), String> {
+    let name=match server {
+        Server::Memory=>"openanimates-memory", Server::Avatar=>"openanimates-avatar",
+        Server::Apartment=>"openanimates-apartment",
+    };
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     let mut ready = false;
@@ -603,13 +638,15 @@ fn run_stdio(avatar:bool) -> Result<(), String> {
                     .filter(|s| VERSIONS.contains(s))
                     .unwrap_or(VERSIONS[0]);
                 Ok(
-                    json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":if avatar{"openanimates-avatar"}else{"openanimates-memory"},"version":env!("CARGO_PKG_VERSION")}}),
+                    json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":name,"version":env!("CARGO_PKG_VERSION")}}),
                 )
             }
             Some("ping") => Ok(json!({})),
-            Some("tools/list") if ready => exchange(json!({"discover":true}),avatar)
+            Some("tools/list") if ready => exchange(json!({"discover":true}),server)
                 .map(|extra| {
-                    if avatar {
+                    if server==Server::Apartment {
+                        crate::dsh::apartment::schemas()
+                    } else if server==Server::Avatar {
                         let mut schema = crate::dsh::avatar::schemas();
                         if let Some(arr) = extra.as_array() {
                             schema["tools"].as_array_mut().unwrap().extend(arr.iter().cloned());
@@ -628,7 +665,7 @@ fn run_stdio(avatar:bool) -> Result<(), String> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let result = exchange(json!({"name":params["name"],"arguments":args}),avatar);
+                let result = exchange(json!({"name":params["name"],"arguments":args}),server);
                 let (error, text) = match result {
                     Ok(v) => (false, v.to_string()),
                     Err(e) => (true, e),

@@ -14,6 +14,7 @@ const ATLASES: [&str;3] = ["assets/studio.png","assets/finishes.png","assets/edi
 #[derive(Clone, PartialEq)]
 struct Snapshot {
     model: Stamp,
+    furniture: Option<Stamp>,
     atlases: [Stamp;3],
     shaders: [Stamp; 2],
     settings: Stamp,
@@ -39,6 +40,7 @@ impl Snapshot {
         let [studio,finishes,editions]=ATLASES.map(|file| stamp(Path::new(file)));
         Ok(Self {
             model: stamp(Path::new(MODEL))?, atlases: [studio?,finishes?,editions?],
+            furniture:root.join("furniture.json").exists().then(||stamp(Path::new("furniture.json"))).transpose()?,
             shaders: [stamp(Path::new("room.vert"))?, stamp(Path::new("room.frag"))?],
             settings: stamp(Path::new("room.json"))?, actions,
         })
@@ -62,8 +64,9 @@ impl Snapshot {
             let shader = |file: &str| fs::read_to_string(root.join(file)).map_err(|e| format!("{file}: {e}"));
             batch.assets.shaders = Some((shader("room.vert")?, shader("room.frag")?));
         }
-        if old.is_none_or(|o| o.model != self.model) {
-            batch.assets.scene = Some(interior::Scene::load(&read(Path::new(MODEL))?)
+        if old.is_none_or(|o| o.model != self.model || o.furniture!=self.furniture) {
+            let furniture=if self.furniture.is_some() {read(Path::new("furniture.json"))?} else {b"{}".to_vec()};
+            batch.assets.scene = Some(interior::Scene::load(&read(Path::new(MODEL))?,&furniture)
                 .map_err(|e| format!("{MODEL}: {e}"))?);
         }
         for (i,path) in ATLASES.into_iter().enumerate() {

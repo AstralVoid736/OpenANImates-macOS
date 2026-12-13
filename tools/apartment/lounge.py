@@ -37,18 +37,23 @@ for index, (x0,z0,yaw,shell) in enumerate((
     turn=R("Y",yaw)
     def bean(u,v):
         w,front,back,low,mid,high=section(v)
-        a=tau*u
+        # Put the UV split at the only join in the cover, behind the seat.
+        a=tau*(u+.25)
         c,s=cos(a),sin(a)
-        # Loose folds on the shoulders ease into a slightly sunken crown.
+        # Broad slack across the cover, with short tucks where the filling
+        # bunches at the floor and either side of the seat.
         phase=index*2.7
-        folds=(.48*sin(7*a-3*v+phase)+.28*sin(13*a+5*v)+.19*sin(21*a-7*v+phase))
-        gather=(.013+.023*exp(-((v-.73)/.15)**2)+.014*exp(-((v-.10)/.06)**2))
-        seam=(.5+.5*cos(8*a))**36
-        pinch=(folds*gather-.006*seam)*min(1,w*9)*min(1,v*17)
+        slack=.005*sin(2*a+4*v+phase)+.003*sin(3*a-8*v-phase)
+        hem=.006*sin(6*a+11*v+phase)*exp(-((v-.095)/.056)**2)
+        tucks=0.
+        for side,level in ((-.62,.43), (pi+.53,.47)):
+            dv=v-level-.015*index
+            tucks+=.009*exp(42*(cos(a-side-3.8*dv)-1)-(dv/.089)**2)
+        pinch=(slack+hem-tucks)*min(1,w*9)*min(1,v*17)
         x=(w+pinch)*c+.045*sin(v*4+phase)*v*v
         z=(front+back)*.5+((back-front)*.5+pinch*.76)*s
         y=mid+.5*(high-low)*s+(.5*(high+low)-mid)*s*s
-        y+=.53*pinch*sin(pi*v)+.006*sin(12*a+18*v)*exp(-((v-.43)/.105)**2)
+        y+=.53*pinch*sin(pi*v)-.38*tucks
         return origin+turn@V((x,max(.002,y),z))
     grid(128,68,bean,shell,True)
     base=[bean(i/128,0) for i in range(128)]
@@ -56,14 +61,12 @@ for index, (x0,z0,yaw,shell) in enumerate((
     # Close the crown in the same fabric.
     cap=[bean(i/128,1) for i in range(128)]
     geometry(cap,[tuple(reversed(range(128)))],shell)
-    # Seam cords sit down in the existing pinches and follow seat deformation.
+    # One fine rear seam, widening just enough to cover the short zipper.
     seam_color=("wool.4f787c","wool.bb695b")[index]
-    for j in range(8):
-        tube([bean(j/8,k/68) for k in range(3,60,2)],.0026,seam_color,5)
-    # A short covered zip at the rear of the sack.
-    welt=[bean(.25,j/68) for j in range(8,21)]
-    tube(welt,.0065,seam_color,8)
-    box(welt[1]+turn@V((0,0,.005)),(.012,.036,.006),gold,.002,turn)
+    rows=range(1,67)
+    tube([bean(0,j/68) for j in rows],
+         [.0019 if 8<=j<=20 else .0009 for j in rows],seam_color,6)
+    box(bean(0,9/68)+turn@V((0,0,.0015)),(.009,.024,.004),gold,.0015,turn)
 
 # Rounded walnut coffee table with a book rack, through-tenons and turned ferrules.
 part("LowTable")
@@ -120,8 +123,8 @@ for z in (-1.939,-.271):
         box((2.737,1.854+.061*i,z),(.211,.059,.11),[blue,rose,petrol][i],.006)
         box((2.629,1.854+.061*i,z),(.006,.025,.082),ivory,.002)
 
-# Three original illustrated lids. Local -X is the cover, also the face on the table.
-for i, (face,trim) in enumerate(((petrol,"solid.95dec9"),(rose,"solid.ffd172"),(ink,"solid.f5d996"))):
+# The two card boxes. The chess case has a working brass hinge in chess.py.
+for i, (face,trim) in enumerate(((petrol,"solid.95dec9"),(rose,"solid.ffd172"))):
     part(f"Game{i}")
     box((.021,0,0),(.032,.309,.271),trim,.004)
     box((-.01,0,0),(.054,.314,.276),face,.005)
@@ -131,7 +134,7 @@ for i, (face,trim) in enumerate(((petrol,"solid.95dec9"),(rose,"solid.ffd172"),(
         box((-.012,.1573,s*.082),(.028,.001,.03),trim)
     illustration([(-.0376,.137,-.119),(-.0376,.137,.119),
                   (-.0376,-.137,.119),(-.0376,-.137,-.119)],i,.95)
-    title=("T I D E","O R I G A M I","C H E S S")[i]
+    title=("T I D E","O R I G A M I")[i]
     for s in (-1,1):
         legend(title,(-.011,0,.1384*s),(0,1,0),(-s,0,0),.18,.016,trim)
         for t in (-1,1):

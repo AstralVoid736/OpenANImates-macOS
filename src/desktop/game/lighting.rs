@@ -1,5 +1,5 @@
 //! Physical lights. Picking, meshes and lighting use the same moving joints.
-use super::{Action, HandSide, Mat4, Object, Quat, Room, Vec3, russian, smooth, vec3};
+use super::{Action, HandSide, Mat4, Object, Quat, Room, Vec3, placement::Surface, russian, smooth, vec3};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Stroke, Vec2, vec2};
 
 pub(super) const ELBOW: Vec3 = vec3(-0.12,1.099,-0.145);
@@ -36,8 +36,6 @@ impl TaskLamp {
     }
 }
 
-const CABINET:Vec3=vec3(-2.569,1.331,2.104);
-const DESK:Vec3=vec3(0.984,0.7925,-2.16);
 const COLORS:[[u8;3];8]=[
     [255,104,105],[255,172,98],[255,222,158],[107,216,151],
     [94,229,230],[97,133,255],[181,123,255],[255,124,175],
@@ -76,7 +74,7 @@ impl Button {
 
 pub(super) struct Remote {
     pub held:bool,
-    pub desk:bool,
+    pub place:Surface,
     pub hand:HandSide,
     on:bool,
     color:usize,
@@ -91,13 +89,17 @@ pub(super) struct Remote {
 
 impl Default for Remote {
     fn default()->Self {
-        Self { held:false,desk:false,hand:HandSide::Right,on:false,color:6,level:4,
+        Self { held:false,place:Surface::Cabinet,hand:HandSide::Right,on:false,color:6,level:4,
             light:Vec3::ZERO,press:[0.;2],timer:0.,focus:0.,cursor:Button::Power.center(),last_wheel:None }
     }
 }
 
 impl Remote {
-    pub fn home(&self)->Vec3 { if self.desk { DESK } else { CABINET } }
+    pub fn home(&self)->Vec3 { self.place.remote() }
+
+    pub fn strip_state(&self)->serde_json::Value {
+        serde_json::json!({"on":self.on,"rgb":COLORS[self.color],"brightness_percent":self.level*20})
+    }
 
     pub fn buttons(&self)->[f32;4] {
         let depth=smooth(((0.18-self.timer)/0.052).clamp(0.,1.))*smooth((self.timer/0.115).min(1.));
@@ -240,47 +242,20 @@ impl Room {
         self.sound("RemoteButton",self.remote_pose().w_axis.truncate());
     }
 
-    pub(super) fn remote_slot(&self,object:Object)->Option<Vec3> {
-        if !self.remote.held { return None; }
-        let at=match object {
-            Object::BedCabinet=>CABINET,
-            Object::Desk=>DESK,
-            _=>return None,
-        };
-        (self.eye.distance(at)<=self.settings.reach_m).then_some(at)
-    }
-
-    pub(super) fn remote_landing(&self)->[f32;4] {
-        if !self.remote.held || self.remote.inspecting() || self.motion.is_some() || self.speaker.visible || self.airtime>0. {
-            return [0.;4];
-        }
-        let aimed=self.aim(true).0.and_then(|obj|self.remote_slot(obj));
-        // A custom interaction range can put both surfaces within reach.
-        // Preview the one in view until the ray hits a specific surface.
-        let at=aimed.or_else(|| {
-            let forward=self.rotation()*-Vec3::Z;
-            let score=|p:Vec3| (p-self.eye).normalize_or_zero().dot(forward);
-            [Object::BedCabinet,Object::Desk].into_iter().filter_map(|obj|self.remote_slot(obj))
-                .max_by(|a,b|score(*a).total_cmp(&score(*b)))
-        });
-        let Some(at)=at else { return [0.;4]; };
-        (at-Vec3::Y*0.0125).extend(if aimed.is_some() {1.} else {0.47}).to_array()
-    }
-
     pub(super) fn remote_pose(&self)->Mat4 {
         let remote=&self.remote;
-        let mut desk=remote.desk;
+        let mut place=remote.place;
         let mut lift=if remote.held {1.} else {0.};
         if let Some(m)=&self.motion {
             if matches!(m.action,Action::TakeRemote|Action::SetRemote) {
                 let taking=m.action==Action::TakeRemote;
-                if !taking { desk=m.object==Object::Desk; }
+                if !taking { place=Surface::from_object(m.object).unwrap_or(place); }
                 let t=if taking {m.time} else {m.duration-m.time};
                 lift=smooth(((t-0.225)/(m.duration-0.45)).clamp(0.,1.));
             }
         }
-        let from=if desk { DESK } else { CABINET };
-        let start=if desk { Quat::IDENTITY } else { Quat::from_rotation_y(std::f32::consts::FRAC_PI_2) };
+        let from=place.remote();
+        let start=if place==Surface::Cabinet { Quat::from_rotation_y(std::f32::consts::FRAC_PI_2) } else { Quat::IDENTITY };
         if lift<=0. { return Mat4::from_rotation_translation(start,from); }
         let camera=self.rotation();
         let side=remote.hand.sign();
@@ -288,17 +263,7 @@ impl Room {
         let mut to=self.eye+camera*vec3(0.157*side,-0.133-0.005*click,-0.40);
         // Tuck the grip above a nearby surface. Below the cabinet top the
         // wrist instead stays on the aisle side, even when crouching.
-        for (object,centre,half) in self.volumes() {
-            if !matches!(object,Object::BedCabinet|Object::Desk) { continue; }
-            let edge=(to-centre).abs()-half;
-            let near=smooth(((0.16-edge.x.max(edge.z))/0.09).clamp(0.,1.));
-            let height=centre.y+half.y+0.094;
-            let above=smooth(((self.eye.y-height+0.074)/0.12).clamp(0.,1.));
-            to.y+=(height-to.y).max(0.)*near*above;
-            if object==Object::BedCabinet {
-                to.x+=(centre.x+half.x+0.097-to.x).max(0.)*near*(1.-above);
-            }
-        }
+        to=self.clear_grip(to);
         let mut end=camera*Quat::from_rotation_x(0.83-0.069*click)*Quat::from_rotation_y(-0.15*side)
             *Quat::from_rotation_z(0.087*side);
         if remote.inspecting() {
@@ -321,7 +286,7 @@ impl Room {
         if time>=end {
             self.remote.held=taking;
             if !taking {
-                self.remote.desk=obj==Object::Desk;
+                self.remote.place=Surface::from_object(obj).unwrap_or(self.remote.place);
                 self.remote.cursor=Button::Power.center();
             }
         }

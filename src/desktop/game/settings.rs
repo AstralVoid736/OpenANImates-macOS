@@ -15,6 +15,8 @@ pub(super) struct Settings {
     pub agent_mps: f32,
     pub agent_stride_m: f32,
     pub agent_pause_seconds: f32,
+    #[serde(default)]
+    pub agent_routine: Vec<crate::dsh::apartment::Command>,
     pub wheel: Wheel,
     pub gesture: Gesture,
 }
@@ -41,6 +43,13 @@ pub(super) struct Gesture {
 impl Settings {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let s: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if s.agent_routine.len()>64 { return Err("agent_routine: at most 64 actions".into()); }
+        for command in &s.agent_routine {
+            if command.uci.is_some() || command.action==crate::dsh::apartment::Action::Play
+                || command.target.is_empty() || command.target.len()>40 {
+                return Err("agent_routine: expected an apartment object and a routine action".into());
+            }
+        }
         for (name, value, range) in [
             ("hour", s.hour.unwrap_or(0.), 0.0..=24.0),
             ("daylight", s.daylight, 0.0..=3.0),
@@ -75,7 +84,8 @@ impl Settings {
         Self {
             hour: None, daylight: 1., lamp_strength: 1., ceiling_strength: None, fov_degrees: 65.89,
             mouse_sensitivity: 0.0026, walk_mps: 1.95, sprint_mps: 3.6, reach_m: 1.85,
-            agent_mps: 0.79, agent_stride_m: 0.86, agent_pause_seconds: 3.5,
+            agent_mps: 1.14, agent_stride_m: 1.01, agent_pause_seconds: 3.5,
+            agent_routine:Vec::new(),
             wheel: Wheel { scale: 1., accent: [255,195,100], open_ms: 200, slide_ms: 180 },
             gesture: Gesture { sip_tilt_degrees: 52.71, mug_lift_m: 0.065,
                 bed_pitch_degrees: -53.86, chair_pitch_degrees: -9.17 },

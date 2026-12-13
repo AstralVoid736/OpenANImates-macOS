@@ -1,6 +1,6 @@
 //! A carry belongs to the room, never to the desktop drag controller. Keep a
 //! grounded recovery position for changing model or leaving the room mid-lift.
-use super::{Action, Mat4, Model, Object, Quat, Room, Vec3, render, russian, smooth, vec3};
+use super::{Action, Mat4, Model, Object, Quat, Room, Vec3, interior::palm_frame, render, russian, smooth, vec3};
 use super::super::rig::{CarryKind, RoomMotion};
 
 #[derive(Clone,Copy)]
@@ -49,16 +49,17 @@ impl Room {
     }
 
     pub(super) fn lift_ready(&self) -> bool {
-        self.can_lift && !self.busy_hand() && self.drink.service.is_none() && self.resident.bed==0. && self.seat.is_none() && self.airtime==0.
+        self.can_lift && self.resident.bag.is_none() && self.resident.rest.is_none() && !self.apartment.reserved(Object::Resident) && !self.busy_hand()
+            && self.drink.service.is_none() && self.resident.bed==0. && self.seat.is_none() && self.airtime==0.
             && self.motion.is_none() && self.carry.is_none() && self.eye.y>1.47
             && (self.resident.position-vec3(self.eye.x,0.,self.eye.z)).length_squared()<1.45*1.45
     }
 
-    fn clear_volume(&self, point: Vec3, radius: Vec3) -> bool {
-        point.x.abs()+radius.x<2.90 && point.z.abs()+radius.z<2.90 &&
-            self.volumes().iter().all(|(object,centre,half)| {
-                if matches!(object,Object::Resident|Object::CeilingSwitch) { return true; }
-                ((point-*centre).abs()-*half-radius).max_element()>0.
+    pub(super) fn clear_volume(&self, point: Vec3, radius: Vec3) -> bool {
+        super::home::inside(point.x,point.z) &&
+            self.volumes().all(|(object,centre,half)| {
+                if matches!(object,Object::Resident|Object::CeilingSwitch|Object::Light(_)) { return true; }
+                ((point-centre).abs()-half-radius).max_element()>0.
             })
     }
 
@@ -204,11 +205,13 @@ impl Room {
             }
         }
         self.carry=Some(c);
-        Some(RoomMotion { carry:Some((c.kind,c.lift())), bed:self.resident.bed, ..Default::default() })
+        Some(RoomMotion { carry:Some((c.kind,c.lift())), bed:self.resident.bed,
+            relax:self.resident.support(), ..Default::default() })
     }
 
     pub(super) fn avatar_rotation(&self,turn:f32)->Quat {
-        let start=Quat::from_rotation_y(self.resident.yaw+turn)*Quat::from_rotation_x(self.resident.tilt());
+        let start=Quat::from_rotation_y(turn)*self.resident.support()
+            .map_or_else(||Quat::from_rotation_y(self.resident.yaw),|s|s.rotation());
         let Some(c)=self.carry else { return start; };
         let finish=c.frame(self.yaw)*c.orientation();
         if c.lowering==Some(Action::PutToBed) && c.kind==CarryKind::Shoulder {
@@ -259,15 +262,16 @@ impl Room {
         }).map(|p|transform.transform_point3(p));
         let hands=[0,1].map(|i| {
             let side=if i==0 {1.} else {-1.};
-            let (under,roll,pitch)=match (c.kind,i) {
-                (CarryKind::Cradle,0)=>(vec3(0.014,-0.073,0.02),2.86,-0.13),
-                (CarryKind::Cradle,_)=>(vec3(-0.026,-0.097,0.038),-2.85,-0.18),
-                (CarryKind::Shoulder,_)=>(vec3(side*0.058,-0.02,0.026),side*1.72,-0.21),
+            let under=match (c.kind,i) {
+                (CarryKind::Cradle,0)=>vec3(0.014,-0.073,0.02),
+                (CarryKind::Cradle,_)=>vec3(-0.026,-0.097,0.038),
+                (CarryKind::Shoulder,_)=>vec3(side*0.058,-0.02,0.026),
             };
             let take=vec3(side*0.085,0.,0.092);
-            let pad=points[i]+frame*take.lerp(under,t);
-            let rot=frame*Quat::from_rotation_x(pitch*t)*Quat::from_rotation_z(roll*(0.59+0.41*t));
-            let target=pad-rot*vec3(0.022*side,-0.028,0.058);
+            let normal=frame*take.lerp(under,t);
+            let pad=points[i]+normal;
+            let rot=palm_frame(normal,frame*vec3(0.21*side,-0.42+0.31*t,1.));
+            let target=pad-rot*vec3(0.022*side,-0.019,0.078);
             let rest=self.eye+frame*vec3(0.222*side,-0.445,-0.226);
             let at=target+(rest-target).clamp_length_max(0.212)*(1.-grip);
             Mat4::from_scale_rotation_translation(vec3(side,1.,1.),rot,at)

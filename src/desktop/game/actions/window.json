@@ -2,11 +2,11 @@
   "target": "window",
   "actions": [
     {
-      "ru": "Открыть", "en": "Open", "icon": "window",
+      "ru": "Открыть", "en": "Open",
       "steps": [{"motion": "open", "seconds": 1.79, "sounds": [[0.30, "Latch"], [0.50, "WindowSashOpen"]]}]
     },
     {
-      "ru": "Закрыть", "en": "Close", "icon": "window",
+      "ru": "Закрыть", "en": "Close",
       "steps": [{"motion": "close", "seconds": 1.79, "sounds": [[0.29, "WindowSashClose"], [1.39, "Latch"]]}]
     }
   ]

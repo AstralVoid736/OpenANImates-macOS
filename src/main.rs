@@ -255,6 +255,10 @@ fn run() -> io::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     #[cfg(all(feature = "chat", not(target_os = "android")))]
+    if args.as_slice()==["apartment-mcp"]{
+        return openanimates::memory::mcp::apartment_stdio().map(|()|ExitCode::SUCCESS).map_err(io::Error::other);
+    }
+    #[cfg(all(feature = "chat", not(target_os = "android")))]
     if args.as_slice()==["avatar-mcp"]{
         return openanimates::memory::mcp::avatar_stdio().map(|()|ExitCode::SUCCESS).map_err(io::Error::other);
     }

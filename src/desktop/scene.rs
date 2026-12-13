@@ -31,6 +31,7 @@ pub struct Model {
     pub(super) carry_points: Option<[Vec3;2]>,
     /// Lowest point of the posed pelvis, in the same space as the rendered vertices.
     pub(super) ledge_support: Option<Vec3>,
+    pub(super) kettle_grip: Option<(Vec3, Quat)>,
     pub(super) feet: [Option<(Vec3, Vec3, f32)>; 2],
     pub(super) soles: [Option<f32>; 2],
     pub(super) nylon_faces: std::collections::HashMap<usize, super::nylon::Face>,
@@ -38,6 +39,8 @@ pub struct Model {
     pub(super) nylon_pose: std::collections::HashMap<usize, Vec<Vec3>>,
     pub(super) grip_passthrough: std::collections::HashSet<usize>,
     pub(super) head_axes:Option<Quat>,
+    /// Orientation at the wrist or ankle, for a contact offset on the posed mesh.
+    pub(super) limb_axes: [Quat; 4],
     pub(super) launch_window: Option<super::rig::task_anim::WindowCue>,
     pub(super) notebook: Option<super::rig::notebook::Notebook>,
     pub(super) fragment_faces: Vec<super::surface_gl::Face>,
@@ -53,6 +56,7 @@ pub struct Model {
     pub(super) censor: Option<[Vec3; 2]>,
     pub(super) censor_sizes: Option<[[f32; 2]; 2]>,
     pub(super) faces: Vec<Face>,
+    pub(super) rear_faces: Vec<usize>,
     pub(super) surfaces: Vec<Option<Surface>>,
     pub(super) anchors: Vec<(Target, Vec3)>,
 }
@@ -553,6 +557,20 @@ impl Model {
         reach: Option<(Target, Vec3)>,
         speech: super::SpeechPose,
     ) -> Self {
+        Self::mannequin_pose(s, reach, speech, false)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn room_mannequin(s: &Companion, reach: Option<(Target, Vec3)>) -> Self {
+        Self::mannequin_pose(s, reach, Default::default(), true)
+    }
+
+    fn mannequin_pose(
+        s: &Companion,
+        reach: Option<(Target, Vec3)>,
+        speech: super::SpeechPose,
+        room: bool,
+    ) -> Self {
         let mut m = Self { turn_pivot: Self::mannequin_turn_pivot(s), ..Self::default() };
         let skin = Color32::from_rgb(223, 180, 148);
         let graphite = Color32::from_rgb(55, 62, 73);
@@ -771,7 +789,12 @@ impl Model {
                 }
             }
             let rest_hand = vec3(sway + side * 0.306, -0.115, 0.08);
-            hand = hand.lerp(vec3(sway + side * 0.13, 0.57, 0.15), s.pet_joy());
+            let joy = if room {
+                let raised = (0.50 + side * (0.24 + 0.42 * s.head_lean)).clamp(0., 1.);
+                vec3(sway + side * 0.34, -0.07, 0.12)
+                    .lerp(vec3(sway + side * 0.18, 0.14, 0.23), raised)
+            } else { vec3(sway + side * 0.13, 0.57, 0.15) };
+            hand = hand.lerp(joy, s.pet_joy());
             if side > 0. {
                 match s.effect() {
                     Some((Effect::Spray, p)) => {
@@ -931,12 +954,16 @@ impl Model {
         if s.censor() {
             m.censor = Some([upper(vec3(sway, 0.22, 0.)), pelvis(vec3(sway, -0.19, 0.))]);
         }
-        if turn.active() || turn.attention > 0. || speech != super::SpeechPose::default()
+        let pet = if room { s.affection } else { 0. };
+        let mut head = upper(vec3(sway, 0.68, 0.));
+        if pet > 0. || turn.active() || turn.attention > 0. || speech != super::SpeechPose::default()
             || s.head_impact.angle != 0. || s.head_impact.roll != 0. || s.torso_hold > 0. {
             let pivot = upper(vec3(sway, 0.48, 0.));
             let r = Quat::from_rotation_y(0.65 * turn.lead + 0.51 * turn.gaze.x)
-                * Quat::from_rotation_x(speech.nod + s.head_impact.angle - 0.08 * s.torso_hold + turn.gaze.y)
-                * Quat::from_rotation_z(speech.sway + s.head_impact.roll + 0.10 * s.torso_lean);
+                * Quat::from_rotation_x(speech.nod + s.head_impact.angle - 0.08 * s.torso_hold + turn.gaze.y - 0.06 * pet)
+                * Quat::from_rotation_z(speech.sway + s.head_impact.roll + 0.10 * s.torso_lean - 0.15 * pet * s.head_lean);
+            head = pivot + r * (head - pivot);
+            if room { m.head_axes = Some(r * upper_rot); }
             for f in m
                 .faces
                 .iter_mut()
@@ -946,6 +973,10 @@ impl Model {
                     *p = pivot + r * (*p - pivot);
                 }
             }
+        }
+        if room {
+            m.anchors.push((Target::Head, head));
+            m.metre = 1.2;
         }
         m.animate_props(s);
         m

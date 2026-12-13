@@ -1,4 +1,4 @@
-use super::{Rig, Trs};
+use super::{KettleGrip, Rig, Trs};
 use crate::{Activity, Companion, Effect};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{json, Value};
@@ -60,6 +60,181 @@ struct Digit {
     mesh_tip: Option<(usize, usize)>,
     terminal: bool,
 }
+
+impl KettleGrip {
+    // The index finger sits above the little finger on the vertical bar.
+    // Angle the spout across the body so most of the tilt is forearm roll.
+    fn axes(self) -> (Vec3,Vec3) {
+        let up=self.rotation*Vec3::Y;
+        let palm=up.cross(Vec3::new(-0.15,0.,1.)).normalize_or_zero();
+        (palm.cross(up),palm)
+    }
+
+    fn offset(self, hand:Option<&Hand>, scale:f32) -> Vec3 {
+        let length=hand.map_or(0.083,|h| h.length/scale).clamp(0.042,0.135);
+        let (along,palm)=self.axes();
+        along*(length*0.89)+palm*(self.radius+length*0.126)
+    }
+}
+
+impl Rig {
+    // Target is in the seated pelvis frame. Lean from the spine for the far
+    // ranks and solve the final centimetres from the posed pinch, not the wrist.
+    pub(super) fn move_chess_piece(&self,local:&mut [Trs],world:&mut Vec<Mat4>,
+                                  point:Vec3,weight:f32,pinch:f32) {
+        let [Some(a),Some(b),Some(c)]=["rightUpperArm","rightLowerArm","rightHand"]
+            .map(|name| self.bones.get(name).copied()) else { return };
+        let target=self.middle()+point;
+        let grip=self.hands.iter().find(|h| h.side=="right");
+        let span=world[a].w_axis.distance(world[b].w_axis)+world[b].w_axis.distance(world[c].w_axis);
+        let length=grip.map_or(0.081,|h| h.length/self.scale).clamp(0.05,0.115);
+        let bow=((point.z-span-length+0.088)*2.1).clamp(0.12,0.88)*weight;
+        let yaw=(0.24+point.x*1.14).clamp(0.045,0.47)*weight;
+        for (name,tilt,twist) in [("spine",0.67,0.53),("chest",0.33,0.47),("neck",-0.65,-0.76)] {
+            if let Some(&j)=self.bones.get(name) {
+                world_delta(self,local,world,j,Quat::from_rotation_y(twist*yaw)*Quat::from_rotation_x(tilt*bow));
+                self.world_into(local,world);
+            }
+        }
+        let pole=Vec3::new(-0.74,-0.52,-0.31);
+        let along=Vec3::new(0.19,-0.69,0.71).normalize();
+        let offset=(along*1.11-Vec3::Y*0.47)*length;
+        let goal=world[c].w_axis.truncate().lerp(target-offset,weight);
+        self.solve_end_pole(local,world,[a,b,c],goal,pole,weight);
+        if let Some(h)=grip {
+            h.orient(self,local,world,along,Vec3::new(0.5,-0.69,-0.43),weight);
+            h.pinch(local,weight*(0.48+0.49*pinch));
+            self.world_into(local,world);
+            if let (Some(index),Some(thumb))=(h.index_tip(world),h.digits.iter().find(|d| d.name=="Thumb")) {
+                let pad=thumb.joints[2];
+                let contact=index.lerp(world[pad].transform_point3(thumb.tip),0.5);
+                let error=(target-contact).clamp_length_max(0.081)*weight;
+                let goal=world[c].w_axis.truncate()+error;
+                self.solve_end_pole(local,world,[a,b,c],goal,pole,weight);
+            }
+        }
+    }
+
+    pub(super) fn reach_fixture(&self,local:&mut [Trs],world:&mut Vec<Mat4>,
+        point:Vec3,weight:f32,press:bool) {
+        let [Some(a),Some(b),Some(c)]=["rightUpperArm","rightLowerArm","rightHand"]
+            .map(|name| self.bones.get(name).copied()) else { return };
+        let hand=self.hands.iter().find(|h| h.side=="right");
+        let mut origin=self.middle();
+        origin.y=self.ground_y;
+        let target=origin+point;
+        let arm_span=world[a].w_axis.distance(world[b].w_axis)+world[b].w_axis.distance(world[c].w_axis);
+        let length=hand.map_or(0.081,|h| h.length/self.scale);
+        let low=(world[a].w_axis.y-target.y).clamp(0.,0.6);
+        let extra=(world[a].w_axis.truncate().distance(target)-arm_span-length).clamp(0.,0.24);
+        if let Some(&spine)=self.bones.get("spine") {
+            let aim=(point.x.atan2(point.z)+0.21).clamp(-0.49,0.65);
+            let bow=(0.045+low*0.35+extra*1.52)*weight;
+            world_delta(self,local,world,spine,Quat::from_rotation_y(aim*weight)*Quat::from_rotation_x(bow));
+            self.world_into(local,world);
+            if let Some(&neck)=self.bones.get("neck") {
+                world_delta(self,local,world,neck,Quat::from_rotation_x(-0.74*bow));
+                self.world_into(local,world);
+            }
+        }
+        let along=(target-world[a].w_axis.truncate()).normalize_or_zero();
+        let palm=if low>0.25 { -Vec3::Y } else { Vec3::X };
+        let offset=if press { along*(length*1.86) } else { along*length+palm*0.018 };
+        let goal=world[c].w_axis.truncate().lerp(target-offset,weight);
+        let pole=Vec3::new(-0.52,-0.83,-0.26);
+        self.solve_end_pole(local,world,[a,b,c],goal,pole,0.91*weight);
+        if let Some(hand)=hand {
+            hand.orient(self,local,world,along,palm,weight);
+            if press { hand.point(self,local,weight,0.,0.); }
+            else { hand.grip_edge(self,local,weight*0.72); }
+            self.world_into(local,world);
+            if press && weight>0.94 {
+                if let Some(tip)=hand.index_tip(world) {
+                    let error=(target-tip).clamp_length_max(0.045)*((weight-0.94)/0.06);
+                    let final_goal=world[c].w_axis.truncate()+error;
+                    self.solve_end_pole(local,world,[a,b,c],final_goal,pole,0.91);
+                }
+            }
+        }
+    }
+
+    pub(super) fn hold_kettle(&self,local:&mut [Trs],world:&mut Vec<Mat4>,grip:KettleGrip) {
+        let [Some(a),Some(b),Some(c)]=["rightUpperArm","rightLowerArm","rightHand"]
+            .map(|name| self.bones.get(name).copied()) else { return };
+        let hand=self.hands.iter().find(|h| h.side=="right");
+        let weight=grip.weight;
+        let mut origin=self.middle();
+        origin.y=self.ground_y;
+        let offset=grip.offset(hand,self.scale);
+        let mut target=origin+grip.centre-offset;
+        let reach=grip.reach*weight;
+        let low=(world[a].w_axis.y-target.y).clamp(0.,0.62);
+        let span=world[a].w_axis.distance(world[b].w_axis)+world[b].w_axis.distance(world[c].w_axis);
+        let extra=(world[a].w_axis.truncate().distance(target)-span*0.87).clamp(0.,0.17);
+        // Move the shoulder over the working arm. Keep both feet planted.
+        if let Some(&spine)=self.bones.get("spine") {
+            let lean=reach*(0.046+low*0.22+extra*1.52);
+            world_delta(self,local,world,spine,Quat::from_rotation_x(lean)
+                *Quat::from_rotation_y(0.115*reach)*Quat::from_rotation_z(0.041*weight*grip.load));
+            self.world_into(local,world);
+            if let Some(&neck)=self.bones.get("neck") {
+                world_delta(self,local,world,neck,Quat::from_rotation_x(-0.68*lean));
+                self.world_into(local,world);
+            }
+        }
+        if let Some(&shoulder)=self.bones.get("rightShoulder") {
+            world_delta(self,local,world,shoulder,Quat::from_rotation_y(0.18*reach)
+                *Quat::from_rotation_z(0.061*weight*grip.load-0.09*reach));
+            self.world_into(local,world);
+        }
+        // A short arm can lower the spout on a high cabinet, a tall rig can
+        // pour from higher above a low table. Keep the elbow slightly bent.
+        let shoulder=world[a].w_axis.truncate();
+        let delta=target-shoulder;
+        let vertical=((span*0.94).powi(2)-delta.x*delta.x-delta.z*delta.z).max(0.).sqrt();
+        target.y+=reach*(delta.y.clamp(-vertical,vertical)-delta.y)
+            .clamp(0.093-grip.clearance,0.35-grip.clearance);
+        let goal=world[c].w_axis.truncate().lerp(target,weight);
+        let pole=Vec3::new(-0.57,-0.83-0.20*grip.load,-0.35);
+        self.solve_end_pole(local,world,[a,b,c],goal,pole,0.93*weight);
+        if let Some(hand)=hand {
+            let (along,palm)=grip.axes();
+            hand.orient(self,local,world,along,palm,weight);
+            // Correct residual spout error from the wrist's rotation limit
+            // with the arm, while preserving the joint-limited wrist frame.
+            if reach>0.8 {
+                if let Some((point,orientation))=self.kettle_contact(world,grip) {
+                    let actual=self.unscaled(point)+orientation*grip.spout_from_grip;
+                    let desired=target+offset+grip.rotation*grip.spout_from_grip;
+                    let error=(desired-actual).clamp_length_max(0.082)*((reach-0.8)*5.);
+                    if error.length_squared()>0.000004 {
+                        let before=rotation(world[c]);
+                        let end=world[c].w_axis.truncate()+error;
+                        self.solve_end_pole(local,world,[a,b,c],end,pole,0.93);
+                        let adjust=limit(before*rotation(world[c]).inverse(),0.20);
+                        world_delta(self,local,world,c,adjust);
+                        self.world_into(local,world);
+                    }
+                }
+            }
+            hand.wrap_handle(self,local,world,grip);
+        }
+    }
+
+    pub(super) fn kettle_contact(&self, world:&[Mat4], grip:KettleGrip) -> Option<(Vec3,Quat)> {
+        let wrist=world[*self.bones.get("rightHand")?];
+        let hand=self.hands.iter().find(|h| h.side=="right");
+        let mut delta=Quat::IDENTITY;
+        if let Some(h)=hand {
+            let q=rotation(wrist);
+            let (along,palm)=grip.axes();
+            delta=basis(q*h.along,q*h.palm)?*basis(along,palm)?.inverse();
+        }
+        let centre=wrist.w_axis.truncate()+delta*grip.offset(hand,self.scale);
+        Some((self.scaled(centre),(delta*grip.rotation).normalize()))
+    }
+}
+
 pub(super) struct Hand {
     pinch_pose: Vec<[Quat; 3]>,
     pub side: &'static str,
@@ -73,6 +248,52 @@ pub(super) struct Hand {
     radius: f32,
 }
 impl Hand {
+    fn wrap_handle(&self,rig:&Rig,local:&mut [Trs],world:&mut Vec<Mat4>,grip:KettleGrip) {
+        let Some((point,orientation))=rig.kettle_contact(world,grip) else { return };
+        let centre=rig.unscaled(point);
+        let up=orientation*Vec3::Y*0.053;
+        let thickness=(self.radius*1.48).clamp(0.003,0.009);
+        // Calculate each joint against the preceding posed phalanx. Stop
+        // curling on contact, including the opposing thumb on short rigs.
+        for k in 0..3 {
+            for d in &self.digits {
+                let i=d.joints[k];
+                let parent=rotation(rig.parents[i].map_or(rig.basis,|p| world[p]));
+                let q=rotation(world[i]);
+                let rest=parent*rig.rest[i].r;
+                let points=Self::points(d,world);
+                let a=points[k];
+                let segment=rest*q.inverse()*(points[k+1]-a);
+                let axis=rest*d.axis[k];
+                let thumb=d.name=="Thumb";
+                let max_angle=match d.name {
+                    "Thumb"=>[0.52,0.83,0.51],
+                    "Index"=>[1.16,1.51,0.89],
+                    "Middle"=>[1.23,1.65,0.97],
+                    _=>[1.31,1.70,0.98],
+                }[k];
+                let min_gap=grip.radius+thickness*if thumb { 1.17 } else { 1. };
+                let gap=|angle| {
+                    let end=a+Quat::from_axis_angle(axis,angle)*segment;
+                    segment_distance(a.lerp(end,0.12),end,centre-up,centre+up)
+                };
+                let mut angle=0.;
+                let mut distance=gap(angle);
+                for step in 1..=12 {
+                    let next=max_angle*step as f32/12.;
+                    let next_distance=gap(next);
+                    if next_distance<min_gap && next_distance<distance { break; }
+                    distance=next_distance;
+                    angle=next;
+                }
+                let closed=rig.rest[i].r*Quat::from_axis_angle(d.axis[k],angle);
+                let t=(grip.weight*if thumb { 1. } else { 1.16 }).min(1.);
+                local[i].r=local[i].r.slerp(closed,t).normalize();
+            }
+            rig.world_into(local,world);
+        }
+    }
+
     // Let the little and ring fingers close first, with the index still
     // relaxed. Blend against the bind rotations so curl never accumulates.
     pub(super) fn soft_grip(&self, rig: &Rig, local: &mut [Trs], weight: f32, curl: f32) {
@@ -297,7 +518,7 @@ impl Hand {
             .collect();
         Some(hand)
     }
-    fn gesture(&self, s: &Companion, balance: f32) -> Option<(Gesture, f32)> {
+    fn gesture(&self, s: &Companion, balance: f32, room: bool) -> Option<(Gesture, f32)> {
         let this_hand = if self.side == "left" {
             crate::Target::LeftHand
         } else {
@@ -306,7 +527,7 @@ impl Hand {
         if s.contact.as_ref().is_some_and(|c| c.target == this_hand) {
             return None;
         }
-        if s.pet_joy() > 0.
+        if !room && s.pet_joy() > 0.
             && !matches!(s.activity(), Activity::Lift(_))
             && !matches!(s.effect(), Some((Effect::Spray, _)))
         {
@@ -339,7 +560,7 @@ impl Hand {
         align_hem: bool,
         selected_edge: &mut Option<Vec3>,
     ) {
-        let Some((g, amount)) = self.gesture(state, balance) else {
+        let Some((g, amount)) = self.gesture(state, balance, rig.room_pose.is_some()) else {
             return;
         };
         if amount <= 0. {

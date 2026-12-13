@@ -7,11 +7,21 @@ for i in range(27):
         w = min(3-x,1.51 if x > -3 else [.62,1.1,1.51][i%3])
         box((x+w/2,-.021,-2.889+i*2/9),(w-.001,.042,.2217),rng.choice(["wood.e1b187","wood.eabe93","wood.e9b485","wood.e4bb9b"]),.0017,segments=1)
         x += w
+part("Roof")
 box((0,3.04,0),(6,.08,6),"plaster.fff4e5")
+part("Shell")
 for s in (-1,1):
-    box((0,1.5,s*2.97),(6,3,.06),"wall.91bdbc" if s<0 else "wall.f8e4d1")
+    if s<0:
+        box((0,1.5,-2.97),(6,3,.06),"wall.91bdbc")
+    else:
+        for side in (-1,1):
+            box((side*1.77,1.5,2.946),(2.46,3,.012),"wall.f8e4d1")
+        box((0,2.615,2.966),(1.08,.77,.052),"wall.f8e4d1")
     for y,h,depth,m in [(.067,.134,.043,ivory),(.14,.014,.026,ash),(2.93,.14,.08,ivory),(2.84,.041,.045,ivory)]:
-        box((0,y,s*2.921),(5.9,h,depth),m,.006)
+        if s>0 and y<1:
+            for side in (-1,1): box((side*1.767,y,2.921),(2.366,h,depth),m,.006)
+        else:
+            box((0,y,s*2.921),(5.9,h,depth),m,.006)
         box((s*2.921,y,0),(depth,h,5.9),m,.006)
 box((2.97,1.5,0),(.06,3,6),"wall.f9e5d7")
 for y,z,h,w in [(1.5,1.2,3,3.6),(1.5,-2.8,3,.4),(.38,-1.6,.76,2),(2.76,-1.6,.48,2)]:
@@ -28,7 +38,23 @@ for face,a,b,tone in (("west",-.51,2.911,"solid.d5ded0"),
             box(((-1 if face=="west" else 1)*(2.94-depth),y,at),(t,h,w),mat,bevel)
     span=b-a
     bays=round(span/.59)
-    trim_panel((a+b)*.5,.493,span,.703,.005,.01,tone,.0025)
+    # Keep visibility samples just outside each moulding. A coarse row inside
+    # the rail used to interpolate its full shadow across the painted panel.
+    ys=[.14,.148,.154,.17,.19,.199,.208,.217,.227,.25,.30,.39,.48,.57,
+        .66,.71,.731,.743,.752,.761,.778,.793,.806,.813]
+    xs=[a]
+    for k in range(bays):
+        w=span/bays
+        edge=[.024,.045,.05,.059,.068,.075,.096,.14,.21]
+        xs.extend(a+k*w+q for q in edge+[w/2]+[w-q for q in reversed(edge)]+[w])
+    def dado(x,y):
+        if face=="door": return (x,y,2.93)
+        return (-2.93 if face=="west" else 2.93,y,x)
+    n=len(xs)
+    panels=[(j,j+1,j+1+n,j+n) for row in range(len(ys)-1) for j in range(row*n,(row+1)*n-1)]
+    if face!="east": panels=[q[::-1] for q in panels]
+    geometry([dado(x,y) for y in ys for x in xs],panels,tone)
+    part("DadoTrim")
     trim_panel((a+b)*.5,.837,span,.057,.015,.029,ivory,.007)
     trim_panel((a+b)*.5,.867,span,.014,.021,.041,ash,.004)
     for k in range(bays):
@@ -37,6 +63,7 @@ for face,a,b,tone in (("west",-.51,2.911,"solid.d5ded0"),
         for side in (-1,1):
             trim_panel(x,.48+side*.272,w-.105,.013,.013,.012,ivory,.0038)
             trim_panel(x+side*(w-.118)*.5,.48,.013,.532,.013,.012,ivory,.0038)
+    part("Shell")
 for y,thickness in ((2.817,.007),(2.899,.014)):
     for side in (-1,1):
         box((0,y,side*2.894),(5.788,thickness,.023),ash,.0027)
@@ -107,26 +134,7 @@ for s in (-1,1):
         tube([(-2.725+.039*cos(tau*j/24),2.68+.039*sin(tau*j/24),z) for j in range(25)],.005,gold,8)
         box((-2.725,2.639,z),(.018,.022,.031),gold,.004)
 
-part("Door")
-box((0,1.125,2.905),(1.16,2.25,.079),walnut,.021)
-box((0,1.084,2.847),(1.012,2.168,.045),ash,.015)
-for s in (-1,1):
-    box((s*.548,1.11,2.856),(.048,2.218,.044),"wood.dba67d",.009)
-    box((s*.528,1.11,2.832),(.008,2.219,.011),gold,.003)
-box((0,2.227,2.85),(1.185,.061,.092),walnut,.011)
-box((0,2.238,2.8),(1.147,.017,.013),ash,.004)
-for y in (.263,1.102,1.945):
-    tube([(-.515,y-.061,2.812),(-.515,y+.061,2.812)],.009,gold,16)
-    for d in (-1,0,1):
-        ring((-.515,y+.043*d,2.812),.009,.002,walnut,14)
-for y,h in [(.52,.744),(1.547,1.027)]:
-    box((0,y,2.818),(.793,h,.025),walnut,.012)
-    box((0,y,2.8),(.749,h-.044,.022),"wood.dba67d",.009)
-box((.395,1.022,2.779),(.06,.172,.028),gold,.011)
-tube([(.395,1.058,2.779),(.395,1.058,2.743)],.027,walnut,24)
-arc([(.395,1.058,2.784),(.395,1.058,2.69),(.368,1.058,2.709),(.25,1.058,2.709)],.016,gold,18,24)
-bulb((.25,1.058,2.709),(.017,.016,.016),gold,18,10)
-bulb((.395,.981,2.757),(.009,.013,.008),ink)
+# The two-sided pocket door and its reveal are shared with the bathroom (hall.py).
 
 # Recessed ivory switch on the handle side. The rocker pivots about X at the plate centre.
 part("WallPlate")

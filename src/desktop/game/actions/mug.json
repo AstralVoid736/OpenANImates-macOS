@@ -12,7 +12,7 @@
       "steps": [{"motion": "move", "seconds": 1.24}]
     },
     {
-      "ru": "Отпить и подвинуть", "en": "Sip and move", "icon": "drop",
+      "ru": "Отпить и подвинуть", "en": "Sip and move", "icon": "sip_move",
       "steps": [
         {"motion": "drink", "seconds": 2.45},
         {"motion": "wait", "seconds": 0.32},

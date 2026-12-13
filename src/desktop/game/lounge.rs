@@ -14,7 +14,9 @@ impl Room {
 
     pub(super) fn seat_yaw(&self) -> f32 {
         if let Some(i)=self.bag() { BAG_YAW[i] }
-        else if self.on_bed && !self.foot_seat() { -FRAC_PI_2 } else { 0. }
+        else if self.at_fixture(Object::Toilet) { PI }
+        else if self.at_fixture(Object::Bath) { FRAC_PI_2*(1.-self.tub_turn()) }
+        else if self.on_sofa() || (self.on_bed && !self.foot_seat()) { -FRAC_PI_2 } else { 0. }
     }
 
     pub(super) fn bag_hips(i:usize) -> Vec3 {
@@ -24,6 +26,9 @@ impl Room {
     pub(super) fn bag_back(i:usize) -> Vec3 { Quat::from_rotation_y(BAG_YAW[i])*Vec3::Z }
 
     pub(super) fn game_at(i:usize, table:bool) -> Vec3 {
+        if i==2 {
+            return if table { TABLE+vec3(0.052,0.0265,0.096) } else { vec3(2.694,2.014,-0.675) };
+        }
         if table { TABLE+vec3(0.048,0.037,0.) }
         else { vec3(2.694,1.979,-1.535+0.43*i as f32) }
     }

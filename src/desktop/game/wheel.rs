@@ -1,5 +1,4 @@
-//! Native egui action wheel. Keyboard focus follows SL UI Matte Actions Menu;
-//! the single sliding selection follows Matte Dock Navigation's easing.
+//! Native egui action wheel. Matte keyboard navigation and easing, immediate sector focus.
 use super::{Action, Object, Room, actions::Choice, russian};
 use super::super::{icons::Icon, theme};
 use eframe::egui::{self, Align2, Color32 as Color, FontId, Key, Pos2, Rect, Stroke, Vec2, vec2};
@@ -14,7 +13,12 @@ impl Object {
         let (ru,en) = match self {
             Self::Chair => ("Кресло","Chair"), Self::Bed => ("Кровать","Bed"),
             Self::Curtain => ("Шторы","Curtains"), Self::Lamp => ("Настольная лампа","Desk lamp"),
+            Self::HallCurtain => ("Шторы в зале","Living room curtains"),
             Self::CeilingSwitch => ("Верхний свет","Ceiling light"),
+            Self::Light(0) => ("Свет в зале","Living room light"),
+            Self::Light(1) => ("Свет на кухне","Kitchen light"),
+            Self::Light(2) => ("Свет в прихожей","Entry light"),
+            Self::Light(_) => ("Свет в ванной","Bathroom light"),
             Self::Tower => ("Системный блок","Computer"),
             Self::BedCabinet => ("Тумба у кровати","Bedside cabinet"),
             Self::Remote => ("Подсветка RGB","RGB lighting"),
@@ -32,44 +36,132 @@ impl Object {
             Self::Kit(0) => ("Пепельница","Ashtray"), Self::Kit(1) => ("Зажигалка","Lighter"),
             Self::Kit(_) => ("Пачка","Pack"), Self::Cigarette => ("Сигарета","Cigarette"),
             Self::Solid => ("",""),
+            Self::Door(0) => ("Дверь спальни","Bedroom door"), Self::Door(_) => ("Санузел","Bathroom"),
+            Self::Sofa => ("Диван","Sofa"), Self::Workbench => ("Верстак","Workbench"),
+            Self::Entrance => ("Входная дверь","Front door"), Self::Television => ("Телевизор","Television"),
+            Self::Kitchen => ("Столешница","Kitchen counter"), Self::DiningTable => ("Обеденный стол","Dining table"),
+            Self::Console => ("Игровая консоль","Game console"),
+            Self::Bath => ("Ванна","Bathtub"), Self::Toilet => ("Туалет","Toilet"),
         };
         if russian() { ru } else { en }
     }
 }
 
 impl Action {
-    fn glyph(self, obj: Object) -> (Icon,u8) {
+    fn glyph(self, obj: Object, room: &Room) -> (Icon, u8) {
         use Action::*;
-        match self {
-            Sit => (Icon::Armchair,0), Rest => (Icon::Armchair,0), Lie => (Icon::Heart,0), Stand => (Icon::GetUp,0),
-            LieAlone | PutToBed => (Icon::Bed,0), AskUp => (Icon::User,0),
-            Pull | ScootOut => (Icon::GetUp,2), Push | ScootIn => (Icon::GetUp,0),
-            Open | Close => (match obj {
-                Object::Drawer(_) => Icon::Drawer, Object::Curtain => Icon::Curtain,
-                Object::Window(_) => Icon::Window,
-                _ => Icon::Wardrobe,
-            },0),
-            TakeCup | SetCup => (Icon::Mug,0), PourTea => (Icon::Drop,0), PourCoffee => (Icon::Mug,0),
-            CancelPour => (Icon::Close,0), SwitchMusic => (Icon::Music,0),
-            PlaceGame | StoreGame | ReadBook => (Icon::Book,0),
-            TakeKit | TakeStick => (Icon::GetUp,0), StowKit => (Icon::Drawer,0),
-            TakeRemote | SetRemote => (Icon::Palette,0),
-            Ignite => (Icon::Sun,0), Inhale => (Icon::User,0), Snuff => (Icon::Power,0),
-            Move => (Icon::Slide,0), Drink => (Icon::Mug,0), Wait => (Icon::Music,0),
-            On => (Icon::Sun,0), Off => (Icon::Moon,0),
-            Cradle => (Icon::Heart,0), Shoulder => (Icon::User,0), PutDown => (Icon::GetUp,2),
-            Mirror => (Icon::Display,0), Stop => (Icon::Power,0),
-            Browse => (Icon::Cursor,0), Control => (Icon::Mouse,0),
-        }
+        let icon = match self {
+            Scene(cmd) => return room.interactions.menu_glyph(cmd),
+            Sit if obj == Object::Sofa => Icon::Sofa,
+            Sit if obj == Object::Toilet => Icon::Sitting,
+            Sit => Icon::Armchair,
+            Rest | SitRim => Icon::Sitting,
+            Stand => Icon::GetUp,
+            Lie if obj == Object::Sofa => Icon::SharedSofa,
+            Lie => Icon::DoubleBed,
+            LieAlone => Icon::Bed,
+            PutToBed => Icon::LayDown,
+            AskUp => Icon::Rise,
+            Pull | ScootOut => Icon::RollOut,
+            Push | ScootIn => Icon::RollIn,
+            Open | Close => match (obj, self == Open) {
+                (Object::Drawer(_), true) => Icon::Drawer,
+                (Object::Drawer(_), false) => Icon::ClosedDrawer,
+                (Object::Curtain | Object::HallCurtain, true) => Icon::Curtain,
+                (Object::Curtain | Object::HallCurtain, false) => Icon::ClosedCurtain,
+                (Object::Window(_), true) => Icon::Casement,
+                (Object::Window(_), false) => Icon::ClosedWindow,
+                (Object::Closet, true) => Icon::OpenWardrobe,
+                (Object::Closet, false) => Icon::Wardrobe,
+                (_, true) => Icon::DoorOpen,
+                (_, false) => Icon::DoorClosed,
+            },
+            TakeCup => Icon::TakeMug,
+            SetCup => Icon::SetMug,
+            Drink => Icon::Mug,
+            Move => Icon::Slide,
+            PourTea => Icon::Tea,
+            PourCoffee => Icon::Coffee,
+            CancelPour => Icon::Close,
+            SwitchMusic => Icon::Music,
+            PlaceGame | TakeKit => Icon::Table,
+            StoreGame => Icon::Shelf,
+            ReadBook | Inspect => Icon::Inspect,
+            Unfold => Icon::UnfoldBoard,
+            Fold => Icon::FoldBoard,
+            PlayChess => Icon::Chess,
+            NewChess => Icon::NewChess,
+            TakeStick => Icon::Cigarette,
+            StowKit => Icon::Drawer,
+            TakeRemote => Icon::TakeRemote,
+            SetRemote => Icon::SetRemote,
+            Ignite => Icon::Flame,
+            Inhale => Icon::Inhale,
+            Snuff => Icon::Ashtray,
+            Wait => Icon::Clock,
+            On => Icon::Sun,
+            Off | Stop => Icon::Power,
+            Cradle => Icon::Cradle,
+            Shoulder => Icon::CarryShoulder,
+            PutDown => return (Icon::GetUp, 2),
+            Mirror => Icon::Display,
+            Browse => Icon::Cursor,
+            Control => Icon::Mouse,
+            WatchTv => Icon::Tv,
+            Decorate => Icon::Palette,
+            BlanketLap => Icon::BlanketLap,
+            BlanketShoulders => Icon::BlanketShoulders,
+            BlanketTent => Icon::Cocoon,
+            Uncover => Icon::Uncover,
+            SwapThrow => Icon::Swap,
+            OnShoulder => Icon::Lean,
+            AtFeet => Icon::Feet,
+            Soak => Icon::Bath,
+            InviteBath => Icon::InviteBath,
+            FaceBath => Icon::FaceBath,
+            FrontBath => Icon::TandemBath,
+            TakeDuck(_) => Icon::Duck,
+            TossDuck(_) => Icon::Splash,
+            ShowDucks => Icon::AddDuck,
+            HideDucks => Icon::RemoveDuck,
+        };
+        (icon, 0)
     }
 }
 
 fn direction(angle: f32) -> Vec2 { vec2(angle.sin(),-angle.cos()) }
 
+// Keep even a dark custom accent legible against the other buttons and the glyph.
+fn wheel_accent([r, g, b]: [u8; 3]) -> Color {
+    let accent = Color::from_rgb(r, g, b);
+    let linear = egui::Rgba::from(accent);
+    let luminance = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
+    if luminance >= 0.38 { return accent; }
+    let lift = (0.38 - luminance) / (1. - luminance);
+    (linear * (1. - lift) + egui::Rgba::WHITE * lift).into()
+}
+
+fn caption(p: &egui::Painter, at: Pos2, align: egui::Align, text: &str, size: f32,
+           width: f32, ink: Color, shadow: bool) {
+    let mut job = egui::text::LayoutJob::simple(text.into(), FontId::proportional(size), WHITE, width);
+    job.wrap.max_rows = 2;
+    job.halign = align;
+    let label = p.layout_job(job);
+    let pos = at - vec2(0., label.size().y * 0.5);
+    if shadow {
+        let bounds = label.rect.translate(pos.to_vec2()).expand2(vec2(size * 0.66, size * 0.34));
+        let shade = Color::from_black_alpha((ink.a() as f32 * 0.82) as u8);
+        p.add(egui::epaint::RectShape::filled(bounds, size * 0.45, shade).with_blur_width(size * 0.9));
+    }
+    p.galley_with_override_text_color(pos, label, ink);
+}
+
 fn sector(p: &egui::Painter, origin: Pos2, angle: f32, span: f32,
           radius: [f32;2], colors:[Color;2]) {
     let mut mesh = egui::Mesh::default();
     let steps = (span*28.).ceil() as u32;
+    mesh.reserve_vertices(2 * (steps as usize + 1));
+    mesh.reserve_triangles(2 * steps as usize);
     for i in 0..=steps {
         let d = direction(angle+span*(i as f32/steps as f32-0.5));
         for j in 0..2 { mesh.colored_vertex(origin+d*radius[j],colors[j]); }
@@ -79,7 +171,15 @@ fn sector(p: &egui::Painter, origin: Pos2, angle: f32, span: f32,
             mesh.add_triangle(k,k-1,k+1);
         }
     }
+    let rim = (span < TAU).then(|| {
+        let inner = mesh.vertices.iter().step_by(2);
+        let outer = mesh.vertices.iter().rev().step_by(2);
+        let outline = inner.chain(outer).map(|v| v.pos).collect();
+        let edge = Color::from_white_alpha(54).gamma_multiply_u8(colors[0].a());
+        egui::Shape::closed_line(outline, Stroke::new(1_f32, edge))
+    });
     p.add(egui::Shape::mesh(mesh));
+    if let Some(rim) = rim { p.add(rim); }
 }
 
 fn keycap(p: &egui::Painter, center: Pos2, text: &str, size: f32, ink: Color, fill: Color) {
@@ -90,13 +190,19 @@ fn keycap(p: &egui::Painter, center: Pos2, text: &str, size: f32, ink: Color, fi
     p.galley(center-label.size()*0.5,label,ink);
 }
 
-fn angle(count: usize, i: usize) -> f32 {
+// Drawing and pointer selection share the same sectors and the same cancel gap below.
+fn pitch(count: usize) -> f32 {
     match count {
-        1 => 0.,
-        2 => (i as f32-0.5)*2.46,
-        // Keep one sector free below the ring for cancel, regardless of the script count.
-        _ => (i as f32-(count-1) as f32*0.5)*TAU/(count+1) as f32,
+        1 => PI,
+        2 => 2.46,
+        _ => TAU / (count + 1) as f32,
     }
+}
+
+fn gutter(step: f32) -> f32 { 0.036_f32.min(step * 0.14) }
+
+fn angle(count: usize, i: usize) -> f32 {
+    (i as f32 - (count - 1) as f32 * 0.5) * pitch(count)
 }
 
 #[derive(Default)]
@@ -104,25 +210,12 @@ pub(super) struct Selection {
     opened: f64,
     cursor: Vec2,
     index: Option<usize>,
-    from: f32,
     changed: f64,
-    slide_seconds: f64,
 }
 
 impl Selection {
-    fn indicator(&self, count: usize, now: f64, motion: bool) -> f32 {
-        let Some(i) = self.index else { return self.from };
-        let target = angle(count,i.min(count-1));
-        if !motion || self.slide_seconds == 0. { return target; }
-        let t = theme::ease(((now-self.changed)/self.slide_seconds) as f32);
-        self.from + (target-self.from)*t
-    }
-
-    fn select(&mut self, next: Option<usize>, count: usize, now: f64) {
+    fn select(&mut self, next: Option<usize>, now: f64) {
         if next==self.index { return; }
-        self.from = if self.index.is_none() {
-            next.map(|i| angle(count,i)).unwrap_or(0.)
-        } else { self.indicator(count,now,true) };
         self.changed = now;
         self.index = next;
     }
@@ -139,17 +232,19 @@ impl Selection {
             let distance = self.cursor.length()/radius;
             if distance>0.18 {
                 let a = self.cursor.x.atan2(-self.cursor.y);
-                let mut next = (0..count).min_by(|&i,&j|
-                    (a-angle(count,i)).abs().total_cmp(&(a-angle(count,j)).abs()));
-                if let (Some(old),Some(new)) = (self.index,next) {
-                    if (a-angle(count,old)).abs()<(a-angle(count,new)).abs()+0.10 {
-                        next = Some(old);
-                    }
+                let step = pitch(count);
+                let limit = step * count as f32 * 0.5;
+                // Avoid flicker in the narrow gap between two buttons.
+                let keep = self.index.is_some_and(|i| i < count
+                    && (a - angle(count, i)).abs() < (step + gutter(step)) * 0.5);
+                if a.abs() >= limit {
+                    self.select(None, now);
+                } else if !keep {
+                    let index = (((a + limit) / step) as usize).min(count - 1);
+                    self.select(Some(index), now);
                 }
-                let limit = if count==1 { 1.72 } else if count<=3 { 2.45 } else { PI-PI/(count+1) as f32 };
-                self.select(next.filter(|_| a.abs()<limit),count,now);
             } else if distance<0.11 && count>1 {
-                self.select(None,count,now);
+                self.select(None,now);
             }
         }
         let pressed = |k| input.key_pressed(k);
@@ -167,7 +262,7 @@ impl Selection {
                 Some((self.index.unwrap_or(0)+step)%count)
             } else { None };
         if let Some(i) = next {
-            self.select(Some(i),count,now);
+            self.select(Some(i),now);
             self.cursor = direction(angle(count,i))*radius*0.64;
         }
         let selected = self.index.and_then(|i| actions.get(i)).copied();
@@ -183,23 +278,33 @@ impl Selection {
 
 impl Room {
     pub(super) fn open_wheel(&mut self, now: f64) {
+        self.interactions.reset_menu();
         let Some(obj) = self.target() else { return };
         let actions = self.actions(obj);
         let count = actions.len();
         if count == 0 { return; }
-        if count==1 && (matches!(obj,Object::Beanbag(_)|Object::Speaker|Object::Window(_)|
+        if obj==Object::Bath && !self.interactions.reserved() {
+            let quick=self.water.held.map(Action::TossDuck).or_else(||self.aimed_duck().map(Action::TakeDuck));
+            if let Some(choice)=actions.iter().find(|c|Some(c.action)==quick) {
+                self.choose(obj,*choice);
+                return;
+            }
+        }
+        if count==1 && !matches!(actions[0].action,Action::Scene(_)) && (matches!(obj,Object::Beanbag(_)|Object::Speaker|Object::Window(_)|
+            Object::HallCurtain|Object::Door(_)|Object::Entrance|Object::Workbench|Object::Television|Object::Console|
+            Object::Sofa|Object::Kitchen|Object::DiningTable|Object::Toilet|
             Object::Game(_)|Object::Book(_)|Object::Desk|Object::CoffeeTable|
             Object::Kit(_)|Object::Cigarette|Object::BedCabinet|Object::Remote)) {
             self.choose(obj,actions[0]);
             return;
         }
-        if matches!(obj,Object::CeilingSwitch|Object::Lamp|Object::Tower) {
+        if matches!(obj,Object::CeilingSwitch|Object::Light(_)|Object::Lamp|Object::Tower) {
             if let Some(toggle) = actions.into_iter().find(|c| matches!(c.action,Action::On|Action::Off)) {
                 self.choose(obj,toggle);
             }
             return;
         }
-        if obj==Object::Resident {
+        if obj==Object::Resident && !self.interactions.reserved() {
             if self.carry.is_some() {
                 self.choose(obj,actions[0]);
                 return;
@@ -213,6 +318,7 @@ impl Room {
     }
 
     fn object_title(&self,obj:Object)->String {
+        if let Some(title)=self.interactions.title() {return title;}
         match obj {
             Object::Mug=>self.mug_title(),
             Object::Cigarette=>self.kit.title(russian()),
@@ -224,11 +330,25 @@ impl Room {
 
     fn prompt(&self, p: &egui::Painter, rect: Rect) {
         let center = rect.center();
+        if let Some(title)=self.interactions.title().filter(|_|self.interactions.reserved()) {
+            let hint=match (self.bath_touch(),russian()) {
+                (true,true)=>"ЛКМ   Погладить       Пробел   Прервать",
+                (true,false)=>"LMB   Stroke       Space   Cancel",
+                (false,true)=>"Пробел   Прервать",
+                (false,false)=>"Space   Cancel",
+            };
+            let caption=format!("E    {title}       {hint}");
+            let label=p.layout_no_wrap(caption,FontId::proportional(14.),WHITE);
+            let plate=Rect::from_center_size(rect.center_bottom()-vec2(0.,39.),label.size()+vec2(32.,14.));
+            p.rect_filled(plate,7.,Color::from_black_alpha(169));
+            p.galley(plate.center()-label.size()*0.5,label,WHITE);
+            return;
+        }
         if self.task_lamp.dragging {
             let at=rect.center_bottom()-vec2(0.,39.);
-            p.rect_filled(Rect::from_center_size(at,vec2(298.,32.)),8.,Color::from_black_alpha(169));
-            p.text(at,Align2::CENTER_CENTER,if russian() { "Мышь   Поворот и наклон лампы" }
-                else { "Mouse   Swivel and tilt lamp" },FontId::proportional(14.),WHITE);
+            p.rect_filled(Rect::from_center_size(at,vec2(375.,32.)),8.,Color::from_black_alpha(169));
+            p.text(at,Align2::CENTER_CENTER,if russian() { "Мышь   Поворот лампы       Shift + мышь   Обзор" }
+                else { "Mouse   Adjust lamp       Shift + mouse   Look around" },FontId::proportional(14.),WHITE);
             return;
         }
         if self.carry.is_some() {
@@ -245,10 +365,30 @@ impl Room {
             self.remote.hud(p,rect,self.seat.is_some());
             if self.remote.inspecting() { return; }
         }
-        let target = self.target().filter(|o| Some(*o)!=self.seat);
+        let target=self.target();
+        if self.water.held.is_some() || (self.water.ducks && target==Some(Object::Bath)
+            && self.aimed_duck().is_some() && !self.apartment.reserved(Object::Bath)) {
+            let (ru,en)=if self.water.held.is_none() {
+                ("E    Взять уточку","E    Pick up duck")
+            } else if target==Some(Object::Bath) {
+                ("ЛКМ    Крякнуть      E    Бросить в ванну","LMB    Quack      E    Toss into bath")
+            } else if matches!(target,Some(Object::Door(_))) {
+                ("ЛКМ    Крякнуть      E    Дверь","LMB    Quack      E    Door")
+            } else {
+                ("ЛКМ    Крякнуть      Наведи на ванну для броска","LMB    Quack      Aim at the bath to throw")
+            };
+            p.circle_filled(center,2.,WHITE);
+            let label=p.layout_no_wrap(if russian(){ru}else{en}.into(),FontId::proportional(14.),WHITE);
+            let plate=Rect::from_center_size(rect.center_bottom()-vec2(0.,39.),label.size()+vec2(32.,14.));
+            p.rect_filled(plate,7.,Color::from_black_alpha(169));
+            p.galley(plate.center()-label.size()*0.5,label,WHITE);
+            return;
+        }
+        let target = target.filter(|o| Some(*o)!=self.seat);
         p.circle_filled(center,2.,WHITE);
         p.circle_stroke(center,2.4,Stroke::new(1_f32,Color::from_black_alpha(148)));
         let aim=self.aim(true).0;
+        if aim.is_some_and(|obj| self.apartment.reserved(obj)) { return; }
         if matches!(aim,Some(Object::Book(_))) && self.airtime==0. && self.seat.is_none() && !self.busy_hand() {
             let at=center+vec2(0.,38.);
             p.rect_filled(Rect::from_center_size(at,vec2(228.,30.)),7.,Color::from_black_alpha(177));
@@ -257,9 +397,10 @@ impl Room {
             return;
         }
         if self.airtime>0. && target.is_none() { return; }
-        if aim==Some(Object::Resident) && target!=Some(Object::Bed) && !self.busy_hand() && self.drink.service.is_none() {
+        if aim==Some(Object::Resident) && !matches!(target,Some(Object::Bed|Object::Bath|Object::Sofa))
+            && self.resident.rest.is_none_or(|s|!s.bath()) && !self.busy_hand() && self.drink.service.is_none() {
             let (ru,en) = if target==Some(Object::Resident) {
-                ("ЛКМ    Коснуться       E    Поднять","LMB    Touch       E    Lift")
+                ("ЛКМ    Коснуться       E    Действия","LMB    Touch       E    Actions")
             } else { ("ЛКМ    Коснуться","LMB    Touch") };
             let text = if russian() { ru } else { en };
             let at = center+vec2(0.,38.);
@@ -292,6 +433,10 @@ impl Room {
             let (ru,en) = match (self.seat,self.pulled) {
                 (Some(Object::Chair),true) => ("W   К столу       Пробел   Встать","W   Roll in       Space   Stand up"),
                 (Some(Object::Chair),false) => ("S   Отодвинуться       Пробел   Встать","S   Roll back       Space   Stand up"),
+                (Some(Object::Sofa),_) if !self.busy_hand() => ("E   Плед и ТВ       Пробел   Встать","E   Blanket and TV       Space   Stand up"),
+                (Some(Object::Bath),_) if self.bath_touch() && !self.busy_hand() =>
+                    ("ЛКМ   Погладить       E   Ванна       Пробел   Встать","LMB   Stroke       E   Bath       Space   Stand up"),
+                (Some(Object::Bath),_) => ("E   Ванна       Пробел   Встать","E   Bath       Space   Stand up"),
                 (Some(Object::Bed),_) if target.is_none() && !self.busy_hand() => ("E   Кровать       Пробел   Встать","E   Bed       Space   Stand up"),
                 _ => ("Пробел   Встать","Space   Stand up"),
             };
@@ -304,112 +449,108 @@ impl Room {
     pub(super) fn hud(&mut self, ui: &egui::Ui, rect: Rect, active: bool) {
         let p = ui.painter();
         let Some(obj) = self.wheel else {
+            if self.holding() && ui.input(|i| i.focused) {
+                let at=rect.center_bottom()-vec2(0.,39.);
+                p.rect_filled(Rect::from_center_size(at,vec2(214.,28.)),7.,Color::from_black_alpha(150));
+                p.text(at,Align2::CENTER_CENTER,if russian() { "Shift + мышь    Обзор" }
+                    else { "Shift + mouse    Look around" },FontId::proportional(14.),WHITE);
+            }
             if active && self.motion.is_none() { self.prompt(p,rect); }
             return;
         };
         let actions = self.actions(obj);
         let count = actions.len();
-        if count == 0 { self.wheel = None; return; }
+        if count == 0 { self.wheel = None; self.interactions.reset_menu(); return; }
         let now = ui.input(|i| i.time);
         let motion = ui.style().animation_time>0.;
         let style = &self.settings.wheel;
-        self.selection.slide_seconds = f64::from(style.slide_ms)/1000.;
-        let [r,g,b] = style.accent;
-        let accent = Color::from_rgb(r,g,b);
+        let accent = wheel_accent(style.accent);
         let open = if motion && style.open_ms>0 {
             theme::ease((now-self.selection.opened) as f32*1000./f32::from(style.open_ms))
         } else { 1. };
-        let fit = (rect.height()/440.).min(rect.width()/540.);
-        let scale = ((rect.height()/520.).min(rect.width()/660.).clamp(0.52,1.18)*style.scale)
+        let fit = (rect.height()/464.).min(rect.width()/696.);
+        let scale = ((rect.height()/540.).min(rect.width()/720.).clamp(0.52,1.18)*style.scale)
             .min(fit).max(0.1)*(0.94+0.06*open);
         let c = rect.center();
-        let inner = 92.*scale;
-        let outer = 154.*scale;
+        let inner = 98.*scale;
+        let outer = 166.*scale;
         let event = ui.input(|input| self.selection.input(input,&actions,outer));
         if let Some(result) = event {
             self.wheel = None;
             if let Some(action) = result {
                 self.sound("WheelChoose",self.eye);
                 self.choose(obj,action);
+                if self.wheel.is_some() {
+                    self.selection=Selection {opened:now,changed:now,..Default::default()};
+                }
             }
+            if self.wheel.is_none() {self.interactions.reset_menu();}
             return;
         }
-        let selected = self.selection.index.filter(|&i| i<count);
-        let hover = selected.map(|i| actions[i]);
-        let span = match count { 1 => 1.98, 2 => 2.37, _ => 0.96*TAU/(count+1) as f32 };
+        let selected = self.selection.index.filter(|&i| i < count);
+        let lift = if motion && style.slide_ms > 0 && selected.is_some() {
+            theme::ease((now - self.selection.changed) as f32 * 1000. / f32::from(style.slide_ms))
+        } else { 1. };
         let faded = |color: Color| color.gamma_multiply(open);
-        p.rect_filled(rect,0.,faded(Color::from_black_alpha(65)));
-        sector(p,c,0.,TAU,[0.,outer*1.72],[faded(Color::from_black_alpha(115)),Color::TRANSPARENT]);
-        sector(p,c,0.,TAU,[inner-1.,outer+1.],
-               [faded(Color::from_black_alpha(85)),faded(Color::from_black_alpha(36))]);
-        p.circle_filled(c,inner-4.*scale,faded(Color::from_rgba_unmultiplied(14,16,19,155)));
-        p.circle_stroke(c,inner-4.*scale,Stroke::new(1_f32,faded(Color::from_white_alpha(49))));
-        p.circle_stroke(c,outer+6.*scale,Stroke::new(1_f32,faded(Color::from_white_alpha(101))));
-        for i in 0..48 {
-            let d = direction(TAU*i as f32/48.);
-            let long = i%6==0;
-            let tick = if long { 7. } else { 3. };
-            let ink = if long { Color::from_white_alpha(150) } else { Color::from_white_alpha(66) };
-            p.line_segment([c+d*(outer+6.*scale),c+d*(outer+(6.+tick)*scale)],Stroke::new(1_f32,faded(ink)));
-        }
-        for (i,&action) in actions.iter().enumerate() {
-            let hot = selected==Some(i);
-            let a = angle(count,i);
+        let step = pitch(count);
+        let span = step - gutter(step);
+        let mid = (outer + inner) * 0.5;
+        let label_radius = outer + 32. * scale;
+        p.rect_filled(rect, 0., faded(Color::from_black_alpha(88)));
+        sector(p, c, 0., TAU, [outer, outer + 132. * scale],
+            [faded(Color::from_black_alpha(160)), Color::TRANSPARENT]);
+        p.circle_filled(c, outer + 4. * scale, faded(Color::from_rgba_unmultiplied(10, 13, 19, 248)));
+        p.circle_stroke(c, inner - 5. * scale, Stroke::new(1_f32, faded(Color::from_white_alpha(48))));
+
+        for (i, &action) in actions.iter().enumerate() {
+            let hot = selected == Some(i);
+            let a = angle(count, i);
             let d = direction(a);
-            let fill = if hot { [Color::from_rgba_unmultiplied(64,65,66,235),Color::from_rgba_unmultiplied(101,96,87,244)] }
-                else { [Color::from_rgba_unmultiplied(22,25,29,206),Color::from_rgba_unmultiplied(36,39,44,221)] };
-            sector(p,c,a,span,[inner,outer],fill.map(faded));
-            sector(p,c,a,span,[outer-1.,outer],[faded(Color::from_white_alpha(72));2]);
-            let ink = faded(if hot { WHITE } else { DIM });
-            let pos = c+d*((outer+inner)*0.5);
-            let (icon,turn) = action.icon(self).map(|i| (i,0)).unwrap_or_else(|| action.action.glyph(obj));
-            icon.paint(p,Rect::from_center_size(pos,Vec2::splat(scale*if hot { 36. } else { 32. })),ink,turn);
-            let top = a.abs()<0.1;
-            let at = c+d*(outer+33.*scale);
-            let align = if top { Align2::CENTER_CENTER } else if a<0. { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-            let text = action.label(self);
-            let mut font = FontId::proportional(16.*scale);
-            let width = p.layout_no_wrap(text.into(),font.clone(),WHITE).size().x;
-            let available = if top { rect.width()*0.5 } else { rect.width()*0.5-(at.x-c.x).abs()-6. };
-            font.size *= (available/width.max(1.)).clamp(0.45,1.);
-            for offset in [vec2(0.,2.),vec2(0.,-1.),vec2(-1.,0.),vec2(1.,0.)] {
-                p.text(at+offset,align,text,font.clone(),faded(Color::from_black_alpha(135)));
-            }
-            p.text(at,align,text,font,if hot { faded(WHITE) } else { faded(Color::from_gray(223)) });
-            keycap(p,c+d*(inner+1.*scale),&(i+1).to_string(),11.*scale,if hot { faded(INK) } else { faded(DIM) },
-                   if hot { faded(WHITE) } else { faded(INK) });
+            // Change the whole button immediately. Only its size eases into place.
+            let grow = if hot { 5. * scale * lift } else { 0. };
+            let fill = if hot {
+                [accent, accent.lerp_to_gamma(Color::WHITE, 0.12)]
+            } else {
+                [Color::from_rgb(43, 51, 64), Color::from_rgb(62, 74, 90)]
+            };
+            sector(p, c, a, span, [inner, outer + grow], fill.map(faded));
+            let ink = faded(if hot { INK } else { WHITE });
+            let pos = c + d * (mid + grow * 0.5);
+            let size = (36. * scale + grow * 0.6).min(mid * span * 0.80);
+            let (icon, turn) = action.icon(self).map(|i| (i, 0))
+                .unwrap_or_else(|| action.action.glyph(obj, self));
+            icon.paint_stroked(p, Rect::from_center_size(pos, Vec2::splat(size)),
+                Stroke::new((size * 0.068).max(1.3), ink), turn);
+
+            let at = c + d * label_radius;
+            let (align, width) = if a.abs() < 0.001 {
+                let width = if count == 1 { 300. * scale } else { 2. * label_radius * step.sin() - 24. * scale };
+                (egui::Align::Center, width)
+            } else {
+                let side = if a < 0. { egui::Align::Max } else { egui::Align::Min };
+                (side, rect.width() * 0.5 - (at.x - c.x).abs() - 16. * scale)
+            };
+            caption(p, at, align, action.label(self), 16. * scale, width.clamp(1., 300. * scale),
+                faded(if hot { accent } else { WHITE }), true);
         }
-        if selected.is_some() {
-            let a = self.selection.indicator(count,now,motion);
-            let d = direction(a);
-            let half = d.rot90()*6.*scale;
-            let tip = c+d*(outer+4.*scale);
-            sector(p,c,a,span-0.045,[outer-2.*scale,outer+2.*scale],[faded(accent);2]);
-            p.add(egui::Shape::convex_polygon(vec![tip+half,tip-half,tip-d*9.*scale],faded(accent),Stroke::NONE));
-        }
-        let center = |y: f32, text: &str, size: f32, ink: Color| {
-            let mut font = FontId::proportional(size*scale);
-            let width = p.layout_no_wrap(text.into(),font.clone(),ink).size().x;
-            font.size *= (inner*1.75/width.max(1.)).min(1.);
-            p.text(c+vec2(0.,y*scale),Align2::CENTER_CENTER,text,font,faded(ink));
+
+        let center = |y: f32, text: &str, size: f32, width: f32, ink: Color| {
+            caption(p, c + vec2(0., y * scale), egui::Align::Center, text,
+                size * scale, width * scale, faded(ink), false);
         };
-        let title=self.object_title(obj);
-        if let Some(action) = hover {
-            center(-23.,&title,14.,DIM);
-            center(3.,action.label(self),23.,WHITE);
-            let confirm = if russian() { "ЛКМ  /  Enter" } else { "Click  /  Enter" };
-            center(34.,confirm,12.5,DIM);
+        let title = self.object_title(obj);
+        if let Some(i) = selected {
+            center(-45., &title, 14., 138., DIM);
+            center(0., actions[i].label(self), 21., 168., WHITE);
+            center(45., if russian() { "ЛКМ  /  Enter" } else { "Click  /  Enter" }, 14., 142., DIM);
         } else {
-            center(-7.,&title,22.,WHITE);
-            center(18.,if russian() { "Выбери действие" } else { "Choose action" },13.,DIM);
+            center(-16., &title, 21., 160., WHITE);
+            center(26., if russian() { "Выбери действие" } else { "Choose action" }, 15., 154., DIM);
         }
-        let at = c+vec2(0.,123.*scale);
-        keycap(p,at-vec2(30.*scale,0.),"Esc",12.*scale,faded(WHITE),faded(INK));
-        p.text(at-vec2(4.*scale,0.),Align2::LEFT_CENTER,if russian() { "Назад" } else { "Back" },
-            FontId::proportional(14.*scale),faded(WHITE));
-        if self.selection.cursor.length()>outer*0.1 {
-            let d = self.selection.cursor.normalized();
-            p.circle_filled(c+d*(inner-17.*scale),2.6*scale,faded(WHITE));
+        if count <= 8 {
+            center(132., if russian() { "Esc  Отмена" } else { "Esc  Cancel" }, 13., 112., DIM);
+        } else {
+            center(132., "Esc", 14., 48., DIM);
         }
     }
 }

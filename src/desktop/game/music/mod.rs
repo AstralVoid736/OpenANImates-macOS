@@ -90,6 +90,8 @@ impl Speaker {
         self.seeking=None;
     }
 
+    pub fn playing(&self)->bool { self.status.playing }
+
     pub fn level(&self)->f32 {
         if self.status.playing { 0.44+0.56*self.status.peak.min(1.) }
         else if self.visible { 0.41 } else { 0. }

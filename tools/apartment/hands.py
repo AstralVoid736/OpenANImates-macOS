@@ -24,6 +24,17 @@ def finger(joints,width):
     tube(path,radii,skin,10)
     bulb(pts[-1]-d*width*.44,(width*.72,width*.65,width*.81),skin,10,7)
 
+def digit(number,joints,width,plate=None):
+    # Tag the complete finger, including the nail. A spatial mask splits
+    # adjacent fingers at the webbing and on either side of the pinch.
+    coords = groups[group][3]
+    start = len(coords)
+    finger(joints,width)
+    if plate is not None:
+        centre,angle = plate
+        bulb(centre,(width*.56,.00135,width*.66),nail,12,7,R("X",angle))
+    coords[start:] = [(float(number),-1.)]*(len(coords)-start)
+
 part("Grip")
 wrist((.119,.001,.038),(.134,-.017,.082))
 bulb((.114,-.002,.019),(.021,.043,.049),skin,20,13,R("Y",.14))
@@ -53,14 +64,18 @@ finger([(.073,.008,.038),(.051,.022,.048),(.026,.029,.059),(.003,.031,.064),(-.0
 bulb((-.005,.033,.071),(.007,.0058,.0017),nail,12,8)
 
 part("Point")
-wrist((.03,-.014,.133),(.041,-.029,.184))
-bulb((.024,-.009,.111),(.044,.022,.054),skin,22,14,R("X",.2))
-for i in range(4):
-    x = i*.019
-    bend = [0,.012,.02,.027][i]
-    finger([(x,-.008,.093),(x,-.002,.063),(x,-bend,.032+bend),(x,-bend*1.68,.016+1.3*bend),(x,-bend*2.15,.005+bend*1.65)],.0095-.00062*i)
-    bulb((x,.006-bend*1.96,.011+bend*1.56),(.005,.0015,.008),nail,10,6)
-finger([(.01,-.014,.135),(-.012,-.022,.119),(-.026,-.021,.09),(-.029,-.014,.067)],.012)
+wrist((.029,-.009,.134),(.036,-.018,.179))
+bulb((.025,-.006,.108),(.044,.022,.052),skin,22,14,R("X",.09))
+bulb((.008,-.015,.113),(.026,.019,.027),skin,18,12)
+digit(1,[(.001,-.002,.087),(-.001,.003,.047),(0,.003,.022),(0,0,.003)],
+      .0095,((0,.008,.01),-.14))
+for i in range(3):
+    x=.02+i*.0175
+    back=[0,.004,.014][i]
+    finger([(x,-.004,.088),(x,-.013,.061+back),(x-.003,-.037,.061+back),
+            (x-.006,-.043,.08+back),(x-.009,-.035,.092+back)],.0092-.00055*i)
+finger([(.005,-.014,.129),(-.011,-.024,.107),(-.012,-.033,.085),
+        (.001,-.037,.067),(.012,-.035,.062)],.011)
 
 # Seated pose, facing -Z. Origin projects the hips onto the floor. Profiles run
 # from heel to toe, or from the pelvis over the knee to the ankle.
@@ -117,24 +132,29 @@ for s in (-1,1):
     finger([(s*.119,.774,-.226),(s*.091,.759,-.245),
             (s*.081,.743,-.261),(s*.078,.73,-.28)],.0118)
 
-# Open fingers for strokes. Local +Z points from the contacted surface to the wrist.
+# +Y faces out of the contacted surface. Local +Z runs towards the wrist.
 part("Palm")
-wrist((.039,-.026,.099),(.055,-.042,.149))
-bulb((.027,-.012,.075),(.045,.022,.053),skin,22,14,R("X",.32))
+wrist((.026,.001,.123),(.03,.009,.166))
+bulb((.022,.001,.098),(.044,.019,.052),skin,24,16,R("X",-.08))
+bulb((.004,-.007,.102),(.024,.017,.032),skin,20,13)
+bulb((.024,.001,.067),(.041,.014,.023),skin,20,12)
 for i in range(4):
-    x = -.006+.019*i
-    tip = [.004,.002,.006,.017][i]
-    finger([(x,0,.065),(x-.005,.009,.038),(x-.008,.007,tip+.013),
-            (x-.012,.001,tip)],.0095-.00052*i)
-    bulb((x-.009,.008,tip+.006),(.005,.0015,.006),nail,10,6)
-finger([(.012,-.018,.103),(-.012,-.026,.082),(-.032,-.023,.05),(-.037,-.014,.028)],.0114)
+    x = -.005+.0186*i
+    splay = [-.005,-.001,.001,.005][i]
+    tip = [.006,.001,.007,.019][i]
+    w = [.0091,.0093,.0086,.0077][i]
+    digit(i+1,[(x,0,.072),(x+splay*.48,.002,.033+tip*.54),
+               (x+splay*.82,-.001,tip+.014),(x+splay,-.005,tip)],w,
+          ((x+splay,-.003+.74*w,tip+.006),-.27))
+digit(5,[(.007,-.009,.11),(-.015,-.012,.089),(-.032,-.013,.066),
+         (-.039,-.013,.044)],.011,((-.037,-.005,.051),0.))
 
 # Index and thumb meet at the selected seam, with the other fingers loosely curled.
 part("Pinch")
 wrist((.048,-.034,.112),(.061,-.049,.163))
 bulb((.041,-.027,.088),(.041,.024,.05),skin,22,14,R("Y",.18))
-finger([(.02,-.018,.061),(.013,.01,.036),(.006,.013,.012),(0,.008,.003)],.009)
-finger([(.015,-.034,.093),(-.01,-.044,.063),(-.012,-.031,.029),(0,-.011,.005)],.011)
+digit(1,[(.02,-.018,.061),(.013,.01,.036),(.006,.013,.012),(0,.008,.003)],.009)
+digit(5,[(.015,-.034,.093),(-.01,-.044,.063),(-.012,-.031,.029),(0,-.011,.005)],.011)
 for i in range(3):
     x = .037+.017*i
     finger([(x,-.014,.064),(x,-.018,.037+i*.007),

@@ -143,7 +143,7 @@ impl Expression {
         }
         Ok(out)
     }
-    pub(super) fn strength_for(name: &str, s: &Companion, gaze: Vec3) -> f32 {
+    pub(super) fn strength_for(name: &str, s: &Companion, gaze: Vec3, ease_eyes: f32) -> f32 {
         let low = name.to_ascii_lowercase();
         let key = low.as_str();
         let r = s.reaction();
@@ -177,11 +177,11 @@ impl Expression {
         let warmth = (s.affection * 2.5).min(1.);
         let warmth = warmth * warmth * (3. - 2. * warmth);
         let pet = match key {
-            "blink" | "blinkleft" | "blinkright" | "eyeblinkleft" | "eyeblinkright" => 1.0 * warmth,
+            "blink" | "blinkleft" | "blinkright" | "eyeblinkleft" | "eyeblinkright" => (1. - ease_eyes) * warmth,
             "eyesquintleft" | "eyesquintright" => 0.35 * warmth,
             "mouthsmileleft" | "mouthsmileright" => 0.42 * warmth,
             "blush" => 0.65 * s.affection,
-            "happy" => 0.7 * warmth,
+            "happy" => (0.70 - 0.34 * ease_eyes) * warmth,
             "ih" => 0.16 * warmth,
             _ => 0.,
         };

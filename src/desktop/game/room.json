@@ -7,9 +7,18 @@
   "walk_mps": 1.95,
   "sprint_mps": 3.6,
   "reach_m": 1.85,
-  "agent_mps": 0.79,
-  "agent_stride_m": 0.86,
+  "agent_mps": 1.14,
+  "agent_stride_m": 1.01,
   "agent_pause_seconds": 3.5,
+  "agent_routine": [
+    { "target": "window", "action": "walk" },
+    { "target": "player", "action": "look" },
+    { "target": "chess", "action": "walk" },
+    { "target": "speaker", "action": "look" },
+    { "target": "bed_cabinet", "action": "walk" },
+    { "target": "room", "action": "wait" },
+    { "target": "desk", "action": "walk" }
+  ],
   "wheel": {
     "scale": 1.0,
     "accent": [255, 195, 100],

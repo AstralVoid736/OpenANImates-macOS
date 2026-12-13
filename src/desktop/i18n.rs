@@ -301,6 +301,12 @@ fn lookup_exact(ru: &str) -> Option<&'static str> {
         "Режим по умолчанию (без внешнего пакета)" => "Default Mode (No External Package)",
         "Модель по текущему наряду" => "Model by Active Outfit",
         "Поведение" => "Behavior",
+        "LLM выбирает действия в квартире" => "Let the LLM choose apartment activities",
+        "Экономный режим. Сценарии ведут быт и играют в шахматы. Агент по-прежнему отвечает и выполняет просьбы через DSH." => "Economy mode. Local scripts handle daily routines and chess. You can still chat and ask for actions through DSH.",
+        "Для самостоятельных решений выбери встроенный DSH и модель. Пока работают локальные сценарии." => "Select the built-in DSH and a model to enable autonomous decisions. Local scripts are running for now.",
+        "В открытой комнате агент сам выбирает занятия. Запрос к модели до одного раза в 45 секунд и один на ход чёрных. Возможны расходы на API." => "While the room is open, the companion chooses activities. Up to one model request every 45 seconds plus one per Black move. API charges may apply.",
+        "ani-apartment · Квартира" => "ani-apartment · Apartment",
+        "В игровом режиме DSH" => "In game mode with DSH",
         "Следить взглядом за курсором" => "Look at Cursor",
         "Когда включено, персонаж следит глазами и головой за курсором при наведении." => "When enabled, the character tracks the cursor with eyes and head.",
 

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "id": "quiet_nod",
+  "name": {"ru":"Тихий кивок","en":"Quiet nod"},
+  "anchor": "player",
+  "requires": ["neck","head"],
+  "distance": 1.04,
+  "start": "nod",
+  "exit": "release",
+  "tempo": true,
+  "states": {
+    "nod": {
+      "name": {"ru":"Кивнуть","en":"Nod"},
+      "motion": "animations/nod.json",
+      "hold": true,
+      "links": ["nod"],
+      "blend": 0.18,
+      "gaze": 0.15
+    },
+    "release": {
+      "name": {"ru":"Отпустить позу","en":"Relax"},
+      "duration": 0.57,
+      "blend": 0.28
+    }
+  }
+}

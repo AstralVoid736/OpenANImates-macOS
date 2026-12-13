@@ -183,12 +183,14 @@ fn command(
     cmd.args(&cfg.args);
     cmd.env_remove("OPENANIMATES_MEMORY_BRIDGE")
         .env_remove("OPENANIMATES_AVATAR_BRIDGE")
+        .env_remove("OPENANIMATES_APARTMENT_BRIDGE")
         .env_remove("OPENANIMATES_DSH_API_KEY")
         .env_remove("OPENANIMATES_MEMORY_COMMAND");
     if let Some(bridge) = memory {
         if bridge.has_memory(){cmd.env("OPENANIMATES_MEMORY_BRIDGE", &bridge.descriptor)
             .env("OPENANIMATES_MEMORY_COMMAND", &bridge.cli);}
         if bridge.has_avatar(){cmd.env("OPENANIMATES_AVATAR_BRIDGE",&bridge.descriptor);}
+        if bridge.has_apartment(){cmd.env("OPENANIMATES_APARTMENT_BRIDGE",&bridge.descriptor);}
     }
     let cwd = if cfg.stock() {
         let dir = fs::canonicalize(dir).map_err(io_err)?;
@@ -651,6 +653,7 @@ struct SessionKey {
     model: String,
     has_memory: bool,
     has_avatar: bool,
+    has_apartment: bool,
     has_desktop: bool,
 }
 
@@ -672,12 +675,13 @@ impl LiveSession {
         let _guard = lock(&key.dir).await?;
         let state_path = key.dir.join("session.json");
         let mut state = identity(&state_path)?;
-        let bridge = (key.has_memory || key.has_avatar)
+        let bridge = (key.has_memory || key.has_avatar || key.has_apartment)
             .then(|| {
                 Bridge::persistent(
                     &key.dir,
                     key.has_memory,
                     key.has_avatar,
+                    key.has_apartment,
                     key.cfg.desktop_launcher,
                 )
             })
@@ -783,6 +787,7 @@ impl DaemonHandle {
         model: String,
         has_memory: bool,
         has_avatar: bool,
+        has_apartment: bool,
     ) {
         let key = SessionKey {
             cfg,
@@ -790,6 +795,7 @@ impl DaemonHandle {
             model,
             has_memory,
             has_avatar,
+            has_apartment,
             has_desktop: false,
         };
         let _ = self.tx.send(DaemonMsg::Warmup { key });
@@ -809,6 +815,7 @@ impl DaemonHandle {
             .as_ref()
             .is_some_and(|m| m.settings.allows(m.channel));
         let has_avatar = memory.as_ref().is_some_and(|m| m.avatar.is_some());
+        let has_apartment = memory.as_ref().is_some_and(|m| m.apartment.is_some());
         #[cfg(all(feature = "desktop", target_os = "linux"))]
         let has_desktop = memory.as_ref().is_some_and(|m| m.desktop.is_some());
         #[cfg(not(all(feature = "desktop", target_os = "linux")))]
@@ -819,6 +826,7 @@ impl DaemonHandle {
             model: model.to_owned(),
             has_memory,
             has_avatar,
+            has_apartment,
             has_desktop,
         };
         let (reply_tx, reply_rx) = oneshot::channel();

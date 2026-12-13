@@ -11,12 +11,17 @@ struct Ear {
     right: Vec3,
     window: &'static str,
     opening: f32,
+    street: Vec3,
+    cutoff: f32,
     pouring: Option<Vec3>,
+    water: &'static str,
+    bath_gain: f32,
 }
 
 impl Default for Ear {
     fn default() -> Self {
-        Self { eye:Vec3::ZERO, right:Vec3::X, window:"", opening:0., pouring:None }
+        Self { eye:Vec3::ZERO, right:Vec3::X, window:"", opening:0.,
+            street:super::WINDOW, cutoff:18_000., pouring:None, water:"", bath_gain:1. }
     }
 }
 
@@ -25,14 +30,15 @@ enum Cue {
     Sound(String, Option<Vec3>),
     Outside(&'static str),
     Pour(Vec3),
+    Water(&'static str,Vec3,f32),
     #[cfg(feature = "room-dev")]
     Refresh,
 }
-pub(super) struct Audio {
+pub(in crate::ui) struct Audio {
     events: SyncSender<Cue>,
     listener: Listener,
     requested: &'static str,
-    pub music: super::music::Bus,
+    pub(super) music: super::music::Bus,
 }
 
 impl Drop for Audio {
@@ -40,15 +46,7 @@ impl Drop for Audio {
 }
 
 impl Audio {
-    pub fn start(reference: listening::Reference) -> Self {
-        let audio=Self::for_contact(reference);
-        for cue in ["Footstep","RugStep","Grip","HumanGrip","HumanTouch","HairTouch","ClothGrip","NylonPinch","Slap","WheelOpen","WheelChoose"] {
-            audio.prepare_name(cue);
-        }
-        audio
-    }
-
-    pub fn for_contact(reference: listening::Reference) -> Self {
+    pub fn open(reference: listening::Reference) -> Self {
         let (events, rx) = mpsc::sync_channel(16);
         let listener = Arc::new(Mutex::new(Ear::default()));
         let music = super::music::Bus::default();
@@ -63,13 +61,22 @@ impl Audio {
         Self { events, listener, requested:"", music }
     }
 
-    pub fn listener(&self, eye: Vec3, right: Vec3) {
+    pub(super) fn start(reference: listening::Reference) -> Self {
+        let audio=Self::open(reference);
+        for cue in ["Footstep","RugStep","Grip","HumanGrip","HumanTouch","HairTouch","ClothGrip","NylonPinch","Slap","ToyHammer","WheelOpen","WheelChoose"] {
+            audio.prepare_name(cue);
+        }
+        audio
+    }
+
+    pub(super) fn listener(&self, eye: Vec3, right: Vec3) {
         let mut ear=self.listener.lock().unwrap();
         ear.eye=eye;
         ear.right=right;
     }
 
-    pub fn ambience(&mut self, hour:f32, opening:f32, curtain:f32, pouring:Option<Vec3>) {
+    pub(super) fn ambience(&mut self, hour:f32, opening:f32, curtain:f32, home:&super::home::Home,
+        pouring:Option<Vec3>, water:&super::bath::Water) {
         let scene=if opening<=0. { "" } else if (5.0..9.0).contains(&hour) { "CityMorning" }
             else if (9.0..17.5).contains(&hour) { "CityDay" }
             else if (17.5..21.5).contains(&hour) { "CityDusk" } else { "CityNight" };
@@ -77,8 +84,17 @@ impl Audio {
         if self.requested!=scene && (scene.is_empty() || self.events.try_send(Cue::Outside(scene)).is_ok()) {
             self.requested=scene;
         }
-        ear.opening=opening.sqrt()*(1.-0.42*curtain);
+        let (source,transmission,cutoff)=home.street(ear.eye);
+        ear.street=source;
+        ear.cutoff=cutoff;
+        ear.opening=opening.sqrt()*(1.-0.42*curtain)*transmission;
         ear.window=self.requested;
+        ear.bath_gain=home.bath_transmission(ear.eye);
+        if let Some((name,at,offset))=water.flow() {
+            if ear.water!=name && self.events.try_send(Cue::Water(name,at,offset)).is_ok() {
+                ear.water=name;
+            }
+        } else { ear.water=""; }
         if let Some(at)=pouring {
             if ear.pouring.is_none() && self.events.try_send(Cue::Pour(at)).is_err() { return; }
         }
@@ -94,7 +110,7 @@ impl Audio {
     }
 
     #[cfg(feature = "room-dev")]
-    pub fn refresh(&mut self, reference: &listening::Reference) {
+    pub(super) fn refresh(&mut self, reference: &listening::Reference) {
         self.requested="";
         if matches!(self.events.try_send(Cue::Refresh), Err(mpsc::TrySendError::Disconnected(_))) {
             // A sound folder may have been added after the initial startup.
@@ -102,13 +118,16 @@ impl Audio {
         }
     }
 
-    pub fn prepare(&self, object: super::Object) {
+    pub(super) fn prepare(&self, object: super::Object) {
         use super::Object::*;
         let cues: &[&'static str] = match object {
             Chair => &["OfficeChairSitDown","OfficeChairStandUp","OfficeChairPull","OfficeChairPush"],
             Mug => &["MugPickUpDesk","DrinkGulp","MugSetDownDesk"],
-            Bed => &["BedSitDown","BedLieDown","BedRollOver","BedRise"],
-            Curtain => &["CurtainOpen","CurtainClose"],
+            Bed | Sofa => &["BedSitDown","BedLieDown","BedRollOver","BedRise"],
+            Bath => &["BathFill","BathDrain","BathRimSit","BathStepIn","BathEnter","BathLift",
+                "BathSplash","BathPlop","BathBob","DuckQuack","DucklingQuack"],
+            Toilet => &["BathSeatSit","BathSeatRise"],
+            Curtain | HallCurtain => &["CurtainOpen","CurtainClose"],
             Window(_) => &["Latch","WindowSashOpen","WindowSashClose"],
             Game(_) | Book(_) => &["GameBox","BookSetDownDeskSoft"],
             Kit(0) => &["Grip","Ashtray","Snuff"],
@@ -116,12 +135,14 @@ impl Audio {
             Kit(_) => &["Grip","Pack"],
             Cigarette => &["LighterFlip","Spark","LighterShut","Draw","Snuff"],
             Beanbag(_) => &["BagSit","BagRise"],
-            Closet => &["ClosetOpen","ClosetClose"],
+            Door(1) => &["BathDoorOpen","BathDoorClose","BathTileStep"],
+            Closet | Door(_) => &["ClosetOpen","ClosetClose"],
             Drawer(_) => &["DrawerOpen","DrawerClose"],
-            Lamp | CeilingSwitch => &["LightRemoteSwitchOn"],
+            Light(3) => &["BathLightOn","BathLightOff"],
+            Lamp | CeilingSwitch | Light(_) => &["LightRemoteSwitchOn"],
             Tower => &["PowerButton"],
             Remote => &["Grip","RemoteButton"],
-            BedCabinet | Desk => &["RemoteSetDown","MugSetDownDesk"],
+            BedCabinet | Desk | CoffeeTable | Kitchen | DiningTable => &["RemoteSetDown","MugSetDownDesk"],
             _ => &[],
         };
         for &name in cues { self.prepare_name(name); }
@@ -165,13 +186,12 @@ fn index(dir: &Path, depth: usize, bank: &mut HashMap<String,Takes>) {
 fn library(dir: &Path) -> HashMap<String,Takes> {
     let mut bank=HashMap::new();
     index(dir,4,&mut bank);
-    // The desktop tears down its output between interactions. Vary the
-    // first sample as well as cycling takes within an open stream.
+    // Vary the first take as well as cycling takes within an open stream.
     let seed=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default().as_micros() as usize;
     for (name,takes) in &mut bank {
         takes.files.sort_by(|a,b| a.path.cmp(&b.path));
-        if contact_level(name).is_some() { takes.next=seed%takes.files.len(); }
+        if authored_level(name).is_some() { takes.next=seed%takes.files.len(); }
     }
     // HFV1 records several movements per take. Cut the final shoe impacts
     // and isolated cloth movements, in ms. A dedicated WAV always wins.
@@ -213,6 +233,7 @@ fn library(dir: &Path) -> HashMap<String,Takes> {
     for (cue,source) in [("RugStep","Footstep"),("Shuffle","Footstep"),("WheelOpen","PhoneTap"),("WheelChoose","PhoneTapFast"),
         ("MonitorSwitch","LightRemoteSwitchOn"),("PowerButton","LightRemoteSwitchOn"),("MonitorCursor","PhoneTap"),
         ("RemoteButton","LightRemoteSwitchOn"),("RemoteSetDown","PhoneSetDownDesk"),
+        ("DucklingQuack","DuckQuack"),("DuckQuack","DucklingQuack"),
         ("Jump","Footstep"),("RugLand","Footstep"),("Land","Footstep"),("BagRise","BedRise"),
         ("LighterShut","LighterFlip"),("Ashtray","SmallPlateSetDown"),("Snuff","GripShift"),("Draw","HairStroke"),("GameBox","BookPickUpDesk")] {
         if !bank.contains_key(cue) {
@@ -242,12 +263,20 @@ fn run(rx: Receiver<Cue>, listener: Listener, reference: listening::Reference,
     }.map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     let mut cache: HashMap<(String,Take),Arc<Clip>> = HashMap::new();
+    let mut toy = None;
     let mut samples = 0;
     for event in rx {
-        let (name,source,outside,pour) = match event {
+        let mut water="";
+        let mut offset=0.;
+        let (mut name,source,outside,pour) = match event {
             Cue::Sound(name,source) => (name,source,"",false),
             Cue::Outside(scene) => (scene.into(),Some(super::WINDOW),scene,false),
             Cue::Pour(at) => ("Pour".into(),Some(at),"",true),
+            Cue::Water(key,at,progress) => {
+                water=key;
+                offset=progress;
+                (key.into(),Some(at),"",false)
+            }
             #[cfg(feature = "room-dev")]
             Cue::Refresh => {
                 bank = root().map(|dir| library(&dir)).unwrap_or_default();
@@ -256,7 +285,36 @@ fn run(rx: Receiver<Cue>, listener: Listener, reference: listening::Reference,
                 continue;
             }
         };
+        let bath=source.is_some_and(|p|super::home::zone(p)=="bathroom")
+            && !matches!(name.as_str(),"BathDoorOpen"|"BathDoorClose");
+        if bath {
+            let tile=match name.as_str() {
+                "Footstep"=>"BathTileStep", "Shuffle"=>"BathTileTurn",
+                "Jump"=>"BathTileJump", "Land"=>"BathTileLand", _=>"",
+            };
+            if !tile.is_empty() && bank.contains_key(tile) {name=tile.into();}
+        }
+        // Older libraries still have the ordinary fixtures. Decode them with
+        // their own transient settings, never as a complete bath recording.
+        if !bank.contains_key(&name) {
+            let fallback=match name.as_str() {
+                "BathDoorOpen"=>"ClosetOpen", "BathDoorClose"=>"ClosetClose",
+                "BathLightOn"|"BathLightOff"=>"LightRemoteSwitchOn",
+                "BathRimSit"|"BathRimRise"|"BathSeatSit"|"BathSeatRise"=>"SoftTouch",
+                "BathWashStart"|"BathEmbrace"=>"HumanTouch",
+                "BathEnter"|"BathExit"|"BathPlop"|"BathLift"|"BathDucks"=>"BathSplash",
+                _=>"",
+            };
+            if !fallback.is_empty() {name=fallback.into();}
+        }
         let Some(takes) = bank.get_mut(&name) else {
+            if name=="ToyHammer" {
+                if let Some(source)=source {
+                    let clip=Arc::clone(toy.get_or_insert_with(|| Arc::new(toy_fallback())));
+                    let _=tx.try_send(Voice { clip, source, cursor:0., outside, pour, water, bath, low:0., fade:1. });
+                }
+                continue;
+            }
             #[cfg(feature = "room-dev")]
             if source.is_none() { eprintln!("Unknown room WAV cue: {name}"); }
             continue;
@@ -286,7 +344,9 @@ fn run(rx: Receiver<Cue>, listener: Listener, reference: listening::Reference,
             v
         };
         if let Some(source) = source {
-            let voice=Voice { clip, source, cursor:0., outside, pour, fade:if outside.is_empty() { 1. } else { 0. } };
+            let cursor=if offset>0.04 { offset as f64*(clip.data.len()-1) as f64 } else { 0. };
+            let fade=if outside.is_empty() && cursor==0. { 1. } else { 0. };
+            let voice=Voice { clip, source, cursor, outside, pour, water, bath, low:0., fade };
             if outside.is_empty() { let _=tx.try_send(voice); }
             else if tx.send(voice).is_err() { break; }
         }
@@ -300,15 +360,33 @@ struct Clip {
     #[cfg(feature = "room-dev")]
     modified: Option<std::time::SystemTime>,
 }
-struct Voice {
-    clip: Arc<Clip>, source: Vec3, cursor: f64, outside:&'static str, pour:bool, fade:f32,
+
+// Keep the toy usable on installs without the optional field recordings.
+fn toy_fallback() -> Clip {
+    let rate=24_000;
+    let data=(0..rate/4).map(|i| {
+        let t=i as f32/rate as f32;
+        let u=(t-0.013).max(0.);
+        let puff=(std::f32::consts::TAU*(194.*t-490.*t*t)).sin()*(-62.*t).exp();
+        let phase=std::f32::consts::TAU*(1070.*u+112.*(1.-(-39.*u).exp())*u-1450.*u*u);
+        let reed=phase.sin()+0.18*(2.*phase).sin();
+        0.13*puff+0.094*reed*(1.-(-210.*u).exp())*(-19.*u).exp()
+    }).collect();
+    Clip { rate, data, #[cfg(feature="room-dev")] modified:None }
 }
 
-fn contact_level(name:&str) -> Option<f32> {
+struct Voice {
+    clip: Arc<Clip>, source: Vec3, cursor: f64, outside:&'static str, pour:bool, fade:f32, low:f32,
+    water:&'static str, bath:bool,
+}
+
+fn authored_level(name:&str) -> Option<f32> {
     Some(match name {
         "HumanGrip"=>0.062, "HumanTouch"=>0.051, "Murmur"=>0.082,
         "ClothGrip"=>0.056, "ClothPull"=>0.061, "ClothRelease"=>0.043,
         "NylonPinch"=>0.049, "CarryShift"=>0.102,
+        "DuckQuack"|"DucklingQuack"|"ToyHammer"=>0.15,
+        _ if name.starts_with("Bath")=>0.40,
         _=>return None,
     })
 }
@@ -354,9 +432,8 @@ fn decode(take: &Take, name: &str) -> Option<Clip> {
             i32::from_le_bytes(raw) as f32 / 2147483648.
         }).sum::<f32>() / channels as f32
     }).collect();
-    // Keep the soft onset and tail of authored hand/voice takes. The
-    // transient picker for switches would turn these into clicks.
-    let level=contact_level(name);
+    // Authored takes already include the attack, movement and decay.
+    let level=authored_level(name);
     if let Some(ceiling)=level {
         let peak=data.iter().fold(0f32,|a,x| a.max(x.abs()));
         let gain=(ceiling/peak.max(0.00001)).min(1.);
@@ -458,11 +535,13 @@ fn output<T: SizedSample + FromSample<f32>>(device: &cpal::Device, cfg: cpal::St
         while let Ok(voice) = rx.try_recv() {
             if voice.pour {
                 active.retain(|v:&Voice| !v.pour);
+            } else if !voice.water.is_empty() {
+                active.retain(|v:&Voice| v.water!=voice.water);
             } else if !voice.outside.is_empty() {
                 active.retain(|v:&Voice| v.outside!=voice.outside);
             }
             if active.len() == 16 {
-                let index=active.iter().position(|v| v.outside.is_empty()).unwrap_or(0);
+                let index=active.iter().position(|v| v.outside.is_empty() && v.water.is_empty()).unwrap_or(0);
                 active.swap_remove(index);
             }
             active.push(voice);
@@ -474,10 +553,14 @@ fn output<T: SizedSample + FromSample<f32>>(device: &cpal::Device, cfg: cpal::St
             mix.fill([0.;2]);
             for v in &mut active {
                 if v.pour { v.source=camera.pouring.unwrap_or(v.source); }
-                let d = v.source - camera.eye;
                 let looping=!v.outside.is_empty();
+                let d = if looping { camera.street } else { v.source } - camera.eye;
+                let wall=if v.bath { camera.bath_gain } else { 1. };
+                let cutoff=if looping { camera.cutoff } else { 520.+17_480.*wall*wall*wall };
+                let alpha=if looping || wall<1. { 1.-(-std::f32::consts::TAU*cutoff/rate as f32).exp() } else { 1. };
                 let pan = d.normalize_or_zero().dot(camera.right).clamp(-1.,1.) * if looping { 0.53 } else { 1. };
-                let gain = if looping { 0.78/(1.+0.068*d.length_squared()) } else { 0.86 / (1. + 0.36*d.length_squared()) };
+                let gain = if looping { 0.78 } else { 0.86*wall / (1. + 0.36*d.length_squared()) };
+                let stop=fresh && ((v.pour && camera.pouring.is_none()) || (!v.water.is_empty() && v.water!=camera.water));
                 let target=if v.outside==camera.window { camera.opening } else { 0. };
                 let left = gain * (0.5-0.45*pan).sqrt();
                 let right = gain * (0.5+0.45*pan).sqrt();
@@ -486,14 +569,20 @@ fn output<T: SizedSample + FromSample<f32>>(device: &cpal::Device, cfg: cpal::St
                     if looping {
                         if v.cursor as usize+1>=v.clip.data.len() { v.cursor-= (v.clip.data.len()-1) as f64; }
                         v.fade += (target-v.fade).clamp(-3.5/rate as f32,1.3/rate as f32);
-                    } else if v.pour && fresh && camera.pouring.is_none() {
+                    } else if stop {
                         v.fade=(v.fade-18./rate as f32).max(0.);
                         if v.fade==0. { break; }
+                    } else if v.fade<1. {
+                        v.fade=(v.fade+62./rate as f32).min(1.);
                     }
                     let i = v.cursor as usize;
                     if i+1 >= v.clip.data.len() { break; }
                     let a = v.clip.data[i];
-                    let sample = (a + (v.clip.data[i+1]-a)*v.cursor.fract() as f32)*v.fade;
+                    let mut sample = (a + (v.clip.data[i+1]-a)*v.cursor.fract() as f32)*v.fade;
+                    if alpha<1. {
+                        v.low+=alpha*(sample-v.low);
+                        sample=v.low;
+                    }
                     pair[0] += left*sample;
                     pair[1] += right*sample;
                     v.cursor += step;

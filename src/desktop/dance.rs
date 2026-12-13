@@ -319,10 +319,57 @@ pub struct Sample {
     pub look: Vec2,
 }
 impl Motion {
+    #[cfg(feature="desktop")]
+    pub(super) fn from_bundle(data:Vec<u8>,mapping:&UnityMap)->Result<Self,String> {
+        unity::from_bytes(data,mapping)
+    }
+
     pub(super) fn compatible(&self,rig:&Rig)->bool {
         if self.human.is_some() && !rig.supports_humanoid() {return false;}
         self.rotations.is_empty() && self.translations.is_empty()
             || self.rotations.keys().chain(self.translations.keys()).any(|name|rig.motion_node(name).is_some())
+    }
+
+    #[cfg(feature="desktop")]
+    pub(super) fn retained_size(&self)->usize {
+        self.rotations.values().map(|t|t.times.len()*20).sum::<usize>()
+            +self.translations.values().map(|t|t.times.len()*16).sum::<usize>()
+            +self.expressions.values().map(|t|t.times.len()*8).sum::<usize>()
+            +self.hips.as_ref().map_or(0,|t|t.times.len()*16)+self.look.as_ref().map_or(0,|t|t.times.len()*12)
+            +self.root_translation.as_ref().map_or(0,|t|t.times.len()*16)
+            +self.root_rotation.as_ref().map_or(0,|t|t.times.len()*20)
+            +self.human.as_ref().map_or(0,|(t,_)|t.len()*(4+std::mem::size_of::<humanoid::Pose>()))
+    }
+
+    #[cfg(feature="desktop")]
+    pub(super) fn validate_interaction(&self) -> Result<(),String> {
+        self.validate()?;
+        let names=humanoid::names(true);
+        let legacy=humanoid::names(false);
+        for bone in self.rotations.keys().chain(self.translations.keys()) {
+            if !names.contains(bone) && !legacy.contains(bone)
+                && !bone.strip_prefix('@').is_some_and(|s|s.parse::<u32>().is_ok())
+                && !matches!(bone.as_str(),"leftEye"|"rightEye"|"jaw") {
+                return Err(format!("unknown humanoid bone {bone:?}"));
+            }
+        }
+        for (bone,track) in &self.rotations {
+            if track.values.iter().any(|q|!(0.25..=4.).contains(&Quat::from_array(*q).length_squared())) {
+                return Err(format!("invalid quaternion on {bone}"));
+            }
+        }
+        if self.root_motion!=RootMotion::Locked && self.hips.iter().chain(&self.root_translation)
+            .any(|t|t.values.iter().any(|v|Vec3::from(*v).length_squared()>4.)) {
+            return Err("hips offset exceeds two hip heights".into());
+        }
+        if self.human.as_ref().is_some_and(|(_,poses)|poses.iter().any(|p|
+            p.root.length_squared()>100. || p.muscles.iter().any(|m|m.abs()>5.))) {
+            return Err("humanoid root or muscle out of range".into());
+        }
+        if self.expressions.keys().any(|k|k.is_empty() || k.len()>64 || k.chars().any(char::is_control)) {
+            return Err("invalid expression name".into());
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), String> {

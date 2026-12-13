@@ -45,6 +45,25 @@ pub(super) fn open(
     Ok((motion, sound))
 }
 
+#[cfg(feature = "desktop")]
+pub(super) fn from_bytes(data: Vec<u8>, map: &UnityMap) -> Result<Motion, String> {
+    // Load only the bounded region supplied by the interaction directory.
+    // No adjacent files, scripts, event callbacks or embedded audio.
+    let mut options = unity_rs_core::loader::AssetLoadOptions::default();
+    let limits = &mut options.limits;
+    limits.maximum_nesting_depth = 4;
+    limits.maximum_discovered_files = 32;
+    limits.maximum_expanded_bytes = 32 * 1024 * 1024;
+    limits.maximum_single_entry_bytes = 16 * 1024 * 1024;
+    limits.maximum_reference_index_entries = 32768;
+    limits.maximum_object_metadata_entries = 32768;
+    limits.maximum_object_metadata_index_bytes = 8 * 1024 * 1024;
+    let region = unity_rs_core::source::Region::from_bytes(data);
+    let bundle = Studio::open_region_with_options("motion.bundle", region, options)
+        .map_err(|e| e.to_string())?;
+    select(&bundle, "", map.clip_id, map, true)
+}
+
 fn select(bundle: &Studio, slug: &str, id: Option<i64>, map: &UnityMap, limited: bool)
     -> Result<Motion, String>
 {
