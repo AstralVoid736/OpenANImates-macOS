@@ -7885,11 +7885,22 @@ mod tests {
                     state.advance(800);
                     let rest = wrists(&state);
                     let mut travel = [0_f32; 2];
-                    for _ in 0..48 {
-                        state.advance(500);
-                        for (i, p) in wrists(&state).into_iter().enumerate() {
-                            assert!(p.is_finite());
-                            travel[i] = travel[i].max(rest[i].distance(p));
+                    let mut held = rest;
+                    for _ in 0..4 {
+                        // Sample both the lap and the alternate supports through a full rest.
+                        for _ in 0..5 {
+                            state.advance(5_000);
+                            for (i, p) in wrists(&state).into_iter().enumerate() {
+                                assert!(held[i].distance(p) < 0.02, "{pose:?}, wrist {i} shifted too soon");
+                            }
+                        }
+                        for _ in 0..18 {
+                            state.advance(500);
+                            held = wrists(&state);
+                            for (i, p) in held.into_iter().enumerate() {
+                                assert!(p.is_finite());
+                                travel[i] = travel[i].max(rest[i].distance(p));
+                            }
                         }
                     }
                     for (i, moved) in travel.into_iter().enumerate() {

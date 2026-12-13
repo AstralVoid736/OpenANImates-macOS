@@ -1,5 +1,5 @@
 //! Window and taskbar poses in the avatar's anatomical frame, anchored under the hips.
-use super::{hands, task_anim::envelope, wardrobe, Rig, Trs};
+use super::{hands, task_anim, wardrobe, Rig, Trs};
 use crate::ui::ledge::LedgePose;
 use crate::{Activity, Companion, Effect, Target};
 use glam::{Mat4, Quat, Vec3};
@@ -23,6 +23,26 @@ const ARMS: [[&str; 4]; 2] = [
 fn ease(phase: f32, start: f32, end: f32) -> f32 {
     let t = ((phase - start) / (end - start)).clamp(0., 1.);
     t * t * (3. - 2. * t)
+}
+
+fn resting_hands(started_at: u64, now: u64) -> (f32, f32) {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+    // Jitter both ends of a rest independently, leaving 25–40 s between moves.
+    const REST_MS: u64 = 25_000;
+    const JITTER_MS: u64 = 7_500;
+    const MOVE_MS: u64 = 1_500;
+    const SLOT_MS: u64 = REST_MS + JITTER_MS + MOVE_MS;
+    let elapsed = now.saturating_sub(started_at).saturating_sub(800); // Let the seat settle first.
+    let slot = elapsed / SLOT_MS;
+    let schedule = BuildHasherDefault::<DefaultHasher>::default();
+    let start = REST_MS + schedule.hash_one((started_at, slot)) % (JITTER_MS + 1);
+    let t = task_anim::ease((elapsed % SLOT_MS) as f32, start as f32, (start + MOVE_MS) as f32);
+    let weight = if slot % 2 == 0 { t } else { 1. - t };
+
+    // Return to the lap before swapping wrists. Vary which side goes first in each pair.
+    let lead_first = schedule.hash_one((started_at, slot / 4)) & 1 == 0;
+    if (slot % 4 < 2) == lead_first { (weight, 0.) } else { (0., weight) }
 }
 
 impl Rig {
@@ -63,14 +83,11 @@ impl Rig {
         let cushion = ease(phase, 0.56, 0.77) * (1. - ease(phase, 0.77, 1.)) * weight;
         let idle = ease(phase, 0.78, 1.) * weight;
         let sway = ((state.now() % 4_000) as f32 * std::f32::consts::TAU / 4_000.).sin() * idle;
-        // Stagger the two hands, with a quiet interval before each change of support.
-        let seconds = if style.lying() { 0. } else {
-            (state.now().saturating_sub(style.started_at) % 24_000) as f32 * 0.001
+        let (first, second) = if style.lying() {
+            (0., 0.)
+        } else {
+            resting_hands(style.started_at, state.now())
         };
-        let first = envelope(seconds, [1., 2.55, 4.25, 5.75])
-            + envelope(seconds, [12.2, 13.8, 14.8, 16.4]);
-        let second = envelope(seconds, [6.25, 7.65, 9.1, 10.7])
-            + envelope(seconds, [17.6, 19.1, 21.3, 22.8]);
         let lean = lead * match pose {
             Brace => 0.21 * sit + 0.025 * first * idle,
             Dangle => 0.20 * (first - second) * idle,
@@ -344,7 +361,7 @@ impl Rig {
                         )
                     }
                     Tuck => {
-                        let hug = adjust + 0.32 * (if leading { second } else { first });
+                        let hug = adjust;
                         let shin = knee_pos.lerp(world[ankle].w_axis.truncate(), 0.27)
                             + (forward * 0.105 + out * 0.055) * length;
                         let rest = knee_pos + (up * 0.071 - out * 0.04) * length;
@@ -396,4 +413,22 @@ impl Rig {
             self.world_into(local, world);
         }
     }
+}
+
+#[test]
+fn procedural_ledge_hand_rests_are_long_and_varied() {
+    let mut rests = Vec::new();
+    let mut held_ms = 0_u32;
+    for ms in (800..300_800).step_by(100) {
+        let (first, second) = resting_hands(0, ms);
+        assert!(first == 0. || second == 0.);
+        if first + second == 0. || first + second == 1. {
+            held_ms += 100;
+        } else if held_ms > 0 {
+            rests.push(held_ms);
+            held_ms = 0;
+        }
+    }
+    assert!(rests.len() >= 7 && rests.iter().all(|ms| (25_000..=40_100).contains(ms)), "{rests:?}");
+    assert!(rests.windows(2).any(|pair| pair[0].abs_diff(pair[1]) > 1_000), "{rests:?}");
 }
