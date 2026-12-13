@@ -1,5 +1,5 @@
 //! Window and taskbar poses in the avatar's anatomical frame, anchored under the hips.
-use super::{hands, wardrobe, Rig, Trs};
+use super::{hands, task_anim::envelope, wardrobe, Rig, Trs};
 use crate::ui::ledge::LedgePose;
 use crate::{Activity, Companion, Effect, Target};
 use glam::{Mat4, Quat, Vec3};
@@ -62,8 +62,20 @@ impl Rig {
         let sit = ease(phase, 0.13, 0.82) * weight;
         let cushion = ease(phase, 0.56, 0.77) * (1. - ease(phase, 0.77, 1.)) * weight;
         let idle = ease(phase, 0.78, 1.) * weight;
-        let seconds = (state.now() % 20_000) as f32 * 0.001;
-        let sway = (seconds * std::f32::consts::TAU / 4.).sin() * idle;
+        let sway = ((state.now() % 4_000) as f32 * std::f32::consts::TAU / 4_000.).sin() * idle;
+        // Stagger the two hands, with a quiet interval before each change of support.
+        let seconds = if style.lying() { 0. } else {
+            (state.now().saturating_sub(style.started_at) % 24_000) as f32 * 0.001
+        };
+        let first = envelope(seconds, [1., 2.55, 4.25, 5.75])
+            + envelope(seconds, [12.2, 13.8, 14.8, 16.4]);
+        let second = envelope(seconds, [6.25, 7.65, 9.1, 10.7])
+            + envelope(seconds, [17.6, 19.1, 21.3, 22.8]);
+        let lean = lead * match pose {
+            Brace => 0.21 * sit + 0.025 * first * idle,
+            Dangle => 0.20 * (first - second) * idle,
+            _ => 0.055 * (first - second) * idle,
+        };
 
         // Turn towards the edge before lowering the shoulders. The hips stay over the drop.
         let lie = if style.lying() { ease(phase, 0.23, 0.95) * weight } else { 0. };
@@ -114,10 +126,10 @@ impl Rig {
             Prone => [-0.21, -0.24, -0.38],
             Recline => [-0.32, -0.20, -0.28],
         };
-        for (bone, tilt, prepare) in [
-            ("spine", bends[0], 0.18 * anticipation + 0.035 * cushion),
-            ("chest", bends[1], 0.10 * anticipation + 0.011 * sway),
-            ("neck", bends[2], -0.13 * anticipation),
+        for (bone, tilt, prepare, roll) in [
+            ("spine", bends[0], 0.18 * anticipation + 0.035 * cushion, 0.45 * lean),
+            ("chest", bends[1], 0.10 * anticipation + 0.011 * sway, 0.55 * lean),
+            ("neck", bends[2], -0.13 * anticipation, -0.60 * lean),
         ] {
             let joint = self.bones.get(bone).or_else(|| {
                 if bone == "neck" { self.bones.get("head") } else { None }
@@ -132,7 +144,8 @@ impl Rig {
                     let look = if pose == Prone { -0.68 } else { 0.52 };
                     bend = Quat::from_axis_angle(up.cross(camera_side), look * lie) * bend;
                 }
-                hands::world_delta(self, local, world, i, bend * Quat::from_axis_angle(pitch, prepare));
+                let tilt_sideways = Quat::from_axis_angle(up.cross(side), roll);
+                hands::world_delta(self, local, world, i, tilt_sideways * bend * Quat::from_axis_angle(pitch, prepare));
                 self.world_into(local, world);
             }
         }
@@ -202,13 +215,15 @@ impl Rig {
                         v.y += (foot_pad - v.y) * lie;
                         (v, facing + across * (sign * 0.12), if leading { 0.08 } else { 0.46 })
                     }
-                    Dangle | Brace => (
-                        forward * (upper * (0.94 + stagger * 0.055) + lower * 0.09
-                            + length * 0.026 * sway * stagger)
-                            - up * (upper * 0.15 + lower * 0.96) + out * (length * 0.035),
-                        forward + out * 0.09,
-                        0.28 + stagger * 0.043 * sway,
-                    ),
+                    Dangle | Brace => {
+                        let swing = 0.09 + stagger * (0.12 * sway + 0.20 * (first - second) * idle);
+                        (
+                            forward * (upper * (0.94 + stagger * 0.055) + lower * swing.sin())
+                                - up * (upper * 0.15 + lower * 0.96 * swing.cos()) + out * (length * 0.035),
+                            forward + out * 0.09,
+                            0.28 + 0.26 * swing,
+                        )
+                    }
                 };
                 self.place_ankle(local, world, leg, hip + offset, pole);
                 let toes_down = Quat::from_axis_angle(along.cross(facing).normalize(), toes);
@@ -235,6 +250,10 @@ impl Rig {
             let base = chain.map(|i| local[i].r);
             let thigh_pos = world[thigh].w_axis.truncate();
             let knee_pos = world[knee].w_axis.truncate();
+            let adjust = if leading { first } else { second };
+            let arc = |t: f32| 4. * t * (1. - t);
+            let mut palm = -up;
+            let mut curl = 0.045 + 0.035 * stagger * sway;
             let fingers_toward = if matches!(pose, Prone | Recline) || pose == Side && leading {
                 // Project the upper arm onto the ledge. Pinning the elbow keeps a supporting
                 // forearm from floating as the chest breathes or the head follows the pointer.
@@ -257,33 +276,93 @@ impl Rig {
                 self.align_chain(local, world, chain, support, aim);
                 aim - support
             } else {
+                let lap = thigh_pos.lerp(knee_pos, 0.58 + stagger * 0.07)
+                    + (up * 0.11 + out * (0.045 + 0.04 * anticipation)) * length;
                 let (goal, pole, fingers) = match pose {
-                    Brace if leading => (
-                        edge + (out * 0.30 - forward * 0.30 + up * 0.045) * length,
-                        out - forward * 0.65,
-                        out - forward * 0.35,
-                    ),
-                    Tuck => (
-                        knee_pos + (up * 0.071 - out * 0.04) * length,
-                        out - up * 0.75,
-                        -out + forward * 0.22,
-                    ),
+                    Dangle => {
+                        let beside = edge + (out * 0.245 + forward * 0.035 + up * 0.018) * length;
+                        let lift = (up * 0.085 + out * 0.06) * (arc(adjust) * length);
+                        (
+                            lap.lerp(beside, adjust) + lift,
+                            out - forward * 0.45,
+                            forward + out * (0.75 * adjust) - up * (0.14 + 0.315 * adjust),
+                        )
+                    }
+                    CrossAnkles => {
+                        // Alternate which wrist passes over the other on the way into the lap.
+                        let fold = first + second;
+                        let top = if leading { second } else { first };
+                        let together = pelvis + shift + (forward * 0.24 + out * 0.055 + up * 0.105) * length;
+                        let lift = up * ((0.06 * top + 0.045 * arc(fold)) * length);
+                        curl += top * 0.08;
+                        (
+                            lap.lerp(together, fold) + lift,
+                            out - forward * 0.45,
+                            forward.lerp(forward * 0.45 - out, fold) - up * 0.09,
+                        )
+                    }
+                    Brace if leading => {
+                        curl = 0.;
+                        (
+                            edge + (out * 0.26 - forward * 0.255) * length,
+                            out * 0.50 - forward * 0.90,
+                            out * 0.82 + forward * 0.48 - up * 0.14,
+                        )
+                    }
+                    Brace => {
+                        let head = self.bones.get("head").or_else(|| self.bones.get("neck"))
+                            .map_or(world[upper_arm].w_axis.truncate(), |&i| world[i].w_axis.truncate());
+                        let temple = head + (out * 0.14 + forward * 0.075 - up * 0.025) * length;
+                        let sweep = (out * 0.095 + forward * 0.18) * (arc(first) * length);
+                        let rest = lap + (forward * 0.08 - out * 0.06) * (second * length);
+                        let raise = Quat::from_axis_angle(pitch, -FRAC_PI_2 * first);
+                        let (sin, cos) = ((FRAC_PI_2 + 0.23) * first).sin_cos();
+                        palm = (raise * -up) * cos - out * sin;
+                        curl += 0.10 * arc(first);
+                        (
+                            rest.lerp(temple, first) + sweep,
+                            out * (1. - 0.30 * first) - up * 0.80 + forward * (0.83 * first - 0.18),
+                            raise * (forward - up * 0.18) - out * (0.16 * first),
+                        )
+                    }
+                    Tuck => {
+                        let hug = adjust + 0.32 * (if leading { second } else { first });
+                        let shin = knee_pos.lerp(world[ankle].w_axis.truncate(), 0.27)
+                            + (forward * 0.105 + out * 0.055) * length;
+                        let rest = knee_pos + (up * 0.071 - out * 0.04) * length;
+                        let lift = (forward * 0.055 + up * 0.05) * (arc(hug) * length);
+                        palm = palm.lerp(-forward - out * 0.25, hug);
+                        curl += 0.15 * hug;
+                        (
+                            rest.lerp(shin, hug) + lift,
+                            out - up * 0.75,
+                            -out + forward * 0.22 - up * (0.10 + 0.42 * hug),
+                        )
+                    }
                     Side => (
                         thigh_pos.lerp(knee_pos, 0.48) + (up * 0.10 + camera_side * 0.065) * length,
                         up - camera_side * 0.62,
                         -headward + camera_side * 0.38,
                     ),
-                    _ => {
-                        let spread = if pose == CrossAnkles { -0.038 } else { 0.085 + 0.04 * anticipation };
-                        let goal = thigh_pos.lerp(knee_pos, 0.68 + stagger * 0.08)
-                            + up * (length * 0.10) + out * (length * spread);
-                        (goal, out - forward * 0.40, knee_pos - thigh_pos - up * (length * 0.12))
-                    }
+                    Prone | Recline => unreachable!("both elbows support this pose"),
                 };
                 self.solve_end_pole(local, world, chain, goal, pole, 0.9);
                 fingers
             };
-            if let Some(middle) = middle {
+            let side_name = if index == 0 { "left" } else { "right" };
+            let hand = self.hands.iter().find(|h| h.side == side_name && !style.lying());
+            let oriented = hand.is_some_and(|hand| {
+                hand.relax_fingers(self, local, arms);
+                hand.grip_edge(self, local, curl * arms);
+                // Long forearms can otherwise fold the wrist back during the reach to the head.
+                let forearm = (world[wrist].w_axis - world[elbow].w_axis).truncate();
+                let along = match (forearm.try_normalize(), fingers_toward.try_normalize()) {
+                    (Some(axis), Some(aim)) => hands::limit(Quat::from_rotation_arc(axis, aim), 1.40) * axis,
+                    _ => fingers_toward,
+                };
+                hand.orient(self, local, world, along, palm, 1.)
+            });
+            if let Some(middle) = middle.filter(|_| !oriented) {
                 let fingers = (world[middle].w_axis - world[wrist].w_axis)
                     .truncate()
                     .try_normalize();

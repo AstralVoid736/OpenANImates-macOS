@@ -81,6 +81,7 @@ pub(super) enum LedgePose {
 pub(crate) struct LedgeStyle {
     pub(super) pose: LedgePose,
     pub(super) mirrored: bool,
+    pub(super) started_at: u64,
 }
 
 impl LedgeStyle {
@@ -134,7 +135,7 @@ impl LedgeSnap {
             Some(old) if old.pose == pose => !old.mirrored,
             _ => bits >> 63 != 0,
         };
-        let mut style = LedgeStyle { pose, mirrored };
+        let mut style = LedgeStyle { pose, mirrored, started_at: state.now() };
         if style.lying() && self.room.min_elem() < half_height {
             // The longer leg side points away from the head, also when the avatar faces back.
             style.mirrored = (self.room.x < self.room.y) ^ (state.turn_fraction() > 0.5);

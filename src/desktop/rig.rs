@@ -7751,9 +7751,18 @@ mod tests {
     fn vec(v: &Value) -> Vec3 {
         Vec3::from_array(serde_json::from_value(v.clone()).unwrap())
     }
+    fn check_ledge_rigs(check: impl Fn(&Rig)) {
+        check(&articulated());
+        if let Some(path) = std::env::var_os("OPENANIMATES_TEST_SEAT_MODEL") {
+            let path = std::path::PathBuf::from(path);
+            let rig = Rig::decode(&read(&path, LIMIT).unwrap(), path.parent().unwrap()).unwrap();
+            check(&rig);
+        }
+    }
+
     #[test]
     fn procedural_ledge_seat_bends_and_releases_the_humanoid() {
-        let check = |rig: &Rig| {
+        check_ledge_rigs(|rig| {
             let mut state = Companion::default();
             let rest = metrics(rig, &state, None, None);
             let bone = |pose: &Value, name| vec(&pose["bones"][name]["position"]);
@@ -7797,14 +7806,52 @@ mod tests {
             state.advance(155);
             let from_carry = metrics(rig, &state, None, None);
             assert!(bone(&from_carry, "leftFoot").y > bone(&rest, "leftFoot").y + 0.01);
-        };
-        check(&articulated());
-        if let Some(path) = std::env::var_os("OPENANIMATES_TEST_SEAT_MODEL") {
-            let path = std::path::PathBuf::from(path);
-            let rig = Rig::decode(&read(&path, LIMIT).unwrap(), path.parent().unwrap()).unwrap();
-            check(&rig);
-        }
+        });
     }
+
+    #[test]
+    fn procedural_ledge_idle_moves_free_hands_and_keeps_support() {
+        use crate::ui::ledge::{LedgePose::*, LedgeStyle};
+        check_ledge_rigs(|rig| {
+            let length = rig.body(&rig.world(&rig.rest)).unwrap().length * rig.scale;
+            let wrists = |state: &Companion| {
+                let frame = metrics(rig, state, None, None);
+                ["left", "right"].map(|side| {
+                    let wrist = vec(&frame["bones"][format!("{side}Hand")]["position"]);
+                    if let Some(hand) = frame["hands"].get(side) {
+                        let elbow = vec(&frame["bones"][format!("{side}LowerArm")]["position"]);
+                        let flex = (wrist - elbow).angle_between(vec(&hand["finger_direction"]));
+                        assert!(flex < 1.50, "{side} wrist bent by {} degrees", flex.to_degrees());
+                    }
+                    wrist / length
+                })
+            };
+            for pose in [Dangle, CrossAnkles, Brace, Tuck] {
+                for mirrored in [false, true] {
+                    let mut state = Companion::default();
+                    state.advance(7_500);
+                    state.ledge_style = Some(LedgeStyle { pose, mirrored, started_at: state.now() });
+                    state.ledge_seated = true;
+                    state.advance(800);
+                    let rest = wrists(&state);
+                    let mut travel = [0_f32; 2];
+                    for _ in 0..48 {
+                        state.advance(500);
+                        for (i, p) in wrists(&state).into_iter().enumerate() {
+                            assert!(p.is_finite());
+                            travel[i] = travel[i].max(rest[i].distance(p));
+                        }
+                    }
+                    for (i, moved) in travel.into_iter().enumerate() {
+                        let planted = pose == Brace && i == usize::from(mirrored);
+                        let ok = if planted { moved < 0.02 } else { moved > 0.07 };
+                        assert!(ok, "{pose:?}, mirror={mirrored}, wrist {i} moved {moved} leg lengths");
+                    }
+                }
+            }
+        });
+    }
+
     #[test]
     fn imported_hands_fold_at_each_joint_and_hold_both_hem_edges() {
         let rig = articulated();
