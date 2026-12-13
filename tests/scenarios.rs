@@ -111,7 +111,9 @@ fn resolver_process_contract() {
 fn model_and_harness_select_independently_in_cli() {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(env!("CARGO_BIN_EXE_openanimates"))
+    let cli = std::path::Path::new(env!("CARGO_BIN_EXE_openanimates"));
+    let mut child = Command::new(cli)
+        .env_remove("OPENANIMATES_PROFILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -127,11 +129,21 @@ fn model_and_harness_select_independently_in_cli() {
     let text = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len(), 3);
-    let default_harness = if cfg!(feature = "chat") && !cfg!(target_os = "android") {
-        "dsh"
-    } else {
-        "http"
+    // The portable runtime belongs next to the CLI, not the test binary in deps/.
+    #[cfg(all(feature = "chat", not(target_os = "android")))]
+    let default_harness = {
+        let dsh = dsh::Settings {
+            runtime_dir: Some(cli.parent().unwrap().join("runtime")),
+            ..Default::default()
+        };
+        if dsh.selection().is_ok() {
+            "dsh"
+        } else {
+            "http"
+        }
     };
+    #[cfg(any(not(feature = "chat"), target_os = "android"))]
+    let default_harness = "http";
     assert!(lines[0].ends_with(&format!("model=first harness={default_harness}")));
     assert!(lines[1].ends_with("model=first harness=second"));
     assert!(lines[2].ends_with("model=third harness=second"));

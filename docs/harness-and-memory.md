@@ -22,7 +22,7 @@ Select `harness stdio` and `executable /absolute/path/to/program`. Each turn wri
 
 ## DSH SDK (Agentic Harness)
 
-New desktop, CLI, and Telegram profiles default to **DSH SDK**.
+New desktop, CLI, and Telegram profiles use **DSH SDK** by default if the bundled Node executable and DSH entry point are both present. Otherwise they use **HTTP**.
 
 ### Routes
 
