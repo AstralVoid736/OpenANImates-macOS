@@ -453,6 +453,8 @@ pub(crate) mod producer {
                     if ready["motion_context"].as_bool() != Some(true) {
                         if let Some(fields) = state.as_object_mut() {
                             fields.remove("motion_preset");
+                            fields.remove("back_gesture");
+                            fields.remove("back_side");
                         }
                     }
                     if ready["garment_profile"].as_bool() != Some(true) {

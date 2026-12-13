@@ -6077,8 +6077,10 @@ impl eframe::App for App {
                                     ((p.x - center.x) / radius).clamp(-1., 1.));
                                 if self.state.press(Target::Head).is_ok() {
                                     let _ = self.state.release();
-                                    #[cfg(feature="desktop")]
-                                    self.prop_audio = audio::hammer_squeak(self.speech.reference.clone()).ok();
+                                    #[cfg(feature = "desktop")]
+                                    {
+                                        self.prop_audio = audio::hammer_squeak(self.speech.reference.clone()).ok();
+                                    }
                                     ctx.request_repaint();
                                 }
                             }
