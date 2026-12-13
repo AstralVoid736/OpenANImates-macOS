@@ -7810,6 +7810,51 @@ mod tests {
     }
 
     #[test]
+    fn procedural_ledge_forearms_clear_the_face() {
+        use crate::ui::ledge::{LedgePose::*, LedgeStyle};
+        check_ledge_rigs(|rig| {
+            let body = rig.body(&rig.world(&rig.rest)).unwrap();
+            let length = body.length * rig.scale;
+            for pose in [Prone, Side] {
+                for mirrored in [false, true] {
+                    let mut state = Companion::default();
+                    state.advance(7500);
+                    state.ledge_style = Some(LedgeStyle { pose, mirrored, started_at: state.now() });
+                    state.ledge_seated = true;
+                    for dt in [1200, 1000, 1000, 1000] {
+                        state.advance(dt);
+                        let frame = metrics(rig, &state, None, None);
+                        let head = vec(&frame["bones"]["head"]["position"]);
+                        for side in ["left", "right"] {
+                            if pose == Side && (side == "right") != mirrored { continue; }
+                            let hand = &frame["hands"][side];
+                            let wrist = vec(&hand["wrist"]);
+                            let palm = vec(&hand["palm_normal"]);
+                            let fingers = hand["digits"].as_object().unwrap().values().flat_map(|d| {
+                                d["joints"].as_array().unwrap().iter().map(vec).chain([vec(&d["tip"])])
+                            });
+                            if pose == Prone {
+                                assert!(palm.y < -0.75);
+                                assert!((wrist.y - rig.scaled(rig.ledge_anchor()).y).abs() < 0.07 * length);
+                                assert!(std::iter::once(wrist).chain(fingers).all(|p| p.y < head.y - 0.12 * length));
+                            } else {
+                                // The wrist can come forward under the jaw. Fingers at cheek
+                                // height must stay behind the face as the palm supports the head.
+                                assert!(wrist.y < head.y - 0.07 * length && palm.y > 0.4,
+                                    "{side} wrist {wrist:?}, head {head:?}, palm {palm:?}");
+                                for p in fingers {
+                                    assert!(p.y < head.y - 0.07 * length || (p - head).dot(body.front) < 0.02 * length,
+                                        "{side} finger {p:?}, head {head:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn procedural_ledge_idle_moves_free_hands_and_keeps_support() {
         use crate::ui::ledge::{LedgePose::*, LedgeStyle};
         check_ledge_rigs(|rig| {
@@ -7818,6 +7863,11 @@ mod tests {
                 let frame = metrics(rig, state, None, None);
                 ["left", "right"].map(|side| {
                     let wrist = vec(&frame["bones"][format!("{side}Hand")]["position"]);
+                    if state.ledge_style.is_some_and(|s| s.pose == Brace && s.mirrored == (side == "left")) {
+                        let hip = vec(&frame["bones"][format!("{side}UpperLeg")]["position"]);
+                        let knee = vec(&frame["bones"][format!("{side}LowerLeg")]["position"]);
+                        assert!(wrist.distance(hip.lerp(knee, 0.4)) < length * 0.22, "{side} hand left the thigh");
+                    }
                     if let Some(hand) = frame["hands"].get(side) {
                         let elbow = vec(&frame["bones"][format!("{side}LowerArm")]["position"]);
                         let flex = (wrist - elbow).angle_between(vec(&hand["finger_direction"]));
@@ -7843,8 +7893,12 @@ mod tests {
                         }
                     }
                     for (i, moved) in travel.into_iter().enumerate() {
-                        let planted = pose == Brace && i == usize::from(mirrored);
-                        let ok = if planted { moved < 0.02 } else { moved > 0.07 };
+                        let ok = match pose {
+                            Brace if i == usize::from(mirrored) => moved < 0.02,
+                            // The free hand only shifts on the thigh, never sweeps up to the face.
+                            Brace => (0.02..0.10).contains(&moved),
+                            _ => moved > 0.07,
+                        };
                         assert!(ok, "{pose:?}, mirror={mirrored}, wrist {i} moved {moved} leg lengths");
                     }
                 }

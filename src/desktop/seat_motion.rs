@@ -261,20 +261,43 @@ impl Rig {
                 let humerus = shoulder.distance(world[elbow].w_axis.truncate());
                 let drop = (shoulder.y - edge.y - 0.045 * length).clamp(0., humerus);
                 let run = (humerus * humerus - drop * drop).max(0.).sqrt();
-                let toward = match pose {
-                    Side => headward + camera_side * 0.60,
-                    Prone => headward + camera_side * (stagger * -0.65),
-                    _ => headward + camera_side * (stagger * 0.32),
-                };
-                let support = shoulder - up * drop + toward.normalize() * run;
-                let head = self.bones.get("head").map_or(shoulder, |&i| world[i].w_axis.truncate());
-                let aim = match pose {
-                    Side => head - up * (0.095 * length) + camera_side * (0.055 * length),
-                    Prone => head + (headward * 0.04 - up * 0.11 - camera_side * (stagger * 0.09)) * length,
-                    _ => support - headward * length,
+                let base = shoulder - up * drop;
+                // A forearm pointing at the chin would continue through the face at the fingers.
+                let (support, aim, fingers) = match pose {
+                    Prone => {
+                        curl = 0.01;
+                        let inward = camera_side * stagger;
+                        let elbow = base + (headward - inward * 0.65).normalize() * run;
+                        let along_edge = headward + inward * 0.48 - up * 0.05;
+                        (elbow, elbow + along_edge * length, headward + inward * 0.05 - up * 0.06)
+                    }
+                    Side => {
+                        let head = self.bones.get("head").map_or(shoulder, |&i| world[i].w_axis.truncate());
+                        let cradle = head + (headward * 0.045 - up * 0.10 - camera_side * 0.08) * length;
+                        // Intersect the two arm lengths on the support plane, choosing the
+                        // elbow towards the viewer. Clamp to the nearest point if out of reach.
+                        let forearm = world[elbow].w_axis.truncate().distance(world[wrist].w_axis.truncate());
+                        let delta = cradle - base;
+                        let flat = delta - up * delta.y;
+                        let axis = flat.try_normalize().unwrap_or(headward);
+                        let x = ((delta.length_squared() + run * run - forearm * forearm)
+                            / (2. * flat.length().max(1e-6))).clamp(-run, run);
+                        let z = (run * run - x * x).max(0.).sqrt();
+                        let contact = base + axis * x + axis.cross(up) * (toward * z);
+                        // Lead with a bent arm until the ledge is within reach. At first
+                        // contact the two circles are tangent and the elbow would snap back.
+                        let approach = shoulder + (headward * 0.64 + camera_side * 0.48 - up * 0.60) * humerus;
+                        let elbow = approach.lerp(contact, ease(phase, 0.73, 0.95));
+                        palm = up - headward * 0.47 + camera_side * 0.50;
+                        (elbow, cradle, headward + up * 0.65 - camera_side * 0.28)
+                    }
+                    _ => {
+                        let elbow = base + (headward + camera_side * (stagger * 0.32)).normalize() * run;
+                        (elbow, elbow - headward * length, -headward)
+                    }
                 };
                 self.align_chain(local, world, chain, support, aim);
-                aim - support
+                fingers
             } else {
                 let lap = thigh_pos.lerp(knee_pos, 0.58 + stagger * 0.07)
                     + (up * 0.11 + out * (0.045 + 0.04 * anticipation)) * length;
@@ -310,19 +333,14 @@ impl Rig {
                         )
                     }
                     Brace => {
-                        let head = self.bones.get("head").or_else(|| self.bones.get("neck"))
-                            .map_or(world[upper_arm].w_axis.truncate(), |&i| world[i].w_axis.truncate());
-                        let temple = head + (out * 0.14 + forward * 0.075 - up * 0.025) * length;
-                        let sweep = (out * 0.095 + forward * 0.18) * (arc(first) * length);
-                        let rest = lap + (forward * 0.08 - out * 0.06) * (second * length);
-                        let raise = Quat::from_axis_angle(pitch, -FRAC_PI_2 * first);
-                        let (sin, cos) = ((FRAC_PI_2 + 0.23) * first).sin_cos();
-                        palm = (raise * -up) * cos - out * sin;
-                        curl += 0.10 * arc(first);
+                        let slide = first - second;
+                        let rest = thigh_pos.lerp(knee_pos, 0.39 + 0.055 * slide)
+                            + (up * 0.11 + out * (0.055 - 0.022 * slide)) * length;
+                        curl += 0.05 * second;
                         (
-                            rest.lerp(temple, first) + sweep,
-                            out * (1. - 0.30 * first) - up * 0.80 + forward * (0.83 * first - 0.18),
-                            raise * (forward - up * 0.18) - out * (0.16 * first),
+                            rest,
+                            out - forward * 0.45,
+                            forward - out * (0.20 + 0.06 * slide) - up * 0.11,
                         )
                     }
                     Tuck => {
@@ -350,11 +368,12 @@ impl Rig {
                 fingers
             };
             let side_name = if index == 0 { "left" } else { "right" };
-            let hand = self.hands.iter().find(|h| h.side == side_name && !style.lying());
+            let orient = !style.lying() || pose == Prone || (pose == Side && leading);
+            let hand = self.hands.iter().find(|h| h.side == side_name && orient);
             let oriented = hand.is_some_and(|hand| {
                 hand.relax_fingers(self, local, arms);
                 hand.grip_edge(self, local, curl * arms);
-                // Long forearms can otherwise fold the wrist back during the reach to the head.
+                // Long forearms can otherwise fold the wrist back at a fixed support.
                 let forearm = (world[wrist].w_axis - world[elbow].w_axis).truncate();
                 let along = match (forearm.try_normalize(), fingers_toward.try_normalize()) {
                     (Some(axis), Some(aim)) => hands::limit(Quat::from_rotation_arc(axis, aim), 1.40) * axis,

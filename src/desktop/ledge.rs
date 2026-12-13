@@ -151,17 +151,28 @@ pub(super) struct LedgeTracker {
 
 #[derive(Clone, Debug)]
 struct ActiveLedge {
-    surface_id: String,
+    snap: LedgeSnap,
     offset_x: f32,
+    #[cfg(target_os = "linux")]
+    seen: std::time::Instant,
 }
 
 impl LedgeTracker {
     pub fn active_id(&self) -> Option<&str> {
-        self.active.as_ref().map(|a| a.surface_id.as_str())
+        self.active.as_ref().map(|a| a.snap.surface_id.as_str())
     }
 
     pub fn clear(&mut self) {
         self.active = None;
+    }
+
+    // Keep an established pose through one Shoji input timeout (500 ms) and reconnect
+    // (700 ms). A fresh list without the window still goes through update_at_probe.
+    #[cfg(target_os = "linux")]
+    pub fn while_reconnecting(&self, now: std::time::Instant) -> Option<LedgeSnap> {
+        let active = self.active.as_ref()?;
+        (now.duration_since(active.seen) < std::time::Duration::from_millis(1500))
+            .then(|| LedgeSnap { new_surface: false, ..active.snap.clone() })
     }
 
     // Floating Shoji overlays also snap when their original foot line reaches an edge.
@@ -222,7 +233,7 @@ impl LedgeTracker {
                 surfaces.iter().filter_map(|s| {
                     let y = s.rect.top();
                     let distance = (point.y - y).abs();
-                    let current = previous.as_ref().is_some_and(|p| p.surface_id == s.id);
+                    let current = previous.as_ref().is_some_and(|p| p.snap.surface_id == s.id);
                     let limit = if current { radius + EXIT_MARGIN } else { radius };
                     // A high torso grip can leave a gap between the hip and pointer radii.
                     let between = current && cursor.is_some_and(|p| (p.y - y) * (anchor.y - y) <= 0.);
@@ -244,33 +255,39 @@ impl LedgeTracker {
             (surface, anchor.x)
         } else {
             let current = previous.as_ref()?;
-            let surface = surfaces.iter().find(|s| s.id == current.surface_id && s.available(settings))?;
+            let surface = surfaces.iter().find(|s| s.id == current.snap.surface_id && s.available(settings))?;
             (surface, surface.rect.left() + current.offset_x)
         };
-        let changed = previous.is_none_or(|p| p.surface_id != surface.id);
-        self.snap(surface, x, probe_offset, surfaces, changed)
+        let changed = previous.is_none_or(|p| p.snap.surface_id != surface.id);
+        // Occlusion matters when picking a ledge. Once seated, track the actual window
+        // through transient overlays, just as the Windows backend does via active_surface.
+        let blockers = if seeking { surfaces } else { &[] };
+        self.snap(surface, x, probe_offset, blockers, changed)
     }
 
     fn snap(&mut self, surface: &Surface, x: f32, probe_offset: Vec2, surfaces: &[Surface], new_surface: bool) -> Option<LedgeSnap> {
         let x = surface.contact_x(x);
         let room = surface.exposed_room(x, surfaces)?;
         let probe = Pos2::new(x, surface.rect.top());
-        self.active = Some(ActiveLedge {
-            surface_id: surface.id.clone(),
-            offset_x: x - surface.rect.left(),
-        });
-        Some(LedgeSnap {
+        let snap = LedgeSnap {
             surface_id: surface.id.clone(),
             new_surface,
             posture: if surface.is_dock { LedgePosture::Lounge } else { LedgePosture::Sit },
             target_pos: probe - probe_offset,
             probe,
             room,
-        })
+        };
+        self.active = Some(ActiveLedge {
+            snap: snap.clone(),
+            offset_x: x - surface.rect.left(),
+            #[cfg(target_os = "linux")]
+            seen: std::time::Instant::now(),
+        });
+        Some(snap)
     }
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use eframe::egui::{pos2, vec2};
@@ -285,6 +302,48 @@ mod tests {
             visible: true,
             fullscreen: false,
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn reconnect_can_hold_a_seat_but_cannot_create_or_extend_it() {
+        use std::time::Duration;
+        let mut tracker = LedgeTracker::default();
+        let window = surface("window", 0., 300., false);
+        let origin = pos2(100., 50.);
+        let offset = vec2(140., 250.);
+        assert!(tracker.while_reconnecting(std::time::Instant::now()).is_none());
+        let snap = tracker.update_at_probe(LedgeSettings::default(), origin, offset, true, None, &[window]).unwrap();
+        let seen = tracker.active.as_ref().unwrap().seen;
+        let held = tracker.while_reconnecting(seen + Duration::from_millis(1200)).unwrap();
+        assert!(!held.new_surface);
+        assert_eq!(held.probe, snap.probe);
+        assert!(tracker.while_reconnecting(seen + Duration::from_secs(2)).is_none());
+    }
+
+    #[test]
+    fn capture_overlay_preserves_an_existing_seat_but_blocks_a_new_drop() {
+        let settings = LedgeSettings::default();
+        let origin = pos2(100., 50.);
+        let offset = vec2(140., 250.);
+        let mut window = surface("window", 0., 300., false);
+        let mut overlay = surface("capture", 0., 0., false);
+        overlay.rect = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
+        overlay.z = 1;
+        overlay.fullscreen = true;
+        let mut tracker = LedgeTracker::default();
+        let initial = tracker.update_at_probe(settings, origin, offset, true, None, std::slice::from_ref(&window)).unwrap();
+        let covered = [window.clone(), overlay];
+        assert!(LedgeTracker::default().update_at_probe(settings, origin, offset, true, None, &covered).is_none());
+        let held = tracker.update_at_probe(settings, origin, offset, false, None, &covered).unwrap();
+        assert!(!held.new_surface);
+        assert_eq!(held.probe, initial.probe);
+        let restored = tracker.update_at_probe(settings, origin, offset, false, None, std::slice::from_ref(&window)).unwrap();
+        assert!(!restored.new_surface);
+        assert_eq!(restored.probe, initial.probe);
+        window.visible = false;
+        assert!(tracker.update_at_probe(settings, origin, offset, false, None, &[window]).is_none());
+        assert!(tracker.active_id().is_none());
     }
 
     #[test]

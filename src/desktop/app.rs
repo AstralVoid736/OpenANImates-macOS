@@ -6343,19 +6343,20 @@ impl eframe::App for App {
                 let floating = !bridge.is_full_output();
                 let catch_feet = floating && !attached && !seeking && !drag && self.panel_drag.is_none()
                     && self.window_press.is_none() && self.contact.is_none();
-                if !(seeking || attached || catch_feet) || !bridge.supports_ledges() {
+                if !(seeking || attached || catch_feet) {
                     return None;
                 }
-                let window = bridge.window_rect()?;
                 let screen = ctx.screen_rect();
-                if !screen.is_positive() {
-                    return None;
-                }
+                let Some((window, surfaces)) = bridge.ledge_layout().filter(|_| screen.is_positive()) else {
+                    if drag || seeking { return None; }
+                    return self.ledge.while_reconnecting(Instant::now());
+                };
+                let movable = bridge.can_move();
+                if floating && !movable { return None; }
                 let scale = window.size() / screen.size();
                 ledge_half_height = ledge_half_height.map(|h| h * scale.x);
                 let offset = ledge_probe_local.map(|p| p * scale)
                     .unwrap_or_else(|| egui::vec2(window.width() * 0.5, window.height() * 0.84));
-                let surfaces = bridge.surfaces();
                 let snap = self.ledge.update_at_probe(
                     self.ledge_settings, desired.unwrap_or(window.min), offset, seeking, cursor, &surfaces,
                 ).or_else(|| {
@@ -6365,7 +6366,7 @@ impl eframe::App for App {
                 let target = snap.as_ref().map(|s| s.target_pos - egui::vec2(0., ledge_contact_y * scale.y))
                     .or(desired)?;
                 let delta = target - window.min;
-                if bridge.can_move() {
+                if movable {
                     self.stage_offset = egui::Vec2::ZERO;
                     if delta.length_sq() > 1. {
                         bridge.request_move(target);

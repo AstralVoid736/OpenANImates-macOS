@@ -157,12 +157,9 @@ impl Bridge {
             && self.0.lock().unwrap().surfaces.is_some()
     }
 
-    pub fn surfaces(&self) -> Vec<super::ledge::Surface> {
+    pub fn ledge_layout(&self) -> Option<(Rect, Vec<super::ledge::Surface>)> {
         let state = self.0.lock().unwrap();
-        if !state.received.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
-            return Vec::new();
-        }
-        state.surfaces.clone().unwrap_or_default()
+        Some((Self::placement_rect(&state)?, state.surfaces.clone()?))
     }
 
     pub fn set_seat(&self, target: Option<String>, probe: Option<Pos2>) {
@@ -326,7 +323,10 @@ impl Bridge {
     }
 
     pub fn window_rect(&self) -> Option<Rect> {
-        let state = self.0.lock().unwrap();
+        Self::placement_rect(&self.0.lock().unwrap())
+    }
+
+    fn placement_rect(state: &State) -> Option<Rect> {
         if !state.received.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
             || state.placement["available"] != true
         {
@@ -533,4 +533,18 @@ fn parse_surfaces(items: &[Value], window_id: Option<&str>) -> Vec<super::ledge:
         });
     }
     out
+}
+
+#[test]
+fn ledge_layout_distinguishes_a_missing_reply_from_an_empty_desktop() {
+    let bridge = Bridge(Arc::new(Mutex::new(State {
+        placement: json!({"available":true, "window":{"x":0,"y":0,"width":1920,"height":1080}}),
+        received: Some(Instant::now()),
+        ..State::default()
+    })));
+    assert!(bridge.ledge_layout().is_none());
+    bridge.0.lock().unwrap().surfaces = Some(Vec::new());
+    assert!(bridge.ledge_layout().unwrap().1.is_empty());
+    bridge.0.lock().unwrap().received = None;
+    assert!(bridge.ledge_layout().is_none());
 }
