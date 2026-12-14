@@ -8,6 +8,7 @@ pub(super) struct Carry {
     kind: CarryKind,
     progress: f32,
     lowering: Option<Action>,
+    tap: Option<f32>,
     gaze_from: [f32;2],
     gaze_to: [f32;2],
     eye_height: f32,
@@ -44,6 +45,24 @@ impl Carry {
 }
 
 impl Room {
+    pub(super) fn on_shoulder(&self)->bool {
+        self.carry.is_some_and(|c|c.kind==CarryKind::Shoulder && c.progress>=1. && c.lowering.is_none())
+    }
+
+    // A held button never repeats. Crossing the contact frame triggers both the response and foley.
+    pub(super) fn shoulder_tap(&mut self,available:bool,press:bool,dt:f32)->bool {
+        let Some(c)=&mut self.carry else {return false;};
+        if !available || c.lowering.is_some() || c.progress<1. || c.kind!=CarryKind::Shoulder {
+            c.tap=None;
+            return false;
+        }
+        if press && c.tap.is_none() { c.tap=Some(0.); }
+        let Some(prev)=c.tap else {return false;};
+        let now=prev+dt.min(0.05);
+        c.tap=(now<0.59).then_some(now);
+        prev<0.24 && now>=0.24
+    }
+
     pub(super) fn lifting(&self) -> bool {
         self.carry.is_some_and(|c| c.lowering.is_some() || c.progress<1.)
     }
@@ -146,7 +165,7 @@ impl Room {
                 _ => return,
             };
             let [glance,pitch]=Carry::glance(kind);
-            self.carry = Some(Carry { kind,progress:0.,lowering:None,
+            self.carry = Some(Carry { kind,progress:0.,lowering:None,tap:None,
                 gaze_from:[self.yaw,self.pitch],gaze_to:[self.yaw+glance,pitch],eye_height:self.eye.y });
             if self.carry_fits(self.eye,self.yaw) {
                 self.resident.stop_walking();
@@ -205,7 +224,7 @@ impl Room {
             }
         }
         self.carry=Some(c);
-        Some(RoomMotion { carry:Some((c.kind,c.lift())), bed:self.resident.bed,
+        Some(RoomMotion { carry:Some((c.kind,c.lift())), rear:c.tap.is_some() && !lowering, bed:self.resident.bed,
             relax:self.resident.support(), ..Default::default() })
     }
 
@@ -260,7 +279,7 @@ impl Room {
             let back=m.anchor(crate::Target::Head).map_or(hips,|h|hips.lerp(h,0.52));
             [hips,back]
         }).map(|p|transform.transform_point3(p));
-        let hands=[0,1].map(|i| {
+        let mut hands=[0,1].map(|i| {
             let side=if i==0 {1.} else {-1.};
             let under=match (c.kind,i) {
                 (CarryKind::Cradle,0)=>vec3(0.014,-0.073,0.02),
@@ -276,6 +295,33 @@ impl Room {
             let at=target+(rest-target).clamp_length_max(0.212)*(1.-grip);
             Mat4::from_scale_rotation_translation(vec3(side,1.,1.),rot,at)
         });
+        if let Some(time)=c.tap.filter(|_|self.on_shoulder()) {
+            // The left palm stays under the thigh. Find the outer garment on
+            // the posed rig, then swing the supporting right palm around it.
+            let normal=transform.transform_vector3(-Vec3::Z).normalize_or_zero();
+            let side=frame*Vec3::X;
+            let hips=m.anchor(crate::Target::Backside).or_else(||m.ground.map(|g|g.0))
+                .map_or(self.eye+frame*c.offset(),|h|transform.transform_point3(h));
+            let aim=hips+side*0.072-frame*Vec3::Z*0.035;
+            let probe=aim+normal*0.205;
+            let local=transform.inverse().transform_point3(probe);
+            let mut best=0.16_f32.powi(2);
+            let mut hit=aim+normal*0.12;
+            for &i in &m.rear_faces {
+                let [a,b,d]=m.faces[i].vertices;
+                let (p,_)=super::super::rig::closest_point_on_triangle(local,a,b,d);
+                let p=transform.transform_point3(p);
+                let error=p.distance_squared(probe);
+                if error<best { best=error; hit=p; }
+            }
+            let reach=smooth((time/0.24).min(1.))*(1.-smooth(((time-0.29)/0.30).clamp(0.,1.)));
+            let sweep=4.*reach*(1.-reach);
+            let pad=vec3(0.021,-0.018,0.071);
+            let resting=hands[0].transform_point3(pad);
+            let turn=Quat::from_mat4(&hands[0]).slerp(palm_frame(normal,side-frame*Vec3::Z*0.72),reach);
+            let contact=resting.lerp(hit+normal*0.004,reach)+sweep*(side*0.153+normal*0.174);
+            hands[0]=Mat4::from_rotation_translation(turn,contact-turn*pad);
+        }
         Some((hands,grip))
     }
 }

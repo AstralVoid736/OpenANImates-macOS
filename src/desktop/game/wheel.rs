@@ -22,6 +22,8 @@ impl Object {
             Self::Tower => ("Системный блок","Computer"),
             Self::BedCabinet => ("Тумба у кровати","Bedside cabinet"),
             Self::Remote => ("Подсветка RGB","RGB lighting"),
+            Self::Phone => ("Смартфон","Phone"),
+            Self::MediaUnit => ("Тумба под телевизором","TV cabinet"),
             Self::Mug => ("Кружка","Mug"), Self::Closet => ("Шкаф","Wardrobe"),
             Self::Monitor(0) => ("Монитор 1","Display 1"), Self::Monitor(_) => ("Монитор 2","Display 2"),
             Self::Drawer(2) => ("Верхний ящик","Top drawer"),
@@ -96,6 +98,7 @@ impl Action {
             StowKit => Icon::Drawer,
             TakeRemote => Icon::TakeRemote,
             SetRemote => Icon::SetRemote,
+            TakePhone | SetPhone => Icon::Phone,
             Ignite => Icon::Flame,
             Inhale => Icon::Inhale,
             Snuff => Icon::Ashtray,
@@ -105,6 +108,7 @@ impl Action {
             Cradle => Icon::Cradle,
             Shoulder => Icon::CarryShoulder,
             PutDown => return (Icon::GetUp, 2),
+            OpenAniOs => Icon::Cursor,
             Mirror => Icon::Display,
             Browse => Icon::Cursor,
             Control => Icon::Mouse,
@@ -208,6 +212,15 @@ fn angle(count: usize, i: usize) -> f32 {
     (i as f32 - (count - 1) as f32 * 0.5) * pitch(count)
 }
 
+pub(super) fn notches(input:&egui::InputState,delta:f32)->i32 {
+    let lines=input.events.iter().filter_map(|e|match e {
+        egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Line,delta,..}=>
+            Some(if delta.y!=0. {delta.y} else {delta.x}),
+        _=>None,
+    }).sum::<f32>();
+    if lines.abs()>=1. {lines.round().clamp(-24.,24.) as i32} else {delta.signum() as i32}
+}
+
 #[derive(Default)]
 pub(super) struct Selection {
     opened: f64,
@@ -261,8 +274,9 @@ impl Selection {
             } else if pressed(Key::ArrowRight) || pressed(Key::ArrowDown) {
                 Some((self.index.map_or(0,|i| i+1))%count)
             } else if input.raw_scroll_delta.y.abs()>0.1 {
-                let step = if input.raw_scroll_delta.y<0. { 1 } else { count-1 };
-                Some((self.index.unwrap_or(0)+step)%count)
+                let steps = -notches(input,input.raw_scroll_delta.y);
+                let from = self.index.map_or(if steps>0 {-1} else {0},|i|i as i32);
+                Some((from+steps).rem_euclid(count as i32) as usize)
             } else { None };
         if let Some(i) = next {
             self.select(Some(i),now);
@@ -297,7 +311,7 @@ impl Room {
             Object::HallCurtain|Object::Door(_)|Object::Entrance|Object::Workbench|Object::Television|Object::Console|
             Object::Sofa|Object::Kitchen|Object::DiningTable|Object::DiningChair(_)|Object::Toilet|
             Object::Game(_)|Object::Book(_)|Object::Desk|Object::CoffeeTable|
-            Object::Kit(_)|Object::Cigarette|Object::BedCabinet|Object::Remote)) {
+            Object::Kit(_)|Object::Cigarette|Object::BedCabinet|Object::Remote|Object::Phone|Object::MediaUnit)) {
             self.choose(actions[0]);
             return;
         }
@@ -324,7 +338,10 @@ impl Room {
         if let Some(title)=self.interactions.title() {return title;}
         if self.seat==Some(obj) {
             if let Some(item)=self.held_item() {
-                let name=if item==Object::Mug {self.mug_title()} else {self.kit.title(russian())};
+                let name=match item {
+                    Object::Mug=>self.mug_title(), Object::Cigarette=>self.kit.title(russian()),
+                    _=>item.title().into(),
+                };
                 return format!("{} · {name}",obj.title());
             }
         }
@@ -364,15 +381,23 @@ impl Room {
             if !self.lifting() {
                 let at=rect.center_bottom()-vec2(0.,39.);
                 let action=if self.aiming_at_bed() { Action::PutToBed } else { Action::PutDown };
-                p.rect_filled(Rect::from_center_size(at,vec2(220.,32.)),8.,Color::from_black_alpha(169));
-                p.text(at,Align2::CENTER_CENTER,format!("E    {}",action.label()),
+                let tap=if !self.on_shoulder() {""} else if russian() {"ЛКМ    Шлёпнуть       "} else {"LMB    Slap       "};
+                p.rect_filled(Rect::from_center_size(at,vec2(if tap.is_empty() {220.} else {385.},32.)),8.,Color::from_black_alpha(169));
+                p.text(at,Align2::CENTER_CENTER,format!("{tap}E    {}",action.label()),
                        FontId::proportional(14.),WHITE);
             }
             return;
         }
         if self.remote.held {
-            self.remote.hud(p,rect,self.seat.is_some());
+            self.remote.hud(p,rect,self.seat.is_some(),self.remote_view_height());
             if self.remote.inspecting() { return; }
+        }
+        if self.phone.held {
+            let hint=if russian() {"R    Поднять смартфон"} else {"R    Raise phone"};
+            let at=rect.center_bottom()-vec2(0.,if self.seat.is_some() {76.} else {38.});
+            let text=p.layout_no_wrap(hint.into(),FontId::proportional(14.),WHITE);
+            p.rect_filled(Rect::from_center_size(at,text.size()+vec2(28.,15.)),8.,Color::from_black_alpha(167));
+            p.galley(at-text.size()*0.5,text,WHITE);
         }
         let target=self.target();
         if self.water.held.is_some() || (self.water.ducks && target==Some(Object::Bath)

@@ -627,8 +627,10 @@ impl Speech {
             self.stop_output();
             self.status = e;
         }
-        if self.active() || chat.busy() || self.listener.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(15));
+        if self.active() {
+            super::frame::wake_after(ctx, Duration::from_secs_f64(1. / 60.));
+        } else if chat.busy() || self.listener.is_some() {
+            super::frame::wake_after(ctx, Duration::from_millis(50));
         }
         complete
     }

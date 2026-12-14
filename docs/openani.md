@@ -53,15 +53,17 @@ Two optional pose fields default to zero and false. A signed `support` in [−1,
 
 A producer that advertises `"room_context": true` in `ready` receives `state.room = true` during game mode. The bundled producer returns a `room_idle` weight in [0, 1] that fades during speech and scheduled gestures. In pauses, the host relaxes low arms within the current clothing clearance and animates available expression channels. Planted weight shifts fade in after the last step. Their strength follows the idle preset and amplitude. Room navigation, turns, footsteps and drink service are controlled by the game.
 
-With `weight-shift`, the bundled producer also sends `room_idle` on the desktop and in portrait mode. The legs follow the timestamp of the upper-body pose. Speech and gestures ease the step and pelvis shift back towards a balanced stance.
+With `weight-shift`, the bundled producer also sends `room_idle` on the desktop and in portrait mode. Playback targets a one-frame reserve (about 33 ms at 30 Hz) and interpolates joint rotations, face weights and support at the same timestamp. Speech and gestures reduce the step and pelvis shift without switching the sway rhythm. The producer uses the last two poses to smooth changes in joint velocity when it regenerates upcoming motion.
 
 ### Timing & Lifecycle
 
-The host holds one in-flight request and the latest pending sample. Startup allows 60 seconds and each sample allows 2 seconds. The desktop accepts replies up to 500 ms old, holds the last displayed base during a delay, and blends into the resumed stream. On stop it sends `{"type":"stop"}`, closes stdin, and reaps the process. Producers should exit promptly on stop or EOF.
+The host holds one in-flight request and the latest pending sample. Startup allows 60 seconds and each sample allows 15 seconds. The desktop accepts replies received within the past 4 seconds and holds the last displayed base during longer delays. On stop it sends `{"type":"stop"}`, closes stdin, and reaps the process. Producers should exit promptly on stop or EOF.
 
 ## Diagnostics (`probe-openani`)
 
-Desktop playback and the diagnostic CLI use the same retargeting path:
+The diagnostic CLI uses the profile's motion settings and the same stance calculation as the app. It advances the stance at the requested timestamps and bypasses the playback buffer. If the program path is empty, the CLI looks for the bundled producer. Use `--baseline` to skip the producer.
+
+To check playback timing in the app, start a wave or a heart gesture as the weight shifts to either foot. Start speech mid-gesture and watch the shoulders, wrists and feet as the avatar returns to idle.
 
 ```sh
 openanimates probe-openani character.vrm --profile agent.json --times-ms 0,250,500

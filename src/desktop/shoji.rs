@@ -22,6 +22,7 @@ struct State {
     received: Option<Instant>,
     menu: Option<[f32; 2]>,
     wheel: i32,
+    last_scroll: Option<(Instant, bool, i32)>,
     surfaces: Option<Vec<super::ledge::Surface>>,
     seat_target: Option<String>,
     seat_probe: Option<[f32; 2]>,
@@ -129,7 +130,51 @@ impl Bridge {
         }
     }
 
-    pub fn input(&self, screen: Rect) -> (Option<Pos2>, i32, bool, bool, Option<bool>) {
+    // Shoji intercepts wheel notches even over a fullscreen surface. Feed them
+    // through egui before it derives raw deltas, smoothing and ScrollArea input.
+    pub fn room_scroll(&self, input: &mut egui::RawInput) {
+        use egui::{Event::MouseWheel, MouseWheelUnit};
+        let mut state = self.0.lock().unwrap();
+        let mut steps = std::mem::take(&mut state.wheel).clamp(-24, 24);
+        if !input.focused {
+            state.last_scroll = None;
+            return;
+        }
+        let now = Instant::now();
+        let last = state.last_scroll.filter(|(at, _, _)| now.duration_since(*at) < Duration::from_millis(55));
+        let mut native = 0;
+        input.events.retain(|event| {
+            let MouseWheel { delta, modifiers, .. } = event else { return true };
+            let y = if modifiers.shift && delta.y == 0. { delta.x } else { delta.y };
+            if y == 0. { return true; }
+            let dir = y.signum() as i32;
+            // Some backends also deliver a native copy one compositor poll later.
+            if last.is_some_and(|(_, ipc, d)| ipc && d == dir) && steps == 0 {
+                state.last_scroll = None;
+                return false;
+            }
+            native = dir;
+            true
+        });
+        if native != 0 {
+            state.last_scroll = (steps.signum() != native).then_some((now, false, native));
+            if steps.signum() == native { steps = 0; }
+        }
+        if steps == 0 { return; }
+        if last.is_some_and(|(_, ipc, d)| !ipc && d == steps.signum()) {
+            state.last_scroll = None;
+            steps -= steps.signum();
+            if steps == 0 { return; }
+        }
+        state.last_scroll = Some((now, true, steps.signum()));
+        input.events.push(MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: egui::vec2(0., steps as f32),
+            modifiers: input.modifiers,
+        });
+    }
+
+    pub fn input(&self, screen: Rect, in_room: bool) -> (Option<Pos2>, i32, bool, bool, Option<bool>) {
         let mut state = self.0.lock().unwrap();
         let ready = state.received.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
             && state.placement["available"] == true;
@@ -145,7 +190,8 @@ impl Bridge {
                 (y - window["y"].as_f64()? as f32) * screen.height() / height,
             ))
         });
-        let wheel = std::mem::take(&mut state.wheel);
+        // A notch received after raw_input_hook belongs to the next frame.
+        let wheel = if in_room { 0 } else { std::mem::take(&mut state.wheel) };
         let release = state.release_tap.take();
         (position, wheel, ready && state.ptt_enabled && state.pressed, ready, release)
     }

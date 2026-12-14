@@ -24,15 +24,18 @@ pub(super) struct Scene {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub sections: Vec<Section>,
+    pub transparent: Vec<(i32,u16)>,
     pub opaque: i32,
     pub body_start: i32,
     pub water_start: i32,
+    pub mist_start: i32,
 }
 
 // Opaque groups have contiguous indices. Keep a conservative envelope for
 // known moving parts and leave hand-held or locally authored pieces unculled.
 pub(super) struct Section {
     pub end: i32,
+    pub variants: u16,
     pub bounds: Option<(Vec3,Vec3)>,
     pub casts: bool,
     pub wing: u8,
@@ -47,7 +50,7 @@ pub(super) const SUDS:u8=8;
 pub(super) const TOYS:u8=16;
 
 impl Section {
-    fn new(name:&str,part:usize,lo:Vec3,hi:Vec3,end:i32)->Self {
+    fn new(name:&str,part:usize,lo:Vec3,hi:Vec3,end:i32,variants:u16)->Self {
         let outside=matches!(name,"Stage"|"Sun"|"Track");
         let centre=(lo+hi)*0.5;
         let extent=(hi-lo)*0.5;
@@ -64,7 +67,7 @@ impl Section {
                 "Sofa"=>Some(vec3(0.04,0.05,0.)),
                 "Sash0"|"Sash1"|"Slider"=>Some(vec3(0.,0.,1.1)),
                 "Ceiling"|"Strip"|"PowerButton"|"CaseLed"=>Some(Vec3::splat(0.01)),
-                _ if part==0=>Some(Vec3::ZERO),
+                _ if part==0 || (88..=93).contains(&part)=>Some(Vec3::ZERO),
                 _=>None,
             };
             extra.map(|margin|(centre,extent+margin))
@@ -72,22 +75,22 @@ impl Section {
         // Fixed meshes stay in their wing. Hand-held items, partition skins
         // and the shared ceiling can be seen from either side of a doorway.
         let wing=match name {
-            "BathShell"|"Bath"|"Vanity"|"Toilet"=>BATH,
+            "BathShell"|"BathFloor"|"Bath"|"Vanity"|"Toilet"=>BATH,
             "BathJet"|"BathFoam"=>SUDS,
             "DuckA"|"DuckB"=>TOYS,
             "HallFloor"|"HallShell"|"HallRug"|"Kitchen"|"DiningTable"|"DiningChair0"|"DiningChair1"|
             "MediaUnit"|"Console"|"Television"|"Workbench"|"Sofa"|"ThrowA"|"ThrowB"|
-            "EntryShell"|"Entrance"|"HallRockers"|"HallCurtains"=>LIVING,
+            "EntryShell"|"EntryFloor"|"Entrance"|"HallRockers"|"HallCurtains"=>LIVING,
             "BathDoor"|"HallLights"=>LIVING|BATH,
             "Roof"|"DoorTrim"|"StudioDoor"|"Cup"|"Liquid"|"Remote"|"Pot"|"Stream"|
-            "Stick"|"Ember"|"Smoke"=>BEDROOM|LIVING|BATH,
+            "Stick"|"Ember"|"Smoke"|"Phone"=>BEDROOM|LIVING|BATH,
             _ if hi.z<=3.01 || outside=>BEDROOM,
             _=>BEDROOM|LIVING|BATH,
         };
         let casts=wing & (BEDROOM|LIVING)!=0 && !outside && !matches!(name,"CurtainA"|"CurtainB"|"CaseFans"|"Strip"|"SpeakerRing"
-            |"HallCurtains"|"Liquid"|"Pot"|"Stream"|"Stick"|"Ember"|"Stub");
+            |"HallCurtains"|"Liquid"|"Pot"|"Stream"|"Stick"|"Ember"|"Stub"|"Phone");
         let piece=(62..68).contains(&part).then(|| part-62);
-        Self {end,bounds,casts,wing,piece,panorama:name=="Stage"}
+        Self {end,variants,bounds,casts,wing,piece,panorama:name=="Stage"}
     }
 }
 
@@ -103,7 +106,8 @@ const PARTS: &[&str] = &["Room","Base","Seat","Cup","CurtainA","CurtainB","Slide
     "ChessPawn","ChessKnight","ChessBishop","ChessRook","ChessQueen","ChessKing",
     "StudioDoor","BathDoor","ThrowA","ThrowB","Roof","HallLights","Stage","Sofa","HallRockers",
     "BathWater","BathJet","BathFoam","DuckA","DuckB","HallCurtains",
-    "Hammer","DiningChair0","DiningChair1","Kitchen","DiningTable"];
+    "Hammer","DiningChair0","DiningChair1","Kitchen","DiningTable",
+    "BedroomFloor","HallFloor","EntryFloor","BathFloor","BedShared","Desk"];
 const MATERIALS: &[&str] = &["solid","wood","metal","fabric","flowers","ceramic","drape",
     "left","right","glow","bulb","poster","rug","net","wall","sky","field","paper",
     "flute","pane","sun","shadow","hand","canopy","shade","locator","reflector",
@@ -122,12 +126,15 @@ impl Scene {
         let mut indices = Vec::new();
         let mut sections = Vec::new();
         let mut transparent = Vec::new();
+        let mut glass_ranges:Vec<(i32,u16)> = Vec::new();
         let mut body = Vec::new();
         let mut water = Vec::new();
+        let mut mist = Vec::new();
         for mesh in doc.meshes() {
-            let Some(name)=skins.binding(mesh.name().unwrap_or_default()) else { continue; };
+            let Some((name,variants))=skins.binding(mesh.name().unwrap_or_default()) else { continue; };
             let part = PARTS.iter().position(|&s| s==name).unwrap_or(0);
             let first=indices.len();
+            let glass_start=transparent.len();
             let mut lo=Vec3::splat(f32::INFINITY);
             let mut hi=-lo;
             for p in mesh.primitives() {
@@ -161,7 +168,8 @@ impl Scene {
                 }
                 let destination = match kind {
                     "water" if name=="BathWater" => &mut water,
-                    "hand" => &mut body, "shadow" | "glass" | "mist" | "flame" => &mut transparent,
+                    "mist" | "flame" => &mut mist,
+                    "hand" => &mut body, "shadow" | "glass" => &mut transparent,
                     _ => &mut indices,
                 };
                 let start=destination.len();
@@ -211,10 +219,19 @@ impl Scene {
                 }
             }
             if indices.len()>first {
-                sections.push(Section::new(name,part,lo,hi,indices.len() as i32));
+                sections.push(Section::new(name,part,lo,hi,indices.len() as i32,variants));
+            }
+            if transparent.len()>glass_start {
+                let end=transparent.len() as i32;
+                match glass_ranges.last_mut() {
+                    Some((last,mask)) if *mask==variants=>*last=end,
+                    _=>glass_ranges.push((end,variants)),
+                }
             }
         }
         if indices.is_empty() { return Err("empty room".into()); }
+        super::phone::append(&mut vertices,&mut indices);
+        sections.push(Section::new("Phone",94,Vec3::ZERO,Vec3::ZERO,indices.len() as i32,u16::MAX));
         for face in hammer::mesh() {
             let first=vertices.len() as u32;
             let [r,g,b]=face.color.map(|c| c as f32/255.);
@@ -231,7 +248,9 @@ impl Scene {
         indices.append(&mut body);
         let water_start = indices.len() as i32;
         indices.append(&mut water);
-        Ok(Self { vertices, indices, sections, opaque, body_start, water_start })
+        let mist_start=indices.len() as i32;
+        indices.append(&mut mist);
+        Ok(Self { vertices, indices, sections, transparent:glass_ranges, opaque, body_start, water_start, mist_start })
     }
 }
 
@@ -247,6 +266,26 @@ pub(super) fn fallback_avatar(m: &Model, transform: Mat4) -> Vec<Vertex> {
         }
     }
     out
+}
+
+// The two faces and four edges use the room's existing dynamic triangle buffer.
+pub(super) fn shutter(out:&mut Vec<Vertex>, frame:Mat4) {
+    let mid=frame.transform_point3(Vec3::Y*0.5);
+    let axes=[frame.x_axis.truncate(),frame.y_axis.truncate()*0.5,frame.z_axis.truncate()];
+    for i in 0..3 {
+        let u=axes[(i+1)%3];
+        let v=axes[(i+2)%3];
+        for side in [-1.,1.] {
+            let centre=mid+axes[i]*side;
+            let n=axes[i].normalize()*side;
+            let shade=if i==2 {0.016} else {0.066};
+            for (x,y) in [(-1.,-1.),(1.,-1.),(1.,1.),(-1.,-1.),(1.,1.),(-1.,1.)] {
+                let p=centre+u*x+v*y;
+                out.push([p.x,p.y,p.z,n.x,n.y,n.z,0.5+0.5*x,0.5+0.5*y,
+                    shade,shade,shade,62.,0.,1.,1.]);
+            }
+        }
+    }
 }
 
 impl Room {
@@ -281,6 +320,7 @@ impl Room {
 
     pub(super) fn action_hand(&self,obj:Object,action:Action)->HandSide {
         use Action::*;
+        if action==SetPhone {return self.phone.hand;}
         if self.drink.held {
             return if matches!(action,Drink|SetCup) {self.drink.hand} else {self.drink.hand.opposite()};
         }
@@ -289,6 +329,9 @@ impl Room {
         }
         if self.remote.held {
             return if action==SetRemote {self.remote.hand} else {self.remote.hand.opposite()};
+        }
+        if self.phone.held {
+            return self.phone.hand.opposite();
         }
         if self.water.held.is_some() {
             return if matches!(action,TossDuck(_)) {self.water.hand} else {self.water.hand.opposite()};
@@ -304,6 +347,12 @@ impl Room {
             Object::Kit(i)=>(self.kit_at(i,self.kit.out[i]),desk),
             Object::Mug=>return self.mug_hand(action,desk),
             Object::Remote=>(self.remote.home(),self.remote.place.facing(self.eye,desk)),
+            Object::Phone=>{
+                let at=self.phone.hit_box().0;
+                let facing=if at.z< -1.9 {desk} else if at.x>3. {ahead(Vec3::X)}
+                    else if at.z>3. {super::furniture::DINING} else {super::TABLE};
+                (at,facing)
+            }
             Object::Game(i)=>(Self::game_at(i,self.game_box==Some(i)),ahead(Vec3::X)),
             Object::Book(i)=>(Self::book_at(i),ahead(-Vec3::X)),
             Object::Chair=>(self.chair_pos(),ahead(-Vec3::Z)),
@@ -355,6 +404,9 @@ pub(super) struct Pose {
     pub ducks: [Mat4;2],
     pub ripples: [[f32;4];2],
     pub papers: [[f32;4];4],
+    pub floors: [[f32;4];4],
+    pub variants: u16,
+    pub bed_style: u8,
     pub edit_bounds: [f32;4],
     pub liquid: [f32;4],
     pub games: [Mat4;3],
@@ -362,12 +414,14 @@ pub(super) struct Pose {
     pub accessories: [Mat4;3],
     pub cigarette: Mat4,
     pub smoking: [f32;4],
+    pub mist: [[f32;4];13],
     pub pack_fold: f32,
     pub props: [f32;4],
     pub computer: [f32;4],
     pub remote: Mat4,
+    pub phone: Mat4,
     pub buttons: [f32;4],
-    pub landing: [[f32;4];5],
+    pub landing: [[f32;4];super::placement::LANDINGS],
     pub clock: f32,
 }
 
@@ -387,6 +441,7 @@ impl Pose {
         use Action::*;
         const TILT: f32 = 0.115;
         let cup=room.cup_pose();
+        let (phone,phone_grip,phone_lift)=room.phone_pose();
         let (accessories,cigarette,smoking,draw)=room.smoking_pose();
         let bag=room.bag();
         let pressure=|i| if bag==Some(i) { room.sitting } else { 0. };
@@ -410,13 +465,16 @@ impl Pose {
             filling:room.water.filling,
             ducks:[Mat4::IDENTITY;2],ripples:room.water.ripples,
             papers:room.decor.papers(),edit_bounds:room.decor.bounds(),
+            floors:room.decor.floors(),variants:super::furniture::choices(room.decor.current()),
+            bed_style:room.decor.current().bedroom_furniture[0],
             liquid:room.liquid(cup),
             games,
             books:[0,1].map(|i| room.book_pose(i)),
             accessories, cigarette, smoking, pack_fold:room.pack_fold(),
+            mist:room.kit.mist.map(|v|v.to_array()),
             props:[draw,room.kit.stubs as f32,room.speaker.level(),0.],
             computer:room.displays.case_pose(),
-            remote:room.remote_pose(),buttons:room.remote.buttons(),landing:room.landings(),
+            remote:room.remote_pose(),phone,buttons:room.remote.buttons(),landing:room.landings(),
             clock:room.clock,
             body: room.body_pose(),
             drawers: [room.drawers[0],room.drawers[1],room.drawers[2],0.],
@@ -492,10 +550,6 @@ impl Pose {
             cup*Mat4::from_scale(vec3(if on_handle { 1. } else { -1. },1.,handle.sign()))
                 *Mat4::from_translation(vec3(0.072,-0.035,0.094)*(1.-amount))
         };
-        if room.drink.held {
-            pose.hand=mug_hand(1.);
-            pose.contact=[mug_part,1.,0.,room.drink.hand.sign()];
-        }
         if room.kit.in_hand() {
             pose.hand=cigarette*room.kit.hand.mirror()*Mat4::from_translation(vec3(0.,0.,-0.014));
             pose.contact=[58.,1.,0.,room.kit.hand.sign()];
@@ -504,7 +558,20 @@ impl Pose {
             pose.hand=pose.remote*room.remote.hand.mirror();
             pose.contact=[53.,1.,room.remote.focus,room.remote.hand.sign()];
         }
-        if room.task_lamp.reach>0. && room.motion.is_none() && room.hand.is_none() {
+        if phone_grip>0. {
+            let hand=room.phone.hand;
+            // Come over the edge first. Tuck the fingers underneath after liftoff.
+            let edge=1.-super::smooth((phone_lift/0.23).min(1.));
+            let offset=vec3(0.038,0.047,0.003)*edge+vec3(0.082,0.078,0.024)*(1.-phone_grip);
+            pose.hand=phone*hand.mirror()*Mat4::from_translation(offset);
+            pose.contact=[53.,phone_grip,-1.-super::smooth(room.phone.focus),hand.sign()];
+        }
+        // The phone's separate thumb follows the main grip. The opposite wrist
+        // can hold or animate the cup independently through the support channel.
+        if room.drink.held {
+            pose.reach(mug_hand(1.),[mug_part,1.,0.,room.drink.hand.sign()]);
+        }
+        if room.task_lamp.reach>0. && room.motion.is_none() && room.hand.is_none() && !room.hands_full() {
             let amount=super::smooth(room.task_lamp.reach);
             let knob=room.task_lamp.arm().transform_point3(super::lighting::NECK);
             let toward=(room.eye-knob).normalize_or_zero();
@@ -556,8 +623,7 @@ impl Pose {
                     _ if room.drink.held=>1.,
                     _=>grip,
                 };
-                pose.hand=mug_hand(grip);
-                pose.contact=[mug_part,grip,0.,side];
+                pose.reach(mug_hand(grip),[mug_part,grip,0.,side]);
             }
             TakeRemote | SetRemote => {
                 let u=if m.action==TakeRemote { t } else { m.duration-t };
@@ -644,7 +710,7 @@ impl Pose {
                 let palm=Mat4::from_rotation_translation(rot,p+axis*(0.16*(1.-grip)))*m.hand.mirror();
                 pose.reach(palm,[22.,grip,0.38,side]);
             }
-            Open | Close => {
+            Open | Close if !room.hands_full() => {
                 let p = if let Object::Door(i)=m.object {
                     room.home.handle(i,room.eye)
                 } else if let Object::Window(i)=m.object {
@@ -695,7 +761,7 @@ impl Pose {
                     super::smooth(u)+0.4*(u*std::f32::consts::TAU).sin()
                 } else { 1.-super::smooth((t/0.43).min(1.)) };
             }
-            Sit | Stand if grip>0. => if let Object::DiningChair(i)=m.object {
+            Sit | Stand if grip>0. && !room.hands_full() => if let Object::DiningChair(i)=m.object {
                 let centre=room.dining_position(i);
                 let near=super::dining::side(i,room.standing.x);
                 let back=super::dining::back(i);

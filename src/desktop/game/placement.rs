@@ -1,11 +1,102 @@
 //! A prop's rest, grip, targeting and projected footprint share the same socket.
-use super::{Mat4, Object, Room, TABLE, Vec3, russian, smooth, vec3};
+use super::{Action, Mat4, Object, Room, TABLE, Vec3, russian, smooth, vec3};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Stroke, vec2};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Surface { Desk, Table, Cabinet, Dining, Kitchen }
 
 const PLACES: [Surface; 5] = [Surface::Desk, Surface::Table, Surface::Cabinet,Surface::Dining,Surface::Kitchen];
+pub(super) const LANDINGS:usize=super::phone::SPOTS.len()+PLACES.len();
+
+#[derive(Clone,Copy)]
+struct Socket {
+    object:Object,
+    at:Vec3,
+    action:Action,
+}
+
+impl Socket {
+    fn base(self)->Vec3 {
+        let height=match self.action {
+            Action::SetPhone=>super::phone::BASE,
+            Action::SetRemote=>0.0125,
+            _=>0.059,
+        };
+        self.at-Vec3::Y*height
+    }
+}
+
+/// Short chains of overlapping spheres follow the final pose, including on the sofa.
+/// Only hand-held objects use these clearances. Furniture sockets stay fixed.
+#[derive(Default)]
+pub(super) struct BodySpace(Vec<(Vec3,f32)>);
+
+impl BodySpace {
+    pub fn update(&mut self,model:&super::Model,transform:Mat4,eye:Vec3) {
+        use crate::Target::*;
+        self.0.clear();
+        let at=|p|transform.transform_point3(p);
+        let Some(hips)=model.anchor(Backside).or_else(||model.ground.map(|g|g.0)).map(at) else {return;};
+        let Some(head)=model.anchor(Head).map(at) else {return;};
+        if !hips.is_finite() || !head.is_finite() || hips.distance_squared(eye)>6.25 {return;}
+        let [shoulders,elbows,knees]=model.blanket_joints.map(|pair|pair.map(|p|p.map(at)));
+        let width=shoulders.map_or(0.35,|[l,r]|l.distance(r)).clamp(0.24,0.49);
+        let chest=shoulders.map_or(hips.lerp(head,0.75),|[l,r]|(l+r)*0.5);
+        let up=model.head_axes.map_or(Vec3::Y,|q|q*Vec3::Y);
+        let crown=head+transform.transform_vector3(up).normalize_or_zero()*0.087;
+        let mut chain=|a:Vec3,b:Vec3,r:f32| {
+            if !a.is_finite() || !b.is_finite() {return;}
+            let count=(a.distance(b)/r).ceil().clamp(1.,10.) as usize;
+            for i in 0..=count {self.0.push((a.lerp(b,i as f32/count as f32),r));}
+        };
+        chain(head,crown,0.134);
+        chain(chest,head,0.101);
+        chain(hips,chest,(width*0.49).clamp(0.147,0.21));
+        for i in 0..2 {
+            if let (Some(s),Some(e))=(shoulders,elbows) {
+                chain(s[i],e[i],0.067);
+                if let Some(wrist)=model.anchor([LeftHand,RightHand][i]).map(at) {
+                    chain(e[i],wrist,0.06);
+                }
+            }
+            if let Some(k)=knees {
+                chain(hips,k[i],0.107);
+                if let Some((heel,_,_))=model.feet[i] {chain(k[i],at(heel),0.073);}
+            }
+        }
+    }
+
+    // Retract on the same eye ray so a nearby body cannot flip the grip to its far side.
+    pub fn grip(&self,eye:Vec3,to:Vec3,r:f32)->Vec3 {
+        let travel=to-eye;
+        let length=travel.length();
+        if length<=0.112 || self.0.is_empty() {return to;}
+        let axis=travel/length;
+        let mut stop=length;
+        for &(centre,radius) in &self.0 {
+            let v=centre-eye;
+            let depth=v.dot(axis);
+            let reach=radius+r;
+            if depth<=0. || depth>length+reach {continue;}
+            let distance=(v-axis*depth).length();
+            if distance>=reach+0.048 {continue;}
+            let front=depth-(reach*reach-distance*distance).max(0.).sqrt();
+            let ease=smooth(((reach+0.048-distance)/0.048).min(1.));
+            stop=stop.min(length-(length-front).max(0.)*ease);
+        }
+        eye+axis*stop.max(0.112)
+    }
+
+    pub fn deflect(&self,mut point:Vec3,margin:f32)->Vec3 {
+        for &(centre,radius) in &self.0 {
+            let away=point-centre;
+            if away.length_squared()<(radius+margin).powi(2) {
+                point=centre+away.try_normalize().unwrap_or(Vec3::Y)*(radius+margin);
+            }
+        }
+        point
+    }
+}
 
 impl Surface {
     pub fn from_object(object: Object) -> Option<Self> {
@@ -56,32 +147,43 @@ impl Surface {
 }
 
 impl Room {
-    fn socket(&self, place: Surface) -> Vec3 {
-        if self.remote.held { place.remote() } else { place.cup(self.mug) }
+    fn sockets(&self) -> impl Iterator<Item=Socket> + '_ {
+        // Phone footprints come first, followed by any mug held in the other hand.
+        let phone=super::phone::SPOTS.into_iter().take(if self.phone.held {super::phone::SPOTS.len()} else {0})
+            .map(|(object,at)|Socket{object,at,action:Action::SetPhone});
+        let props=PLACES.into_iter().filter_map(move |place| {
+            let (at,action)=if self.remote.held {(place.remote(),Action::SetRemote)}
+                else if self.drink.held && self.drink.service.is_none() {(place.cup(self.mug),Action::SetCup)}
+                else {return None;};
+            Some(Socket{object:place.object(),at,action})
+        });
+        phone.chain(props)
+    }
+
+    pub(super) fn placements(&self, object:Object) -> impl Iterator<Item=Action> + '_ {
+        self.sockets().filter_map(move |s|
+            (s.object==object && self.eye.distance(s.at)<=self.settings.reach_m).then_some(s.action))
     }
 
     pub(super) fn can_place(&self, object: Object) -> bool {
-        (self.remote.held || (self.drink.held && self.drink.service.is_none()))
-            && Surface::from_object(object).is_some_and(|place|
-                self.eye.distance(self.socket(place)) <= self.settings.reach_m)
+        self.placements(object).next().is_some()
     }
 
     // The projected chevron sits above the real surface. A ray aimed at
     // its centre can pass just above the cabinet or hit something behind it.
-    pub(super) fn aimed_marker(&self, hit:Option<Object>, distance:f32)->Option<Object> {
-        if !(self.remote.held || self.drink.held) || self.drink.service.is_some() { return None; }
+    pub(super) fn aimed_marker(&self, hit:Option<Object>, distance:f32)->Option<(Object,Action)> {
+        if !(self.remote.held || self.drink.held || self.phone.held) { return None; }
         let ray=self.rotation()*-Vec3::Z;
-        let rise=if self.remote.held { 0.0745 } else { 0.028 };
         let mut closest=6.6;
         let mut result=None;
-        for place in PLACES {
-            let offset=self.socket(place)+Vec3::Y*rise-self.eye;
+        for socket in self.sockets() {
+            let offset=socket.base()+Vec3::Y*0.087-self.eye;
             let depth=offset.dot(ray);
             if depth<0.15 || depth>=closest { continue; }
-            if hit.is_some() && hit!=Some(place.object()) && distance<depth-0.032 { continue; }
+            if hit.is_some() && hit!=Some(socket.object) && distance<depth-0.032 { continue; }
             if (offset-ray*depth).length()<(0.021+depth*0.025).min(0.135) {
                 closest=depth;
-                result=Some(place.object());
+                result=Some((socket.object,socket.action));
             }
         }
         result
@@ -89,7 +191,7 @@ impl Room {
 
     pub(super) fn clear_grip(&self, mut to:Vec3)->Vec3 {
         for (object,centre,half) in self.volumes() {
-            if matches!(object,Object::Door(_)|Object::Solid|Object::Entrance) {
+            if matches!(object,Object::Door(_)|Object::Solid|Object::Entrance|Object::MediaUnit) {
                 let delta=to-self.eye;
                 let bounds=half+Vec3::splat(0.116);
                 let a=(centre-bounds-self.eye)/delta;
@@ -112,24 +214,25 @@ impl Room {
     }
 
     // Preview the whole room, but only the near, targeted socket accepts E.
-    pub(super) fn landings(&self) -> [[f32;4];5] {
-        if !(self.remote.held || self.drink.held) || self.drink.service.is_some()
+    pub(super) fn landings(&self) -> [[f32;4];LANDINGS] {
+        if !(self.remote.held || self.drink.held || self.phone.held) || self.phone.focus>0.
             || self.remote.inspecting() || self.airtime>0. || self.motion.is_some()
-            || self.panel_open() || self.wheel.is_some() || self.pointer.panel().is_some() {
-            return [[0.;4];5];
+            || self.panel_open() || self.wheel.is_some() || !self.pointer.looking() {
+            return [[0.;4];LANDINGS];
         }
         let (hit,distance)=self.aim(true);
-        let aimed=self.aimed_marker(hit,distance).or(hit);
-        PLACES.map(|place| {
-            let at=self.socket(place);
-            if super::home::zone(at)!=super::home::zone(self.eye) { return [0.;4]; }
-            let d=self.eye.distance(at);
+        let aimed=self.aimed_marker(hit,distance);
+        let mut slots=[[0.;4];LANDINGS];
+        for (slot,socket) in slots.iter_mut().zip(self.sockets()) {
+            if super::home::zone(socket.at)!=super::home::zone(self.eye) { continue; }
+            let d=self.eye.distance(socket.at);
             let near=d<=self.settings.reach_m;
-            let intensity=if near && aimed==Some(place.object()) { 1. }
+            let selected=aimed.map_or(hit==Some(socket.object),|pair|pair==(socket.object,socket.action));
+            let intensity=if near && selected { 1. }
                 else if near { 0.72 } else { 0.48*smooth(((6.6-d)/1.8).clamp(0.,1.)) };
-            let foot=if self.remote.held { 0.0125 } else { 0.059 };
-            (at-Vec3::Y*foot).extend(intensity).to_array()
-        })
+            *slot=socket.base().extend(intensity).to_array();
+        }
+        slots
     }
 
     pub(super) fn placement_hud(&self, p: &egui::Painter, rect: Rect, matrix: Mat4) {

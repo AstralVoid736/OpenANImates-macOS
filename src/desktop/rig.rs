@@ -12,6 +12,11 @@ use std::sync::Arc;
 mod hands;
 #[path = "arm_stance.rs"]
 mod arm_stance;
+#[path = "skin_normals.rs"]
+mod skin_normals;
+use skin_normals::inverse_normal;
+#[path = "gpu_skin.rs"]
+pub(super) mod gpu_skin;
 #[path = "leg.rs"]
 mod leg;
 #[path = "walk_cycle.rs"]
@@ -73,6 +78,24 @@ struct Skin {
     joints: Vec<usize>,
     inverse: Vec<Mat4>,
 }
+
+type Influence = ([u16; 4], [f32; 4]);
+
+// Immutable across frames and shared with the normal worker.
+#[derive(Clone)]
+struct Weights(Arc<[Influence]>);
+
+impl std::ops::Deref for Weights {
+    type Target = [Influence];
+    fn deref(&self) -> &[Influence] { &self.0 }
+}
+
+impl<'a> IntoIterator for &'a Weights {
+    type Item = &'a Influence;
+    type IntoIter = std::slice::Iter<'a, Influence>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
 struct Primitive {
     grip_passthrough: bool,
     lighting: Arc<[super::material::Sample]>,
@@ -95,8 +118,8 @@ struct Primitive {
     skin: Option<usize>,
     positions: Arc<[Vec3]>,
     indices: Vec<u32>,
-    influences: Vec<([u16; 4], [f32; 4])>,
-    extra_influences: Vec<([u16; 4], [f32; 4])>,
+    influences: Weights,
+    extra_influences: Weights,
     color: Color32,
     morphs: Vec<Arc<[Vec3]>>,
     texture: Option<usize>,
@@ -115,6 +138,27 @@ impl Primitive {
             .chain(self.extra_influences.get(vi))
             .flat_map(|&(j, w)| j.into_iter().zip(w))
     }
+
+    fn skin_point(&self, i: usize, p: Vec3, palette: &[Mat4]) -> Vec3 {
+        let (j, w) = self.influences[i];
+        if self.extra_influences.is_empty() && w[0] == 1. {
+            return palette[j[0] as usize].transform_point3(p);
+        }
+        let mut q = Vec4::ZERO;
+        for &(j, w) in std::iter::once(&self.influences[i]).chain(self.extra_influences.get(i)) {
+            for k in 0..4 {
+                if w[k] > 0. {
+                    q += palette[j[k] as usize] * p.extend(1.) * w[k];
+                }
+            }
+        }
+        q.truncate()
+    }
+}
+fn triangle_target([a, b, c]: [Option<Target>; 3]) -> Option<Target> {
+    if a == b || a == c { a }
+    else if b == c { b }
+    else { [a, b, c].into_iter().flatten().find(|t| matches!(t, Target::Hem(_))) }
 }
 enum Values {
     Translation(Vec<Vec3>),
@@ -257,6 +301,8 @@ pub(super) const BONE_ALIASES:&[(&str,&[&str])]=&[
 
 pub struct Rig {
     pub(super) fragments:Option<Arc<super::surface_gl::Assets>>,
+    pub(super) gpu_skin: Option<gpu_skin::Plan>,
+    hit_groups: Vec<std::sync::OnceLock<Box<[Option<Target>]>>>,
     pub(super) live_pose:Option<Arc<crate::openani::Pose>>,
     /// Smooth fade-in weight (0..1) when OpenANI-1 starts delivering frames.
     pub(super) live_blend: f32,
@@ -298,6 +344,7 @@ pub struct Rig {
     rest: Vec<Trs>,
     parents: Vec<Option<usize>>,
     order: Vec<usize>,
+    subtree: Vec<std::ops::Range<usize>>,
     skins: Vec<Skin>,
     parts: Vec<Primitive>,
     weights: Vec<Vec<f32>>,
@@ -2135,6 +2182,17 @@ impl Rig {
         if order.len() != rest.len() {
             return Err("Цикл в дереве узлов".into());
         }
+        // The stack above visits each subtree in one contiguous depth-first run.
+        let mut subtree = vec![0..0; order.len()];
+        for (start, &node) in order.iter().enumerate() {
+            subtree[node] = start..start + 1;
+        }
+        for &node in order.iter().rev() {
+            if let Some(parent) = parents[node] {
+                let end = subtree[node].end;
+                subtree[parent].end = subtree[parent].end.max(end);
+            }
+        }
         let scene = doc
             .default_scene()
             .or_else(|| doc.scenes().next())
@@ -2637,8 +2695,8 @@ impl Rig {
                     skin,
                     positions,
                     indices,
-                    influences,
-                    extra_influences,
+                    influences: Weights(influences.into()),
+                    extra_influences: Weights(extra_influences.into()),
                     color: Color32::from_rgba_unmultiplied(
                         (r * 255.) as u8,
                         (g * 255.) as u8,
@@ -3300,6 +3358,9 @@ impl Rig {
         }
         let mut rig = Self {
             fragments:fragment_assets,
+            gpu_skin: None,
+            hit_groups: (0..parts.iter().map(|p| p.vertex_group + 1).max().unwrap_or(0))
+                .map(|_| std::sync::OnceLock::new()).collect(),
             live_pose:None,
             live_blend: 1.0,
             live_weight_shift: 0.0,
@@ -3337,6 +3398,7 @@ impl Rig {
             rest,
             parents,
             order,
+            subtree,
             skins,
             parts,
             weights,
@@ -3496,6 +3558,8 @@ impl Rig {
                 }
             }
         }
+        // The import bounds probe ran before the final left/right hit mapping.
+        for targets in &mut rig.hit_groups { targets.take(); }
         if rig.version.is_some() && meta.pointer("/openanimates/restingPose").is_none() {
             let tpose_arm = |upper: &str, lower: &str| {
                 let (&u, &l) = (rig.bones.get(upper)?, rig.bones.get(lower)?);
@@ -4752,13 +4816,6 @@ impl Rig {
         let stand_palettes = make_palettes(&stand_world);
         let alt_palettes = has_alt_pose.then(|| make_palettes(neutral));
 
-        let inverse_normal = |a: glam::Mat3| {
-            if a.determinant().abs() > 1e-12 {
-                a.inverse().transpose()
-            } else {
-                glam::Mat3::ZERO
-            }
-        };
         let skin_rest_normals = |part: &Primitive| -> Option<Vec<Vec3>> {
             if part.normals.is_empty() {
                 return None;
@@ -5339,7 +5396,22 @@ impl Rig {
 
     fn world_into(&self, local: &[Trs], world: &mut Vec<Mat4>) {
         world.resize(local.len(), Mat4::IDENTITY);
-        for &n in &self.order {
+        self.update_nodes(local, world, &self.order);
+    }
+    fn update_branch(&self, local: &[Trs], world: &mut [Mat4], root: usize) {
+        let nodes = &self.order[self.subtree[root].clone()];
+        debug_assert_eq!(nodes[0], root);
+        self.update_nodes(local, world, nodes);
+    }
+    fn update_chain(&self, local: &[Trs], world: &mut Vec<Mat4>, [a, b, c]: [usize; 3]) {
+        if [b, c].into_iter().all(|i| self.subtree[a].contains(&self.subtree[i].start)) {
+            self.update_branch(local, world, a);
+        } else {
+            self.world_into(local, world);
+        }
+    }
+    fn update_nodes(&self, local: &[Trs], world: &mut [Mat4], nodes: &[usize]) {
+        for &n in nodes {
             world[n] = self.parents[n].map_or(self.basis, |p| world[p]) * local[n].matrix();
         }
     }
@@ -5619,7 +5691,7 @@ impl Rig {
             let desired = inv.transform_vector3(target - pivot).normalize_or_zero();
             if current.length_squared() > 0.9 && desired.length_squared() > 0.9 {
                 local[joint].r = Quat::from_rotation_arc(current, desired) * local[joint].r;
-                self.world_into(local, world);
+                self.update_branch(local, world, joint);
             }
         }
     }
@@ -5660,9 +5732,10 @@ impl Rig {
         nylon: &mut super::nylon::Simulator,
         skirt: &mut super::skirt::Simulation,
         grab: &mut grab::Grab,
+        gpu: bool,
     ) -> Model {
         skirt.begin(state.now());
-        self.evaluate_inner(clip, state, reach, motion, None, false, Some(nylon), Some(skirt), Some(grab))
+        self.evaluate_mesh(clip, state, reach, motion, None, false, Some(nylon), Some(skirt), Some(grab), gpu)
     }
     #[cfg(feature = "desktop")]
     pub(super) fn room_dimensions(&self)->[f32;2] {
@@ -5753,61 +5826,36 @@ impl Rig {
             simulator.damage(part, mesh, face);
         }
     }
+    // Joint weights and the hit skeleton are fixed after import. A morph or a new
+    // pose changes the point but never its dominant joint.
+    fn hit_targets(&self, part: &Primitive) -> &[Option<Target>] {
+        self.hit_groups[part.vertex_group].get_or_init(|| {
+            let Some(skin) = part.skin else {
+                return vec![self.hit_nodes[part.node]; part.positions.len()].into_boxed_slice();
+            };
+            (0..part.positions.len()).map(|i| {
+                let (joint, _) = part.joint_weights(i).fold((0, -1.0), |best, next| {
+                    if next.1 > best.1 { next } else { best }
+                });
+                self.hit_nodes[self.skins[skin].joints[joint as usize]]
+            }).collect()
+        })
+    }
+
     fn posed_part(&self, part: &Primitive, weights: &[Vec<f32>], palettes: &[Vec<Mat4>], world: &[Mat4])
-        -> (Vec<Vec3>, Vec<Option<Target>>)
+        -> (Vec<Vec3>, &[Option<Target>])
     {
-            let mut points = Vec::with_capacity(part.positions.len());
-            let mut targets = Vec::with_capacity(part.positions.len());
-            let active = part
-                .morphs
-                .iter()
-                .zip(&weights[part.node])
-                .filter(|(delta, w)| w.abs() > 1e-4 && !delta.is_empty())
-                .collect::<Vec<_>>();
-            for (i, p) in part.positions.iter().enumerate() {
-                let mut p = *p;
-                for &(delta, w) in &active {
-                    p += delta[i] * *w;
-                }
-                let (p, target) = if let Some(s) = part.skin {
-                    let (j, w) = part.influences[i];
-                    let mut q = Vec4::ZERO;
-                    let mut best_joint = j[0] as usize;
-                    let mut best_w = w[0];
-                    for k in 0..4 {
-                        if w[k] > 0. {
-                            q += palettes[s][j[k] as usize] * p.extend(1.) * w[k];
-                            if w[k] > best_w {
-                                best_w = w[k];
-                                best_joint = j[k] as usize;
-                            }
-                        }
-                    }
-                    if let Some(&(j1, w1)) = part.extra_influences.get(i) {
-                        for k in 0..4 {
-                            if w1[k] > 0. {
-                                q += palettes[s][j1[k] as usize] * p.extend(1.) * w1[k];
-                                if w1[k] > best_w {
-                                    best_w = w1[k];
-                                    best_joint = j1[k] as usize;
-                                }
-                            }
-                        }
-                    }
-                    (
-                        q.truncate(),
-                        self.hit_nodes[self.skins[s].joints[best_joint]],
-                    )
-                } else {
-                    (
-                        world[part.node].transform_point3(p),
-                        self.hit_nodes[part.node],
-                    )
-                };
-                points.push((p - self.center) * self.scale);
-                targets.push(target);
-            }
-            (points, targets)
+        let active = part.morphs.iter().zip(&weights[part.node])
+            .filter(|(delta, w)| w.abs() > 1e-4 && !delta.is_empty()).collect::<Vec<_>>();
+        let points = part.positions.iter().enumerate().map(|(i, &p)| {
+            let p = active.iter().fold(p, |p, (delta, w)| p + delta[i] * **w);
+            let point = match part.skin {
+                Some(s) => part.skin_point(i, p, &palettes[s]),
+                None => world[part.node].transform_point3(p),
+            };
+            (point - self.center) * self.scale
+        }).collect();
+        (points, self.hit_targets(part))
     }
     pub(super) fn rest_anchor(
         &self,
@@ -5841,9 +5889,24 @@ impl Rig {
         motion: Option<&super::dance::Sample>,
         metrics: Option<&mut serde_json::Value>,
         skeletal_anchors_only: bool,
+        nylon: Option<&mut super::nylon::Simulator>,
+        skirt: Option<&mut super::skirt::Simulation>,
+        grab: Option<&mut grab::Grab>,
+    ) -> Model {
+        self.evaluate_mesh(clip, state, reach, motion, metrics, skeletal_anchors_only, nylon, skirt, grab, false)
+    }
+    fn evaluate_mesh(
+        &self,
+        clip: Option<(usize, f32)>,
+        state: &Companion,
+        reach: Option<(Target, Vec3)>,
+        motion: Option<&super::dance::Sample>,
+        metrics: Option<&mut serde_json::Value>,
+        skeletal_anchors_only: bool,
         mut nylon: Option<&mut super::nylon::Simulator>,
         mut skirt: Option<&mut super::skirt::Simulation>,
         mut grab: Option<&mut grab::Grab>,
+        gpu: bool,
     ) -> Model {
         // Also reject residual release targets and direct motion requests that bypass picking.
         let reach = reach.filter(|(target, _)| !target.is_limb() || !state.on_ledge());
@@ -6068,6 +6131,14 @@ impl Rig {
         if let Some((t, w)) = warmup_active {
             self.apply_intro(&mut local, &mut world, &mut vrm_channels, t, w);
         }
+        let room_motion=self.room_pose.or_else(||self.selfie.map(|_|RoomMotion::default()))
+            .filter(|_|state.activity()==Activity::Idle
+            && motion.is_none() && clip.is_none() && self.act.is_none() && self.knock_time.is_none()
+            && state.avatar_swap_time.is_none() && warmup_active.is_none() && task_frame.is_none());
+        let room_rest = room_motion.map_or(0., |r| {
+            body_mix * (1. - turn.plant) * (1. - r.prop_weight()) * live.map_or(0., |p| p.room_idle.unwrap_or(1.))
+        });
+        let room_motion = room_motion.filter(|_| !turn.active());
         if let Some(pose) = live {
             if let Some(mut live_local) = base_standing_local {
                 self.apply_live(pose, &mut live_local);
@@ -6078,22 +6149,28 @@ impl Rig {
             } else if body_mix > 0. {
                 self.apply_live(pose, &mut local);
             }
-            world = self.world(&local);
-            // The resident already eases out of idle on contact. Preserve that
-            // ramp so a pat doesn't snap the hips back between the feet.
+            self.world_into(&local, &mut world);
+            // Measure low arms in the source torso frame. The procedural hip
+            // roll changes the thigh axis, not the intended shoulder angle.
+            if let Some(bands) = garment.as_ref().filter(|_| room_rest > 0.001 && !pose.hem_contact) {
+                self.relax_room_arms(&mut local, &mut world, bands, room_rest);
+            }
             let room_pat = self.room_pose.is_some() && !state.hammer
                 && state.contact.as_ref().is_some_and(|c| c.target == Target::Head);
+            // Soft contacts fade the stance in tick_live. Limb IK still owns its support.
+            let settling = self.live_step_mix > 0.
+                && !reach.is_some_and(|(t, _)| t.is_limb())
+                && !state.contact.as_ref().is_some_and(|c| c.target.is_limb());
             if (self.live_weight_shift > 1e-4 || self.live_support.abs() > 1e-4)
                 && state.activity() == Activity::Idle
                 && self.room_pose.is_none_or(|r| r.idle>0.001 && r.carry.is_none())
-                && !turn.active()
-                && (room_pat || (reach.is_none() && state.contact.is_none()))
+                && (settling || room_pat || (reach.is_none() && state.contact.is_none()))
                 && state.avatar_swap_time.is_none()
                 && !grab.as_deref().is_some_and(|g| g.active())
                 && warmup_active.is_none()
                 && task_frame.is_none()
             {
-                let standing = self.room_pose.map_or(1., |r| {
+                let standing = (1. - turn.plant) * self.room_pose.map_or(1., |r| {
                     r.idle * (1. - r.preload.abs()) * (1. - r.prop_weight()) * (1. - r.weight)
                 });
                 let ws = self.live_weight_shift * body_mix * standing;
@@ -6134,19 +6211,6 @@ impl Rig {
                         || matches!(k.as_str(), "aa" | "ih" | "ou" | "ee" | "oh"))
             })
         });
-        // A touch starts from the same low shoulders as the preceding idle
-        // frame. Correct the base before posing either arm, never after IK.
-        // Share the room's idle layer without switching portrait picking to the game camera.
-        let room_motion=self.room_pose.or_else(||self.selfie.map(|_|RoomMotion::default()))
-            .filter(|_|state.activity()==Activity::Idle && !turn.active()
-            && motion.is_none() && clip.is_none() && self.act.is_none() && self.knock_time.is_none()
-            && state.avatar_swap_time.is_none() && warmup_active.is_none() && task_frame.is_none());
-        let room_rest = room_motion
-            .map_or(0., |r| live.map_or(0., |p| body_mix * p.room_idle.unwrap_or(1.))*(1.-r.prop_weight()));
-        if let Some(bands) = garment.as_ref().filter(|_| room_rest > 0.001
-            && !live.is_some_and(|pose| pose.hem_contact)) {
-            self.relax_room_arms(&mut local, &mut world, bands, room_rest);
-        }
         // The silent layer uses expression shapes only, so it cannot invent lip sync.
         let quiet_room=room_motion.filter(|_|state.contact.is_none() && reach.is_none()
             && !grab.as_deref().is_some_and(|g|g.active()) && state.reaction()==Reaction::Neutral
@@ -6281,7 +6345,7 @@ impl Rig {
                         let turn = Quat::from_rotation_x(-5. * amount)
                             * Quat::from_rotation_z(-13. * state.head_lean * amount);
                         hands::world_delta(self, &mut local, &world, bone, turn);
-                        world = self.world(&local);
+                        self.world_into(&local, &mut world);
                     }
                 }
             }
@@ -6294,8 +6358,8 @@ impl Rig {
                     hands::world_delta(self, &mut local, &world, hips, Quat::from_axis_angle(front, 0.075 * wave));
                 }
             }
-            world = self.world(&local);
-            if clip.is_none() {
+            self.world_into(&local, &mut world);
+            if clip.is_none() && self.room_pose.is_none_or(|p|p.carry.is_none()) {
                 self.back_pose(&mut local, &mut world, state, &turn);
                 if let Some(pose) = live.filter(|_| turn.turning > 0. && live_mix > 0.) {
                     turn.apply_live_sway(self, &mut local, &mut world, pose, live_mix);
@@ -6310,7 +6374,41 @@ impl Rig {
                 }
                 self.clear_arms(&mut local, &mut world, &bands);
             }
-            let authored = world.clone();
+            // Preserve only the five pre-IK transforms used for aiming and balance.
+            let head = self.bones.get("head").map(|&i| self.scaled(world[i].w_axis.truncate()));
+            let limbs = [
+                (
+                    Target::LeftHand,
+                    "leftHand",
+                    "leftLowerArm",
+                    "leftUpperArm",
+                    1.,
+                ),
+                (
+                    Target::RightHand,
+                    "rightHand",
+                    "rightLowerArm",
+                    "rightUpperArm",
+                    -1.,
+                ),
+                (
+                    Target::LeftFoot,
+                    "leftFoot",
+                    "leftLowerLeg",
+                    "leftUpperLeg",
+                    1.,
+                ),
+                (
+                    Target::RightFoot,
+                    "rightFoot",
+                    "rightLowerLeg",
+                    "rightUpperLeg",
+                    -1.,
+                ),
+            ].map(|(part, end, mid, arm, sign)| {
+                let initial = self.bones.get(end).map(|&i| (i, world[i]));
+                (part, initial, mid, arm, sign)
+            });
             let foot_grab = state.foot_grip.zip(reach)
                 .filter(|(grip, (target, _))| grip.target == *target);
             let mut balance = 0.;
@@ -6345,7 +6443,7 @@ impl Rig {
                         .map_or(self.basis, |p| world[p])
                         .inverse();
                     local[hips].t += inv.transform_vector3(delta);
-                    world = self.world(&local);
+                    self.update_branch(&local, &mut world, hips);
                     for (name, amount) in [
                         ("spine", -0.55),
                         ("chest", -0.28),
@@ -6360,50 +6458,15 @@ impl Rig {
                                 i,
                                 Quat::from_rotation_z(balance * amount),
                             );
-                            world = self.world(&local);
+                            self.update_branch(&local, &mut world, i);
                         }
                     }
                 }
             }
-            for (part, hand, mid, arm, sign) in [
-                (
-                    Target::LeftHand,
-                    "leftHand",
-                    "leftLowerArm",
-                    "leftUpperArm",
-                    1.,
-                ),
-                (
-                    Target::RightHand,
-                    "rightHand",
-                    "rightLowerArm",
-                    "rightUpperArm",
-                    -1.,
-                ),
-                (
-                    Target::LeftFoot,
-                    "leftFoot",
-                    "leftLowerLeg",
-                    "leftUpperLeg",
-                    1.,
-                ),
-                (
-                    Target::RightFoot,
-                    "rightFoot",
-                    "rightLowerLeg",
-                    "rightUpperLeg",
-                    -1.,
-                ),
-            ] {
+            for (part, initial, mid, arm, sign) in limbs {
                 let foot = matches!(part, Target::LeftFoot | Target::RightFoot);
                 if foot && foot_grab.is_some() { continue; }
-                let pos = |name: &str| {
-                    self.bones.get(name).map(|&i| {
-                        (authored[i].transform_point3(Vec3::ZERO) - self.center) * self.scale
-                    })
-                };
-                let hand0 = pos(hand);
-                let head = pos("head");
+                let hand0 = initial.map(|(_, pose)| self.scaled(pose.w_axis.truncate()));
                 let mut pole_override: Option<(Vec3, f32)> = None;
                 let to = if let Some((_, p)) = reach.filter(|(t, _)| *t == part && grab.is_none()) {
                     Some(p)
@@ -6477,9 +6540,9 @@ impl Rig {
                 } else {
                     None
                 };
-                if let (Some(to), Some(&hand), Some(&mid), Some(&arm)) = (
+                if let (Some(to), Some((hand, authored)), Some(&mid), Some(&arm)) = (
                     to,
-                    self.bones.get(hand),
+                    initial,
                     self.bones.get(mid),
                     self.bones.get(arm),
                 ) {
@@ -6511,11 +6574,11 @@ impl Rig {
                         );
                     }
                     if foot && reach.is_some_and(|(p, _)| p == part) {
-                        let base = (authored[hand].w_axis.truncate() - self.center) * self.scale;
+                        let base = (authored.w_axis.truncate() - self.center) * self.scale;
                         let strength = ((to - base).length() / 0.43).clamp(0., 1.);
                         let desired = Quat::from_rotation_z(-sign * 0.14 * strength)
                             * Quat::from_rotation_x(-0.34 * strength)
-                            * hands::rotation(authored[hand]);
+                            * hands::rotation(authored);
                         let delta =
                             hands::limit(desired * hands::rotation(world[hand]).inverse(), 1.30);
                         hands::world_delta(
@@ -6525,15 +6588,15 @@ impl Rig {
                             hand,
                             Quat::IDENTITY.slerp(delta, strength),
                         );
-                        world = self.world(&local);
+                        self.update_branch(&local, &mut world, hand);
                     } else if foot && balance != 0. {
                         let delta = hands::limit(
-                            hands::rotation(authored[hand])
+                            hands::rotation(authored)
                                 * hands::rotation(world[hand]).inverse(),
                             1.1,
                         );
                         hands::world_delta(self, &mut local, &world, hand, delta);
-                        world = self.world(&local);
+                        self.update_branch(&local, &mut world, hand);
                     }
                 }
             }
@@ -6600,7 +6663,7 @@ impl Rig {
         let mut notebook = None;
         if let Some((act, time)) = act {
             act.apply(self, &mut local, &mut weights, time);
-            world = self.world(&local);
+            self.world_into(&local, &mut world);
         } else if self.knock_time.is_none() && state.activity() == Activity::Idle
             && reach.is_none() && state.contact.is_none() && !grab.as_deref().is_some_and(|g| g.active())
         {
@@ -6633,7 +6696,7 @@ impl Rig {
                         hips,
                         Quat::from_axis_angle(up0, carry_yaw),
                     );
-                    world = self.world(&local);
+                    self.world_into(&local, &mut world);
                     let body_turned = self.body(&world);
                     let up_t = body_turned.map_or(Vec3::Y, |b| b.up);
                     let fwd_t = body_turned.map_or(Vec3::Z, |b| b.front);
@@ -6641,7 +6704,7 @@ impl Rig {
                     local[hips].t += parent
                         .inverse()
                         .transform_vector3((up_t * 0.08 - fwd_t * 0.025) * (carry / self.scale));
-                    world = self.world(&local);
+                    self.update_branch(&local, &mut world, hips);
                 }
             }
             let body = self.body(&world);
@@ -6672,7 +6735,7 @@ impl Rig {
                         * Quat::from_axis_angle(pitch, bend)
                         * Quat::from_axis_angle(forward, sway);
                     hands::world_delta(self, &mut local, &world, bone, delta);
-                    world = self.world(&local);
+                    self.update_branch(&local, &mut world, bone);
                 }
             }
         }
@@ -6796,14 +6859,14 @@ impl Rig {
                         let delta = Quat::from_axis_angle(up, neck_yaw)
                             * Quat::from_axis_angle(side, -neck_pitch);
                         hands::world_delta(self, &mut local, &world, neck, delta);
-                        world = self.world(&local);
+                        self.update_branch(&local, &mut world, neck);
                     }
                     let head_yaw = (total_yaw * 0.48).clamp(-0.50, 0.50);
                     let head_pitch = (total_pitch * 0.50).clamp(-0.52, 0.34);
                     let head_delta = Quat::from_axis_angle(up, head_yaw)
                         * Quat::from_axis_angle(side, -head_pitch);
                     hands::world_delta(self, &mut local, &world, head, head_delta);
-                    world = self.world(&local);
+                    self.update_branch(&local, &mut world, head);
 
                     let eye_yaw = (total_yaw - neck_yaw - head_yaw)
                         .clamp(-self.eye_limits[0], self.eye_limits[0]);
@@ -6815,11 +6878,9 @@ impl Rig {
                     for name in ["leftEye", "rightEye"] {
                         if let Some(&eye) = self.bones.get(name) {
                             hands::world_delta(self, &mut local, &world, eye, eye_delta);
+                            self.update_branch(&local, &mut world, eye);
                             rotated_eye = true;
                         }
-                    }
-                    if rotated_eye {
-                        world = self.world(&local);
                     }
                     if !rotated_eye {
                         let eye_gaze = Vec3::new(
@@ -6879,6 +6940,21 @@ impl Rig {
                 } else {
                     self.carry_pose(&mut local,&mut world,kind,amount);
                 }
+                // A shoulder carry has no planted feet. Apply the recoil after
+                // the carry pose has settled the spine, preserving both supports.
+                let recoil=state.back_recoil()*amount;
+                if kind==CarryKind::Shoulder && recoil>0. {
+                    if let Some(body)=self.body(&world) {
+                        let twist=[0.14,0.19,0.10][state.back_variant as usize]*state.back_side;
+                        for (bone,pitch,yaw) in [("spine",-0.088,twist),("neck",0.106,-0.47*twist)] {
+                            if let Some(&n)=self.bones.get(bone) {
+                                let q=Quat::from_axis_angle(body.up,yaw*recoil)*body.pitch(pitch*recoil);
+                                hands::world_delta(self,&mut local,&world,n,q);
+                                self.update_branch(&local, &mut world, n);
+                            }
+                        }
+                    }
+                }
             }
             if let Some((point,weight,pinch))=pose.chess_reach {
                 self.move_chess_piece(&mut local,&mut world,point,weight,pinch);
@@ -6899,7 +6975,7 @@ impl Rig {
             // The limbs wind along their length first; the corrective bones then shape the joints.
             for twist in &self.twists { twist.apply(&self.rest, &mut local); }
             for solver in &self.correctives { solver.apply(&mut local); }
-            world = self.world(&local);
+            self.world_into(&local, &mut world);
         }
         // Bows and ribbons hang from bones the pose above leaves rigid.
         let bodies = if skirt.is_some() && !self.bodies.is_empty() {
@@ -6948,7 +7024,7 @@ impl Rig {
         }
         let mut model = Model::default();
         model.feet = self.foot_segments(&world);
-        if self.room_pose.and_then(|r|r.relax).is_some_and(|s|!s.bed && !s.bath) {
+        if self.room_pose.is_some() {
             let point=|name:&str|self.bones.get(name).map(|&i|self.scaled(world[i].w_axis.truncate()));
             model.blanket_joints=[("leftUpperArm","rightUpperArm"),("leftLowerArm","rightLowerArm"),
                 ("leftLowerLeg","rightLowerLeg")].map(|(l,r)|Some([point(l)?,point(r)?]));
@@ -7042,14 +7118,8 @@ impl Rig {
                 .collect::<std::collections::BTreeMap<_, _>>();
             *out = serde_json::json!({"bones":bone_pose,"hands":hand_pose,"gaze":reported_gaze.to_array(),"spray":model.spray_base.filter(|_|motion.is_none()&&matches!(state.effect(),Some((crate::Effect::Spray,_)))).map(|p|serde_json::json!({"base":p.to_array(),"axis":[0,1,0],"height":0.10,"radius":0.028})),"morph_weights":weights.iter().enumerate().filter(|(_,w)|!w.is_empty()).collect::<std::collections::BTreeMap<_,_>>()});
         }
-        let group_count = self
-            .parts
-            .iter()
-            .map(|p| p.vertex_group + 1)
-            .max()
-            .unwrap_or(0)
-            .max(self.parts.len());
-        let mut groups: Vec<Option<(Vec<Vec3>, Vec<Option<Target>>, Option<u32>)>> =
+        let group_count = self.hit_groups.len();
+        let mut groups: Vec<Option<(Vec<Vec3>, &[Option<Target>], Option<u32>)>> =
             (0..group_count).map(|_| None).collect();
         let anatomy = self.body(&world);
         let pelvis = anatomy.filter(|_| ledge_motion && state.ledge_seat_blend > 0.5)
@@ -7095,18 +7165,28 @@ impl Rig {
             let half_d = (0.48 * span).max(0.75 * shoulder_half);
             Some((hips_p, bottom_y, neck_y, span, half_w, half_d))
         });
+        let shoulder_tap=self.room_pose.is_some_and(|p|p.rear && matches!(p.carry,Some((CarryKind::Shoulder,_))));
         let seat = self.room_pose.map_or(state.ledge_seat_blend > 0.55 && state.torso_hold < 0.25
-            || state.pose == crate::Pose::Back && state.turn_fraction() > 0.75, |p| p.rear && p.carry.is_none())
+            || state.pose == crate::Pose::Back && state.turn_fraction() > 0.75, |p| p.rear && (p.carry.is_none() || shoulder_tap))
             && motion.is_none()
             && clip.is_none()
             && state.activity() != Activity::Dance;
         let track_rear=seat && self.room_pose.is_some()
-            && state.contact.as_ref().is_some_and(|c|c.target==Target::Backside);
+            && (shoulder_tap || state.contact.as_ref().is_some_and(|c|c.target==Target::Backside));
         let mut remaining = vec![0usize; group_count];
         let visible = |part: &Primitive| !self.bound || part.tags.visible(state);
         let auto_seat = lap.is_some() && self.parts.iter().any(|p| !p.seat_panel.is_empty() && visible(p));
+        let normal_matrices = skin_normals::palettes(&palettes);
+        let gpu_pose = self.gpu_skin.as_ref().filter(|_| {
+            gpu && model.ground.is_some() && (model.hide_shadow || self.fragments.as_ref().is_some_and(|a| a.lit()))
+                && !state.censor() && !ledge_motion && !track_rear && model.notebook.is_none()
+                && reach.is_none() && state.contact.is_none() && !grab.as_deref().is_some_and(|g| g.active())
+                && !nylon.as_deref().is_some_and(super::nylon::Simulator::active)
+        }).and_then(|plan| plan.pose(self, &mut model, &weights, &palettes, &normal_matrices, visible));
+        let cpu = |i| !gpu_pose.as_ref().is_some_and(|pose| pose.contains(i));
+        let cpu_parts = || self.parts.iter().enumerate().filter(|(i, part)| visible(part) && cpu(*i));
         let mut capacity = 0;
-        for part in self.parts.iter().filter(|p| visible(p)) {
+        for (_, part) in cpu_parts() {
             remaining[part.vertex_group] += 1;
             capacity += part.indices.len() / 3;
         }
@@ -7145,7 +7225,9 @@ impl Rig {
                 })
                 .collect();
         }
-        let mut skinned_normals = std::collections::HashMap::new();
+        let mut skinned_normals = skin_normals::Frame::start(
+            cpu_parts().map(|(_, p)| p), &normal_matrices, &weights, &world,
+        );
         let mut leg_colliders = Vec::new();
         if (skirt.is_some() && !self.skirts.is_empty())
             || reach.is_some_and(|(target, _)| matches!(target, Target::Hem(_) | Target::Stocking { .. }))
@@ -7190,13 +7272,6 @@ impl Rig {
                 }
             }
         }
-        let inverse_normal = |a: glam::Mat3| {
-            if a.determinant().abs() > 1e-12 {
-                a.inverse().transpose()
-            } else {
-                glam::Mat3::ZERO
-            }
-        };
         model.surfaces.reserve(capacity);
         let use_atlas = self.parts.iter().any(|p| !p.atlas.is_empty());
         if use_atlas {
@@ -7293,10 +7368,7 @@ impl Rig {
         } else {
             None
         };
-        for (part_index, part) in self.parts.iter().enumerate() {
-            if !visible(part) {
-                continue;
-            }
+        for (part_index, part) in cpu_parts() {
             let (base, targets, offset) = groups[part.vertex_group].get_or_insert_with(|| pose_group(part));
             let dynamic = self.skirts.get(&part.vertex_group).filter(|_| !original_mode && skirt.is_some());
             let cloth = dynamic.is_some() || part.cloth.targets().any(|t| state.permits_target(t));
@@ -7460,58 +7532,7 @@ impl Rig {
             } else {
                 part.color
             };
-            let normals: &[Vec3] = if part.normals.is_empty() {
-                &[]
-            } else {
-                skinned_normals
-                    .entry(part.normal_group)
-                    .or_insert_with(|| -> Vec<Vec3> {
-                        let active: Vec<_> = part
-                            .normal_morphs
-                            .iter()
-                            .zip(&weights[part.node])
-                            .filter(|(d, w)| !d.is_empty() && **w != 0.)
-                            .collect();
-                        let morphed = part
-                            .normals
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &n)| active.iter().fold(n, |n, (d, w)| n + d[i] * **w));
-                        if let Some(s) = part.skin {
-                            let normal_matrices = palettes[s]
-                                .iter()
-                                .map(|&m| inverse_normal(glam::Mat3::from_mat4(m)))
-                                .collect::<Vec<_>>();
-                            morphed
-                                .enumerate()
-                                .map(|(vi, normal)| {
-                                    let (j, w) = part.influences[vi];
-                                    if part.extra_influences.is_empty() && w[0] == 1. {
-                                        return (normal_matrices[j[0] as usize] * normal)
-                                            .normalize_or_zero();
-                                    }
-                                    let mut n_acc = Vec3::ZERO;
-                                    for k in 0..4 {
-                                        if w[k] > 0. {
-                                            n_acc += (normal_matrices[j[k] as usize] * normal) * w[k];
-                                        }
-                                    }
-                                    if let Some(&(j1, w1)) = part.extra_influences.get(vi) {
-                                        for k in 0..4 {
-                                            if w1[k] > 0. {
-                                                n_acc += (normal_matrices[j1[k] as usize] * normal) * w1[k];
-                                            }
-                                        }
-                                    }
-                                    n_acc.normalize_or_zero()
-                                })
-                                .collect()
-                        } else {
-                            let m = inverse_normal(glam::Mat3::from_mat4(world[part.node]));
-                            morphed.map(|n| (m * n).normalize_or_zero()).collect()
-                        }
-                    })
-            };
+            let normals = skinned_normals.get(part);
             let normal_eps_sq = (1e-5 * self.scale).powi(2);
             let rotate_vertex_normals = |ref_pts: &[Vec3]| -> Vec<Vec3> {
                 let mut before_acc = vec![Vec3::ZERO; points.len()];
@@ -7608,16 +7629,7 @@ impl Rig {
                 && !part_skin_bias && part.skin_material_rank == 0 && !part.leg_bound;
             for (fi, t) in part.indices.chunks_exact(3).enumerate() {
                 let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
-                let target = if targets[a] == targets[b] || targets[a] == targets[c] {
-                    targets[a]
-                } else if targets[b] == targets[c] {
-                    targets[b]
-                } else {
-                    [targets[a], targets[b], targets[c]]
-                        .into_iter()
-                        .flatten()
-                        .find(|t| matches!(t, Target::Hem(_)))
-                };
+                let target = triangle_target([targets[a], targets[b], targets[c]]);
                 let cloth = part.cloth.target(fi).filter(|t| state.permits_target(*t));
                 if (nylon.is_none() || part.nylon.is_none()) && cloth.is_some_and(|target| state.torn(target)) {
                     continue;
@@ -7676,13 +7688,7 @@ impl Rig {
                     // Measure only rendered foot triangles, including rigid boot attachments.
                     if let Some(foot @ (Target::LeftFoot | Target::RightFoot)) = target {
                         let side = usize::from(foot == Target::RightFoot);
-                        if let Some((ankle, _, length)) = model.feet[side] {
-                            for p in vertices {
-                                if p.y <= ankle.y && p.distance_squared(ankle) <= (0.50 * length).powi(2) {
-                                    model.soles[side] = Some(model.soles[side].map_or(p.y, |y| y.min(p.y)));
-                                }
-                            }
-                        }
+                        for p in vertices { model.include_sole(side, p); }
                     }
                     if let Some(mask_uv) = mask_uv {
                         model.nylon_faces.insert(model.faces.len(),super::nylon::Face {part:part_index,source:fi,bary,mask_uv});
@@ -7865,6 +7871,7 @@ impl Rig {
                 groups[part.vertex_group] = None;
             }
         }
+        model.gpu_skin = gpu_pose;
         // Fit the invisible receiver to the supporting shoe only in a grounded stance.
         // Authored motion and airborne grabs keep the fixed rest floor.
         if motion.is_none() && clip.is_none() && act.is_none() && self.knock_time.is_none()

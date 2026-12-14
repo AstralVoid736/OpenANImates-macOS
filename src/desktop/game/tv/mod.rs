@@ -1,6 +1,7 @@
 //! TV sources draw directly on the screen. No desktop capture, OS input or DSH media access.
 mod mpv;
 mod lampa;
+mod lampac;
 
 use super::{russian,screens::Picture,Vec3,vec3};
 use super::super::backdrop;
@@ -24,6 +25,7 @@ enum Command { Pause(bool), Seek(i32), Volume(u8), Remote(serde_json::Value) }
 #[derive(Default)]
 struct State {
     picture:Option<Picture>,
+    cursor:egui::CursorIcon,
     hidden:bool,
     loaded:bool,
     paused:bool,
@@ -50,14 +52,14 @@ pub(super) struct Tv {
     url:String,
     title:String,
     volume:u8,
-    pressed:Option<(u32,u32)>,
+    pointer:lampa::Pointer,
     status:Option<String>,
 }
 
 impl Default for Tv {
     fn default()->Self {
         Self{visible:false,picker:None,session:None,url:String::new(),title:String::new(),
-             volume:58,status:None,pressed:None}
+             volume:58,status:None,pointer:Default::default()}
     }
 }
 
@@ -79,7 +81,7 @@ impl Tv {
     }
 
     pub fn leave(&mut self) {
-        self.pressed=None;
+        self.pointer=Default::default();
         self.session=None;
         self.picker=None;
         self.visible=false;
@@ -108,7 +110,7 @@ impl Tv {
             s.ended=true;
         }) {
             Ok(_)=>{
-                self.pressed=None;
+                self.pointer=Default::default();
                 self.session=Some(Session{tx,state,gain,lampa,painting:true});
                 self.title=title;
                 self.status=None;

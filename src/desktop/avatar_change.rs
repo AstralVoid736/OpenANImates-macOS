@@ -56,7 +56,7 @@ pub(super) struct Change {
     bounds: Rect,
     wrist_y: Option<f32>,
     #[cfg(feature = "desktop")]
-    room_size: Option<egui::Vec2>,
+    shutter: Option<glam::Mat4>,
 }
 
 #[cfg(test)]
@@ -82,7 +82,7 @@ impl Change {
     fn new(target: AvatarSelection) -> Self {
         Self { target: Some(target), next: None, time: 0., covered_at: None, bounds: Rect::NOTHING, wrist_y: None,
             #[cfg(feature = "desktop")]
-            room_size: None,
+            shutter: None,
         }
     }
 
@@ -113,32 +113,41 @@ impl Change {
     }
 
     #[cfg(feature = "desktop")]
-    pub(super) fn paint_room(&mut self, painter: &egui::Painter, stage: Rect, model: &Model,
-                             vp: glam::Mat4, transform: glam::Mat4, feet: glam::Vec3) {
-        let project = |p: glam::Vec3| {
-            let clip = vp*p.extend(1.);
-            (clip.w>0.035).then(|| stage.center()+egui::vec2(clip.x*stage.width(),-clip.y*stage.height())*(0.5/clip.w))
-        };
-        // Lock the curtain's physical size to the outgoing character, even across a rig swap.
-        let size = *self.room_size.get_or_insert_with(|| {
-            let height = model.anchor(Target::Head).map(|p| transform.transform_point3(p).y+0.38)
-                .unwrap_or(1.95).max(1.65);
-            egui::vec2(height*0.68,height)
+    pub(super) fn room_shutter(&mut self, ctx:&egui::Context, model:&Model, transform:glam::Mat4,
+                               eye:glam::Vec3, feet:glam::Vec3) -> Option<glam::Mat4> {
+        use glam::{Mat4,Vec3};
+        let motion=rig::task_anim::avatar_change_motion();
+        // Keep one physical frame across the swap, even when the new rig has a different height.
+        let frame=*self.shutter.get_or_insert_with(|| {
+            let head=model.anchor(Target::Head).map(|p|transform.transform_point3(p).y-feet.y);
+            let height=(head.unwrap_or(1.63)+0.40).clamp(1.91,2.65);
+            let delta=(eye-feet)*Vec3::new(1.,0.,1.);
+            let forward=delta.try_normalize().unwrap_or(Vec3::Z);
+            let right=Vec3::Y.cross(forward);
+            let offset=(0.62*delta.length()).min(0.367);
+            Mat4::from_cols((right*(height*0.305*motion.panel_width_scale)).extend(0.),
+                (Vec3::Y*height).extend(0.),(forward*0.009).extend(0.),(feet+forward*offset).extend(1.))
         });
-        let center = feet+glam::Vec3::Y*(0.5*size.y);
-        let depth = (vp*center.extend(1.)).w;
-        if let Some(at) = project(center) {
-            let pixels = 0.5*stage.height()*vp.row(1).truncate().length()/depth;
-            let mut bounds = Rect::from_center_size(at,size*pixels);
-            if let Some(p) = project(feet) { bounds.extend_with(p); }
-            if let Some(p) = project(feet+glam::Vec3::Y*size.y) { bounds.extend_with(p); }
-            let wrists = model.anchor(Target::LeftHand).zip(model.anchor(Target::RightHand))
-                .and_then(|(l,r)| project(transform.transform_point3((l+r)*0.5))).map(|p| p.y);
-            self.paint_panel(painter,stage,bounds,wrists);
-        } else {
-            // A character behind the camera is already hidden. Never wait for the player to turn.
-            self.acknowledge_frame(painter.ctx());
+        // Off-camera changes also need to advance when no actor draw was submitted.
+        self.acknowledge_frame(ctx);
+        let leave=rig::task_anim::ease(self.time,motion.reveal[0],motion.reveal[1]);
+        if self.time<=motion.raise[0] || leave>=1. {return None;}
+        let h=frame.y_axis.y;
+        let lift=motion.arm_lift(self.time);
+        let mut top=h*lift;
+        let mut bottom=h*leave;
+        let wrists=model.anchor(Target::LeftHand).zip(model.anchor(Target::RightHand));
+        if let Some((l,r))=wrists {
+            let hands=(transform.transform_point3((l+r)*0.5).y-frame.w_axis.y).clamp(0.,h);
+            let phase=(self.time-motion.raise[0])/(motion.raise[1]-motion.raise[0]);
+            let grip=rig::task_anim::envelope(phase,motion.wrist_follow);
+            top+=(hands-top)*grip;
+            bottom+=(hands-bottom)*rig::task_anim::envelope(leave,[0.,0.38,0.64,1.]);
         }
+        let mut panel=frame;
+        panel.w_axis.y+=bottom;
+        panel.y_axis.y=top-bottom;
+        (top-bottom>0.001).then_some(panel)
     }
 
     fn paint_panel(&mut self, painter: &egui::Painter, stage: Rect, bounds: Rect, wrist_y: Option<f32>) {
@@ -209,6 +218,6 @@ impl App {
         let active = change.time < motion.reveal[1] + 0.68;
         self.state.avatar_swap_time = active.then_some(change.time);
         self.avatar_change = if active { Some(change) } else { change.next.map(Change::new) };
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        self.frame.schedule(ctx);
     }
 }

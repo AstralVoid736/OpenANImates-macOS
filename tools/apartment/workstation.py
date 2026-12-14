@@ -42,6 +42,7 @@ for i in range(3):
     arc([(-.94,y,-2.068),(-.94,y,-2.029),(-.79,y,-2.029),(-.79,y,-2.068)],.007,gold,12,22)
     tube([(-.902,y,-2.04),(-.828,y,-2.04)],.0084,walnut,16)
     part("Desk")
+part("DeskShared")
 # Two thin displays with Y stands, camera, ports, seams and vents.
 for s in (-1,1):
     x = s*.42
@@ -68,7 +69,7 @@ for s in (-1,1):
     box((x,.795,-2.734),(.058,.027,.077),ink,.011)
     part("CaseLed")
     bulb((x+.358,.995,-2.601),(.004,.003,.002),"glow.6df8cf",8,5)
-    part("Desk")
+    part("DeskShared")
     for k in range(29):
         box((x-.28+.02*k,1.466,-2.63),(.012,.002,.023),ink)
 box((-.42,1.464,-2.637),(.066,.017,.072),black,.006)

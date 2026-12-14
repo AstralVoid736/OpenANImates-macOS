@@ -94,7 +94,7 @@ impl Settings {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pose {
     #[serde(rename = "type")]
@@ -488,10 +488,9 @@ pub(crate) mod producer {
                         start,
                         latest: Some((Instant::now(), frame)),
                     };
-                    // Wake immediately on the very first frame or after a slow catch-up; during normal
-                    // sub-millisecond reads let the UI's steady 16 ms pacing drive the next frame
-                    // instead of spinning a repaint busy-loop.
-                    if !had_latest || req_started.elapsed() >= Duration::from_millis(12) {
+                    // The client has its own frame clock. Only wake it for startup
+                    // or recovery from a stall, not for each delayed sample.
+                    if !had_latest || req_started.elapsed() >= Duration::from_millis(100) {
                         if let Some(w) = wake {
                             w();
                         }

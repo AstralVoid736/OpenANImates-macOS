@@ -71,20 +71,23 @@ pub(super) fn skirt_surface(role: Role, name: Option<&str>) -> bool {
 }
 
 // Distance from the centreline to the outer edge, at this depth and range of heights.
-fn edge(bands: &Bands, sign: f32, z: f32, bottom: f32, top: f32, margin: f32) -> f32 {
-    let mut x = f32::NEG_INFINITY;
+fn edge(bands: &Bands, sign: f32, z: f32, bottom: f32, top: f32, margin: f32, minimum: f32) -> f32 {
+    let mut x = minimum;
     for (i, band) in bands.iter().enumerate() {
         let lo = BOTTOM + STEP * i as f32;
-        if band[0] > band[1] || lo > top + margin || lo + STEP + margin <= bottom
-            || z < band[2] - margin || z > band[3] + margin {
-            continue;
-        }
+        if band[0] > band[1] { continue; }
+        // Let the next cloth band influence a moving wrist before it crosses
+        // the boundary. Keep full clearance anywhere inside the margin.
+        let gap = (lo - top).max(bottom - lo - STEP).max(band[2] - z).max(z - band[3]) - margin;
+        if gap >= STEP { continue; }
         let (side, plus, minus) = if sign > 0. {
             (-band[0], band[6], band[7])
         } else {
             (band[1], band[4], band[5])
         };
-        x = x.max((side + margin).min((plus + margin) / DIAG - z).min((minus + margin) / DIAG + z));
+        let edge = (side + margin).min((plus + margin) / DIAG - z).min((minus + margin) / DIAG + z);
+        let t = 1. - gap.max(0.) / STEP;
+        x = x.max(minimum + (edge - minimum) * t * t * (3. - 2. * t));
     }
     x
 }
@@ -251,7 +254,7 @@ impl Rig {
                     if clav_vec.dot(up) > 0.008 {
                         let drop_axis = out.cross(-up).try_normalize().unwrap_or(front);
                         super::hands::world_delta(self, local, world, clav, glam::Quat::from_axis_angle(drop_axis, 4.0_f32.to_radians()));
-                        *world = self.world(local);
+                        self.update_branch(local, world, clav);
                     }
                 }
             }
@@ -269,13 +272,13 @@ impl Rig {
             let palm = self.hands.iter().find(|h| h.side == side).map_or(length * 0.16, |h| h.length / self.scale);
             let margin = 0.012 + 0.30 * palm;
             let span = if self.room_pose.is_some() { 1.25 } else { 1.9 };
-            let clear_x = rest_x.max(edge(bands, sign, z, rest_y - span * palm, rest_y, margin));
+            let clear_x = edge(bands, sign, z, rest_y - span * palm, rest_y, margin, rest_x);
             let lateral_dx = (clear_x - origin.dot(out)).clamp(min_dx, 0.72 * length);
             let desired_upper = (out * lateral_dx - up * (length * 0.92) + front * (0.04 * length)).normalize();
             if current_upper.length_squared() > 0.5 {
                 let swing = glam::Quat::from_rotation_arc(current_upper, desired_upper);
                 super::hands::world_delta(self, local, world, a, swing);
-                *world = self.world(local);
+                self.update_branch(local, world, a);
             }
             // Bend the forearm slightly forward (~12°) using a signed angle in the elbow plane
             // (`upper_dir × front`), so backward/sideways pre-bends are never mistaken for flexion.
@@ -290,7 +293,7 @@ impl Rig {
                     let delta = glam::Quat::from_rotation_arc(fore_dir, aim);
                     if delta.angle_between(glam::Quat::IDENTITY) > 0.5_f32.to_radians() {
                         super::hands::world_delta(self, local, world, b, delta);
-                        *world = self.world(local);
+                        self.update_branch(local, world, b);
                     }
                 }
             }
@@ -315,19 +318,20 @@ impl Rig {
             let palm=self.hands.iter().find(|h| h.side==side).map_or(length*0.15,|h| h.length/self.scale);
             let depth=(wrist-hip).dot(body.front);
             let y=(wrist-hip).dot(body.up);
-            let clearance=edge(bands,sign,depth,y-1.22*palm,y+0.15*palm,0.011+0.24*palm);
             let outside=(arm-hip).dot(out);
             let min_side=(outside+0.068*length).max(body.width*0.52+0.48*palm);
-            let target=clearance.max(min_side);
+            let target=edge(bands,sign,depth,y-1.22*palm,y+0.15*palm,0.011+0.24*palm,min_side);
             let ray=wrist-arm;
             let current=ray.dot(out);
             let down=(-ray.dot(body.up)).max(0.01);
             let correction=(current.atan2(down)-(target-outside).atan2(down)).clamp(0.,0.46);
             if correction>1e-4 {
                 let axis=out.cross(-body.up).normalize_or_zero();
-                let delta=glam::Quat::from_axis_angle(axis,correction*idle*low*low*(3.-2.*low));
+                // Preserve some lateral swing instead of pinning every low arm to the same angle.
+                let relax=idle*(1.-0.33*self.live_step_mix);
+                let delta=glam::Quat::from_axis_angle(axis,correction*relax*low*low*(3.-2.*low));
                 super::hands::world_delta(self,local,world,a,delta);
-                self.world_into(local,world);
+                self.update_branch(local,world,a);
             }
         }
     }
@@ -378,8 +382,10 @@ impl Rig {
                 for (joint, prev) in [a, b, c].into_iter().zip(before_r) {
                     local[joint].r = prev.slerp(local[joint].r, weight).normalize();
                 }
+                self.update_chain(local, world, [a, b, c]);
+            } else {
+                self.update_branch(local, world, c);
             }
-            *world = self.world(local);
         }
     }
 }

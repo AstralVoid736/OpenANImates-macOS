@@ -75,7 +75,7 @@ impl Room {
         let free=self.can_lift && !self.interactions.reserved()
             && self.carry.is_none() && !self.holding() && self.apartment.task.is_none()
             && self.drink.service.is_none() && self.motion.is_none() && self.wheel.is_none()
-            && self.pointer.panel().is_none() && !self.displays.choosing() && !self.panel_open()
+            && self.pointer.looking() && !self.displays.choosing() && !self.panel_open()
             && !self.task_lamp.dragging && !self.chess.viewing() && !self.stand_requested;
         let standing=free && !r.resting && r.rest.is_none() && r.bed==0. && r.bag.is_none() && self.recline==0.;
         let mut nodes=Vec::with_capacity(32);
@@ -142,7 +142,8 @@ impl Room {
             add(["living_light","kitchen_light","entry_light","bath_light"][i],Some(Object::Light(i)),
                 at,json!({"on":on}),&[if on { Off } else { On }]);
         }
-        let sash=usize::from(self.sash<0.);
+        // The near rail has a clear approach. The floor plant borders the far jamb.
+        let sash=usize::from(self.sash<=0.);
         add("window",Some(Object::Window(sash)),self.window_grip(sash),json!({"open":self.sash!=0.}),
             &[if self.sash==0. { Open } else { Close }]);
         add("curtains",Some(Object::Curtain),WINDOW,json!({"closed":self.closed}),
@@ -237,8 +238,7 @@ impl Room {
                 let using=command.action!=Walk;
                 let target=match object {
                     Object::Game(i)=>if self.game_box==Some(i) { TABLE } else { vec3(2.46,1.92,-1.105) },
-                    Object::Window(1) if using=>vec3(-2.83,1.46,-2.02),
-                    Object::Window(_) if using=>vec3(-2.84,1.46,-1.19),
+                    Object::Window(i) if using=>Self::window_midpoint(i),
                     Object::Curtain if using=>vec3(-2.659,1.31,-1.13),
                     _=>node.point,
                 };
@@ -250,8 +250,8 @@ impl Room {
                     Object::Workbench=>vec![vec3(-2.51,0.,8.35),vec3(-1.95,0.,8.35)],
                     Object::Kitchen=>vec![vec3(-2.652,0.,6.32),vec3(-2.652,0.,7.14)],
                     Object::Lamp if using=>vec![vec3(-0.95,0.,-1.68),vec3(-1.11,0.,-1.65)],
-                    Object::Window(1) if using=>vec![vec3(-2.43,0.,-1.77),vec3(-2.39,0.,-1.79)],
-                    Object::Window(_) if using=>vec![vec3(-2.30,0.,-1.11),vec3(-2.29,0.,-1.21)],
+                    Object::Window(1) if using=>vec![vec3(-2.36,0.,-1.12),vec3(-2.31,0.,-1.21)],
+                    Object::Window(_) if using=>vec![vec3(-2.49,0.,-1.89),vec3(-2.43,0.,-1.83)],
                     Object::Curtain if using=>vec![vec3(-2.27,0.,-1.12),vec3(-2.21,0.,-1.16)],
                     Object::HallCurtain if using=>vec![vec3(-0.88,0.,8.99),vec3(-0.75,0.,9.03)],
                     Object::CeilingSwitch if using=>vec![centre+vec3(0.13,0.,-0.465),centre+vec3(0.,0.,-0.54)],
@@ -299,7 +299,7 @@ impl Room {
         let autonomous=enabled && harness=="dsh" && chat.dsh.stock() && !model.trim().is_empty();
         let chess=self.chess.agent_turn();
         let can_plan=free && ready && !chat.busy() && self.carry.is_none() && self.drink.service.is_none() && self.resident.rest.is_none()
-            && self.apartment.task.is_none() && self.pointer.panel().is_none() && !self.displays.choosing()
+            && self.apartment.task.is_none() && self.pointer.looking() && !self.displays.choosing()
             && !self.panel_open() && self.motion.is_none() && self.wheel.is_none() && !self.task_lamp.dragging
             && !self.busy_hand() && self.airtime==0. && self.recline==0. && !self.invite;
         if self.apartment.autonomous!=autonomous {

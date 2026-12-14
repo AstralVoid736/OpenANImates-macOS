@@ -192,8 +192,8 @@ part("Ember")
 tube([(0,0,-.084),(0,0,-.088)],.00428,"ember.ff6f3a",14)
 tube([(0,0,-.087),(0,0,-.091)],[.0042,.0038],"solid.898487",14)
 part("Smoke")
-for side in (-1,1):
-    grid(4,26,lambda u,v:(side*(u-.5)*(.008+.059*v),.34*v,(u-.5)*.021*v),"mist.d4e5ec")
+# A single ribbon. The emitter trail supplies a moving centre for each row.
+grid(4,36,lambda u,v:((u-.5)*(.009+.065*v),.34*v,0.),"mist.d4e5ec")
 part("LeftGrip")
 # Left hand cradles the metal case; leave the top edge free to hinge.
 wrist((-.041,-.02,.04),(-.061,-.038,.088))

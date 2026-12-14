@@ -207,17 +207,14 @@ class AudioTimeline:
         segs = self.segments if segments is None else segments
         weight = 0.0
         for s, e, _, states in segs:
-            if frame < s - 1:
+            if frame < s - 1 or frame > e + fade_out:
                 continue
-            if s <= frame <= e:
-                w = smoothstep((frame - s + 1.0) / fade_in)
-            elif e < frame <= e + fade_out:
-                w = 1.0 - smoothstep((frame - e) / fade_out)
-            else:
-                w = 0.0
+            w = smoothstep((min(frame, e) - s + 1.0) / fade_in)
+            if frame > e:
+                w *= 1.0 - smoothstep((frame - e) / fade_out)
             if body_motion:
                 # Soften pauses without cutting the face track or snapping on a syllable.
-                idx = min(frame - s, len(states) - 1)
+                idx = max(0, min(int(frame - s), len(states) - 1))
                 voiced = states[max(0, idx - 4):idx + 5] == SPEAKING
                 w *= (0.50 + 0.50 * float(voiced.mean())) * min(1., 0.72 + (e - s) / (5 * FPS))
             if w > weight:
@@ -530,9 +527,10 @@ def main():
     lock = threading.Lock()
     cond = threading.Condition(lock)
 
-    def rig_rotations(frames, start_frame):
+    def rig_rotations(frames, start_frame, audio_snap, gesture_snap, settings, previous):
+        preset, expression, idle_cfg = settings
         heart_env = np.array(
-            [body.gestures_tl.heart_envelope(start_frame - 1 + idx) for idx in range(len(frames))],
+            [body.gestures_tl.heart_envelope(start_frame - 1 + idx, snap=gesture_snap) for idx in range(len(frames))],
             dtype=np.float32,
         )
         rotations = rig.rotations(frames, heart_weight=heart_env)
@@ -545,9 +543,9 @@ def main():
         env = np.array(
             [
                 max(
-                    body.audio.speech_envelope(start_frame - 1 + idx, fade_in=7.0, fade_out=22.0,
+                    body.audio.speech_envelope(start_frame - 1 + idx, fade_in=7.0, fade_out=22.0, segments=audio_snap[0],
                                               body_motion=preset is not None) * speech_gain,
-                    body.gestures_tl.envelope(start_frame - 1 + idx, fade_in=6.0, fade_out=14.0),
+                    body.gestures_tl.envelope(start_frame - 1 + idx, snap=gesture_snap),
                 )
                 for idx in range(len(frames))
             ],
@@ -576,7 +574,9 @@ def main():
                 if smooth_amt > 0.01:
                     prev = ema_rotvec.get(name, rv[0].copy())
                     filtered = np.empty_like(rv)
-                    for i in range(len(rv)):
+                    # Index zero is the previous window's last frame, not a new sample.
+                    filtered[0] = prev
+                    for i in range(1, len(rv)):
                         # Keep speech and commanded gestures crisp while damping idle jitter.
                         a = alpha_idle + (1.0 - alpha_idle) * float(env[i])
                         prev = a * rv[i] + (1.0 - a) * prev
@@ -586,7 +586,29 @@ def main():
                 else:
                     ema_rotvec[name] = rv[-1].copy()
                 rotations[name] = (neutral * Rotation.from_rotvec(gains[:, None] * rv)).as_quat()
-        return [{name: values[index] for name, values in rotations.items()} for index in range(len(frames))]
+        window = [{name: values[i] for name, values in rotations.items()} for i in range(len(frames))]
+        if previous and rotations:
+            # Align the seam in joint space and carry the outgoing angular velocity
+            # briefly into the next window. Do not extrapolate a fast wrist flick.
+            def at(row):
+                return Rotation.from_quat([row[name] for name in rotations])
+
+            last = at(previous[-1])
+            correction = last * at(window[0]).inv()
+            gap = correction.as_rotvec()
+            tangent = np.zeros_like(gap)
+            if len(previous) == 2:
+                outgoing = last * at(previous[-2]).inv()
+                incoming = correction * at(window[1]) * last.inv()
+                tangent = (outgoing * incoming.inv()).as_rotvec()
+                tangent *= 0.045 / np.maximum(0.045, np.linalg.norm(tangent, axis=1, keepdims=True))
+            span = min(len(window), 9)
+            for i in range(1, span):
+                left = 1.0 - i / span
+                fade = Rotation.from_rotvec(gap * smoothstep(left))
+                lead = Rotation.from_rotvec(tangent * (i * left * left))
+                window[i] = dict(zip(rotations, (lead * fade * at(window[i])).as_quat()))
+        return window[1:]
 
     def rewind_future_locked(from_frame=None):
         """Trim pre-generated future frames starting at `from_frame` (must hold `lock`).
@@ -603,7 +625,6 @@ def main():
         del source[keep:]
         del face_made[keep:]
         del face_source[keep:]
-        ema_rotvec.clear()
         generation += 1
         needs_resync = True
         cond.notify_all()
@@ -619,30 +640,13 @@ def main():
             body.shown = None
             body.face_shown = None
 
-    def append_window_locked(frames, face_frames, first_frame, gen):
+    def append_window_locked(frames, window, face_frames, shaped, first_frame, gen):
         nonlocal base
-        if gen != generation:
+        if gen != generation or first_frame != base + len(made):
             return False
-        window = rig_rotations(frames, first_frame)
-        start, window = window[0], window[1:]
-        if made:
-            last = made[-1]
-            gap = {name: Rotation.from_quat(last[name]) * Rotation.from_quat(start[name]).inv() for name in start}
-            blend = min(len(window), 8)
-            for index in range(blend):
-                left = 1 - (index + 1) / (blend + 1)
-                left = left * left * (3 - 2 * left)
-                for name, turn in gap.items():
-                    eased = Rotation.from_rotvec(turn.as_rotvec() * left)
-                    window[index][name] = (eased * Rotation.from_quat(window[index][name])).as_quat()
         made.extend(window)
         source.extend(frames[1:])
         if face_frames is not None:
-            # Apply smooth speech fade-in/out on face weights so mouth closes cleanly in silence.
-            shaped = face_frames.copy()
-            for idx in range(len(shaped)):
-                fw = body.audio.speech_envelope(first_frame + idx, fade_in=5.0, fade_out=11.0)
-                shaped[idx] *= fw
             face_made.extend(shaped)
             face_source.extend(face_frames)
         safe_keep_from = max(0, (last_sample or 0) - base - 2 * FPS)
@@ -657,8 +661,44 @@ def main():
         cond.notify_all()
         return True
 
+    def generate_window():
+        nonlocal needs_resync
+        # Sampling must be able to read the current pose while the next twelve
+        # frames are generated, retargeted and joined to the previous motion.
+        with lock:
+            gen = generation
+            first_frame = base + len(made)
+            previous = made[-2:]
+            audio_snap = body.audio.snapshot()
+            gesture_snap = body.gestures_tl.snapshot()
+            worn_snap = body.worn
+            settings = (preset, expression, idle_cfg)
+            resync = needs_resync
+            if resync:
+                src_tail = source[-HISTORY:]
+                fsrc_tail = face_source[-HISTORY:]
+                needs_resync = False
+        if resync:
+            ema_rotvec.clear()
+            resync_body_from_source(src_tail, fsrc_tail)
+        frames, face_frames = body.window(
+            first_frame, audio_snap=audio_snap, worn_snap=worn_snap, gesture_snap=gesture_snap,
+            preset=settings[0],
+        )
+        window = rig_rotations(frames, first_frame, audio_snap, gesture_snap, settings, previous)
+        shaped = None
+        if face_frames is not None:
+            shaped = face_frames.copy()
+            for idx in range(len(shaped)):
+                shaped[idx] *= body.audio.speech_envelope(
+                    first_frame + idx, fade_in=5.0, fade_out=11.0, segments=audio_snap[0]
+                )
+        with lock:
+            if not append_window_locked(frames, window, face_frames, shaped, first_frame, gen):
+                needs_resync = True
+
     def prefetch_loop():
-        nonlocal needs_resync, worker_error
+        nonlocal worker_error
         try:
             while True:
                 with lock:
@@ -666,44 +706,15 @@ def main():
                         cond.wait(timeout=0.05)
                     if stop_worker:
                         return
-                    gen = generation
-                    first_frame = base + len(made)
-                    audio_snap = body.audio.snapshot()
-                    gesture_snap = body.gestures_tl.snapshot()
-                    worn_snap = body.worn
-                    preset_snap = preset
-                    if needs_resync:
-                        src_tail = list(source[-HISTORY:])
-                        fsrc_tail = list(face_source[-HISTORY:]) if face_source else []
-                        needs_resync = False
-                    else:
-                        src_tail = None
-                        fsrc_tail = None
-                if src_tail is not None:
-                    resync_body_from_source(src_tail, fsrc_tail)
-                frames, face_frames = body.window(
-                    first_frame, audio_snap=audio_snap, worn_snap=worn_snap, gesture_snap=gesture_snap,
-                    preset=preset_snap,
-                )
-                with lock:
-                    if not append_window_locked(frames, face_frames, first_frame, gen):
-                        needs_resync = True
+                generate_window()
         except Exception as exc:
             with lock:
                 worker_error = exc
                 cond.notify_all()
 
     # Warm up the first windows synchronously before signalling ready so playback starts smoothly.
-    with lock:
-        init_gen = generation
-    while True:
-        with lock:
-            if base + len(made) > target_until:
-                break
-            first_frame = base + len(made)
-        frames, face_frames = body.window(first_frame)
-        with lock:
-            append_window_locked(frames, face_frames, first_frame, init_gen)
+    while base + len(made) <= target_until:
+        generate_window()
 
     worker = threading.Thread(target=prefetch_loop, name="openani-prefetch", daemon=True)
     worker.start()
@@ -738,9 +749,10 @@ def main():
                         with lock:
                             req_start = max(int(round(start_ms * FPS / 1000.0)), (last_sample or 0) + 1)
                             actual_start = body.audio.add(req_start, pcm)
-                            # Only rewind pre-generated windows whose mel lookahead overlaps the new audio.
-                            affected = max(actual_start - (MEL_BEFORE // 2), (last_sample or 0) + 9)
-                            if affected < base + len(made):
+                            # Match the standing gesture lead and include the worker's in-flight window.
+                            lead = 4 if preset == "weight-shift" else 9
+                            affected = max(actual_start - (MEL_BEFORE // 2), (last_sample or 0) + lead)
+                            if affected < base + len(made) + WINDOW:
                                 rewind_future_locked(affected)
                         print(
                             f"OpenANI-1 speech queued: start_frame={actual_start}, dur={len(pcm)/RATE:.2f}s",
@@ -772,7 +784,7 @@ def main():
                         actual = body.gestures_tl.add(gname, req_start, dur)
                         if actual is not None:
                             affected = max(actual - 6, (last_sample or 0) + 4)
-                            if affected < base + len(made):
+                            if affected < base + len(made) + WINDOW:
                                 rewind_future_locked(affected)
                     if actual is not None:
                         print(
@@ -864,7 +876,7 @@ def main():
                 pose["hem_contact"] = hem
             if state.get("room") or preset == "weight-shift":
                 # The host also needs the gesture envelope for standing footwork outside the room.
-                active = max(body.audio.speech_envelope(int(at)), body.gestures_tl.envelope(at))
+                active = max(body.audio.speech_envelope(at), body.gestures_tl.envelope(at))
                 pose["room_idle"] = round(1.0 - active, 4)
             face_dict = {}
             if f_pair is not None:

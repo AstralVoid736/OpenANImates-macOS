@@ -84,7 +84,7 @@ pub(super) struct Remote {
     timer:f32,
     pub(super) focus:f32,
     cursor:Vec2,
-    last_wheel:Option<(f64,bool,i32,bool)>,
+    last_wheel:Option<(f64,i32,bool)>,
 }
 
 impl Default for Remote {
@@ -135,35 +135,28 @@ impl Remote {
         self.timer=0.18;
     }
 
-    fn wheel(&mut self,input:&egui::InputState,bridge:i32)->Option<Button> {
-        // ShojiWM sends notches over IPC. Shift+wheel may instead arrive
-        // through winit as horizontal scrolling, including on Wayland.
+    fn wheel(&mut self,input:&egui::InputState)->Option<Button> {
+        // egui translates Shift+wheel to horizontal scrolling.
         let raw=input.raw_scroll_delta;
         let delta=if raw.y.abs()>0.01 {raw.y} else {raw.x};
-        let steps=if bridge!=0 {bridge.clamp(-4,4)}
-            else if delta.abs()>0.01 {delta.signum() as i32} else {return None;};
-        let via_ipc=bridge!=0;
+        if delta.abs()<=0.01 {return None;}
+        let steps=super::wheel::notches(input,delta).clamp(-4,4);
         let shift=input.modifiers.shift || input.events.iter().any(|e|
             matches!(e,egui::Event::MouseWheel {modifiers,..} if modifiers.shift));
-        if let Some((at,source,dir,brightness))=self.last_wheel {
+        if let Some((at,dir,brightness))=self.last_wheel {
             let same=dir==steps.signum() && brightness==shift;
-            // A second copy can arrive on the next compositor poll.
-            if same && source!=via_ipc && input.time-at<0.052 {
-                self.last_wheel=None;
-                return None;
-            }
             // A continuous trackpad gesture can emit on every frame.
-            if same && !via_ipc && input.time-at<0.095 && input.events.iter().any(|e|
+            if same && input.time-at<0.095 && input.events.iter().any(|e|
                 matches!(e,egui::Event::MouseWheel {unit:egui::MouseWheelUnit::Point,..})) {
                 return None;
             }
         }
-        self.last_wheel=Some((input.time,via_ipc,steps.signum(),shift));
+        self.last_wheel=Some((input.time,steps.signum(),shift));
         if shift { Some(Button::Brightness(steps)) }
         else { Some(Button::Color((self.color as i32+steps).rem_euclid(COLORS.len() as i32) as usize)) }
     }
 
-    pub fn hud(&self,p:&egui::Painter,rect:Rect,seated:bool) {
+    pub fn hud(&self,p:&egui::Painter,rect:Rect,seated:bool,view_height:f32) {
         let ru=russian();
         let state=if self.on { format!("{}%",self.level*20) }
             else if ru { "Выкл".into() } else { "Off".into() };
@@ -199,7 +192,7 @@ impl Remote {
         p.text(row+vec2(158.,0.)*s,Align2::LEFT_CENTER,state,FontId::proportional(14.*s),Color32::WHITE);
         p.galley(anchor+vec2(-0.5*label.size().x,7.*s),label,Color32::WHITE);
         if self.focus==1. {
-            let scale=rect.height()/CLOSEUP_HEIGHT;
+            let scale=rect.height()/view_height;
             if let Some(key)=Button::at(self.cursor) {
                 let at=rect.center()+key.center()*scale;
                 let (size,radius)=match key {
@@ -218,12 +211,13 @@ impl Remote {
 }
 
 impl Room {
-    pub(super) fn remote_input(&mut self,input:&egui::InputState,bridge:i32,rect:Rect,inspect:bool) {
+    pub(super) fn remote_input(&mut self,input:&egui::InputState,rect:Rect,inspect:bool) {
+        let view_height=self.remote_view_height();
         let r=&mut self.remote;
         if inspect {
             let mouse=input.pointer.motion().map(|d| d/input.pixels_per_point())
                 .unwrap_or_else(||input.pointer.delta());
-            r.cursor=(r.cursor+mouse*(CLOSEUP_HEIGHT/rect.height().max(1.)))
+            r.cursor=(r.cursor+mouse*(view_height/rect.height().max(1.)))
                 .clamp(vec2(-0.031,-0.051),vec2(0.031,0.046));
         }
         let key=if input.pointer.primary_pressed() {
@@ -236,10 +230,16 @@ impl Room {
             Some(Button::Brightness(-1))
         } else if input.key_pressed(Key::Plus) || input.key_pressed(Key::Equals) {
             Some(Button::Brightness(1))
-        } else { r.wheel(input,bridge) };
+        } else { r.wheel(input) };
         let Some(key)=key else { return; };
         r.press(key);
         self.sound("RemoteButton",self.remote_pose().w_axis.truncate());
+    }
+
+    pub(super) fn remote_view_height(&self)->f32 {
+        if self.remote.focus<1. {return CLOSEUP_HEIGHT;}
+        let depth=self.eye.distance(self.remote_pose().w_axis.truncate())-0.015;
+        (2.*depth*(0.5*self.settings.fov_degrees.to_radians()).tan()).max(0.05)
     }
 
     pub(super) fn remote_pose(&self)->Mat4 {
@@ -274,7 +274,9 @@ impl Room {
         }
         let lower=smooth(((lift-0.63)/0.37).clamp(0.,1.));
         let up=0.142*(std::f32::consts::PI*lift).sin()+(from.y-to.y).max(0.)*(lift-lower);
-        Mat4::from_rotation_translation(start.slerp(end,lift),from.lerp(to,lift)+Vec3::Y*up)
+        let p=from.lerp(to,lift)+Vec3::Y*up;
+        let clear=self.body_space.grip(self.eye,p,0.097);
+        Mat4::from_rotation_translation(start.slerp(end,lift),p.lerp(clear,smooth((lift*3.).min(1.))))
     }
 
     pub(super) fn remote_step(&mut self,obj:Object,action:Action,prev:f32,time:f32,end:f32) {

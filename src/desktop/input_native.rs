@@ -80,7 +80,7 @@ impl Native {
         #[cfg(target_os = "linux")]
         if let Some(Backend::X11(connection, _)) = &self.backend {
             use x11rb::protocol::xproto::ConnectionExt;
-            ctx.request_repaint_after(std::time::Duration::from_millis(35));
+            super::frame::wake_after(ctx, std::time::Duration::from_millis(35));
             let code = self.alt_code;
             return code != 0 && connection.query_keymap().ok().and_then(|cookie| cookie.reply().ok())
                 .is_some_and(|keys| keys.keys[usize::from(code / 8)] & (1 << (code % 8)) != 0);
@@ -88,7 +88,7 @@ impl Native {
         #[cfg(target_os = "windows")]
         {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RMENU};
-            ctx.request_repaint_after(std::time::Duration::from_millis(35));
+            super::frame::wake_after(ctx, std::time::Duration::from_millis(35));
             return (unsafe { GetAsyncKeyState(i32::from(VK_RMENU)) }) < 0;
         }
         #[cfg(target_os = "macos")]
@@ -97,7 +97,7 @@ impl Native {
             extern "C" {
                 fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(35));
+            super::frame::wake_after(ctx, std::time::Duration::from_millis(35));
             return unsafe { CGEventSourceKeyState(1, 0x3d) };
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -243,7 +243,7 @@ impl Native {
                         )
                         .map_err(|e| e.to_string())?,
                     );
-                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                    super::frame::wake_after(ctx, std::time::Duration::from_millis(30));
                     c.flush().map_err(|e| e.to_string())
                 })();
                 if let Err(e) = result {
@@ -271,7 +271,7 @@ impl Native {
                 let ignore =
                     !drag && local.is_some_and(|p| !body.iter().chain(ui).any(|r| r.contains(p)));
                 if ignore {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(20));
+                    super::frame::wake_after(ctx, std::time::Duration::from_millis(20));
                 }
                 if self.ignoring != ignore {
                     ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(ignore));

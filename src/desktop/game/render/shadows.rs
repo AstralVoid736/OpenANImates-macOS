@@ -11,6 +11,7 @@ const TILES: [(i32,i32,i32); 4] = [(1280,0,768),(0,0,1280),(1280,768,768),(0,128
 
 #[derive(PartialEq)]
 struct Casters {
+    variants: u16,
     enabled: [bool;4],
     slope: [f32;2],
     joints: [f32;3],
@@ -36,6 +37,7 @@ impl Casters {
         let l=&frame.light;
         let hall=l.sources[0]>0.015 && l.hall_curtain<0.992 && frame.visible_wings & super::interior::LIVING!=0;
         Self {
+            variants:p.variants,
             enabled:[l.sources[0]>0.015 && l.sources[3]<0.991, l.ceiling>0.01, l.sources[1]>0.01,hall],
             // The analytic drape aperture changes every frame without re-baking the room.
             slope:l.slope, joints:[p.joints[0],p.joints[2],p.joints[3]], drawers:p.drawers, lounge:p.lounge,
@@ -134,7 +136,7 @@ impl Cache {
                 gl.uniform_matrix_4_f32_slice(vp.as_ref(),false,&matrix.to_cols_array());
                 gl.uniform_matrix_4_f32_slice(uniform(["sunView","pendantView","taskView","hallView"][i]).as_ref(),
                                               false,&matrix.to_cols_array());
-                mesh.draw_opaque(gl,*matrix,None,program,&frame.pose.chess);
+                mesh.draw_opaque(gl,*matrix,None,program,&frame.pose.chess,frame.pose.variants);
             }
             gl.uniform_1_i32(pass.as_ref(),0);
             gl.uniform_matrix_4_f32_slice(vp.as_ref(),false,&frame.matrix.to_cols_array());

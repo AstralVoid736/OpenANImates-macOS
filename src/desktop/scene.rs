@@ -16,6 +16,7 @@ pub(super) struct Face {
 
 #[derive(Default)]
 pub struct Model {
+    pub(super) gpu_skin: Option<std::sync::Arc<super::rig::gpu_skin::Pose>>,
     pub(super) blush: f32,
     /// The dye on her hair as a multiplier of its own colour; none for the colour it was drawn in.
     pub(super) hair_dye_from: Option<[f32; 3]>,
@@ -29,7 +30,7 @@ pub struct Model {
     pub(super) ground: Option<(Vec3, f32)>,
     /// Two support points on the animated skeleton in the same units as the mesh.
     pub(super) carry_points: Option<[Vec3;2]>,
-    /// Shoulder, elbow and knee pairs after the final sofa IK, in mesh space.
+    /// Shoulder, elbow and knee pairs after room IK, shared by blankets and held props.
     pub(super) blanket_joints: [Option<[Vec3;2]>;3],
     /// Lowest point of the posed pelvis, in the same space as the rendered vertices.
     pub(super) ledge_support: Option<Vec3>,
@@ -62,6 +63,16 @@ pub struct Model {
     pub(super) surfaces: Vec<Option<Surface>>,
     pub(super) anchors: Vec<(Target, Vec3)>,
 }
+impl Model {
+    pub(super) fn include_sole(&mut self, side: usize, p: Vec3) {
+        if let Some((ankle, _, length)) = self.feet[side] {
+            if p.y <= ankle.y && p.distance_squared(ankle) <= (0.50 * length).powi(2) {
+                self.soles[side] = Some(self.soles[side].map_or(p.y, |y| y.min(p.y)));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Surface {
     pub(super) gloss: [u8; 3],

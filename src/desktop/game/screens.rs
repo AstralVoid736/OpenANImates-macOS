@@ -1,5 +1,6 @@
-//! Local-only mirror sources. No frame enters chat, the agent or the filesystem.
+//! OpenANI OS and explicitly selected mirror sources. Frames never enter chat or DSH.
 use eframe::egui;
+use super::openani_os::Display;
 use glam::{Mat4,vec3};
 use std::sync::{Arc,mpsc::{self,Receiver,SyncSender,TryRecvError}};
 use std::time::{Duration,Instant};
@@ -19,6 +20,18 @@ pub(super) const HEIGHT: usize = 720;
 const SIZE: usize = WIDTH*HEIGHT*4;
 pub(super) type Picture = Arc<Vec<u8>>;
 type Sender = SyncSender<Result<Picture,String>>;
+
+#[derive(Clone)]
+pub(super) struct Snapshot {
+    pub pixels: Picture,
+    pub size: [usize;2],
+    // A patch is valid only on the exact image that preceded it.
+    pub patch: Option<(std::sync::Weak<Vec<u8>>, [usize;4])>,
+}
+
+impl From<Picture> for Snapshot {
+    fn from(pixels:Picture)->Self { Self {pixels,size:[WIDTH,HEIGHT],patch:None} }
+}
 
 #[derive(Clone,Copy)]
 struct Geometry {
@@ -40,6 +53,8 @@ impl Geometry {
 #[derive(Default)]
 pub(super) struct Displays {
     powered: bool,
+    pub os: super::openani_os::Desktop,
+    blank: [bool;2],
     fan_speed: f32,
     fan_angle: f32,
     feeds: [Option<Feed>;2],
@@ -63,10 +78,19 @@ impl Displays {
     // Power belongs to the simulated case. Only the player can start a feed.
     pub fn set_power(&mut self, on: bool) {
         self.powered=on;
-        if !on { self.disconnect(); }
+        if !on {
+            self.clear_monitors();
+            if !self.os.on(Display::Phone) {self.os=Default::default();}
+        }
     }
 
     pub fn disconnect(&mut self) {
+        self.os=Default::default();
+        self.clear_monitors();
+    }
+
+    fn clear_monitors(&mut self) {
+        self.blank=[false;2];
         self.request=None;
         self.feeds=[None,None];
         self.message=None;
@@ -86,7 +110,18 @@ impl Displays {
 
     pub fn notice(&mut self, text: String) { self.message = Some((text,Instant::now())); }
 
-    pub fn active(&self, index: usize) -> bool { self.feeds[index].is_some() }
+    pub fn active(&self, index: usize) -> bool { self.local(index) || self.feeds[index].is_some() }
+
+    pub fn local(&self,i:usize)->bool {
+        self.powered && !self.blank[i] && self.feeds[i].is_none() && self.request!=Some(i)
+    }
+
+    pub fn select_system(&mut self,i:usize,enabled:bool) {
+        self.feeds[i]=None;
+        self.blank[i]=!enabled;
+        self.message=None;
+        if !enabled { self.os.hide(Display::Monitor(i)); }
+    }
 
     pub fn ready(&self, index: usize) -> bool {
         self.feeds[index].as_ref().is_some_and(|f| f.latest.is_some())
@@ -144,14 +179,16 @@ impl Displays {
         self.request.is_some() || self.feeds.iter().flatten().any(|f| f.latest.is_none())
     }
 
-    pub fn toggle(&mut self, i: usize) {
+    pub fn mirror(&mut self, i: usize) {
         if !self.powered { return; }
         self.message = None;
-        if self.feeds[i].take().is_none() { self.request = Some(i); }
+        self.os.hide(Display::Monitor(i));
+        self.request=Some(i);
     }
 
-    pub fn textures(&self) -> [Option<Picture>;2] {
-        std::array::from_fn(|i| self.feeds[i].as_ref()?.latest.clone())
+    pub fn textures(&self) -> [Option<Snapshot>;2] {
+        std::array::from_fn(|i| if self.local(i) {self.os.picture(Display::Monitor(i))}
+            else {self.feeds[i].as_ref()?.latest.clone().map(Snapshot::from)})
     }
 
     fn start(&mut self, index: usize, _frame: &eframe::Frame) -> Result<(),String> {
@@ -178,11 +215,16 @@ impl Displays {
         }
     }
 
-    pub fn update(&mut self, ctx: &egui::Context, rect: egui::Rect, matrix: Mat4, focused: bool) {
+    pub fn update(&mut self, ctx: &egui::Context, rect: egui::Rect, matrix: Mat4, focused: bool, cursor:Option<Display>) {
+        // The handheld does not depend on sight of the desk or power to the tower.
+        let mut rate=if cursor==Some(Display::Phone) && self.os.on(Display::Phone) {60} else {0};
         for (i,slot) in self.feeds.iter_mut().enumerate() {
-            let Some(feed) = slot else { continue };
             let clip = matrix * vec3(if i==0 {-0.42} else {0.42},1.225,-2.59).extend(1.);
             let visible = clip.w>0. && clip.x.abs()<clip.w+0.9 && clip.y.abs()<clip.w+0.65;
+            if self.os.on(Display::Monitor(i)) && focused && visible {
+                rate=if cursor==Some(Display::Monitor(i)) {60} else {8};
+            }
+            let Some(feed) = slot else { continue };
             feed.source.rate(if feed.latest.is_none() { 15 }
                 else if !focused || !visible { 0 }
                 else if clip.w<1.6 { 30 } else { 10 });
@@ -204,6 +246,7 @@ impl Displays {
                 *slot = None;
             }
         }
+        self.os.update(rate);
         #[cfg(target_os="windows")]
         if self.feeds.iter().all(Option::is_none) { self.exclusion = None; }
         let overlay = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle,egui::Id::new("local display")));

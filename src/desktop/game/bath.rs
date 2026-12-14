@@ -232,7 +232,7 @@ impl Room {
                 at.z=at.z.min(BATH.z+0.71);
             }
         }
-        (at,self.yaw-side*0.66)
+        (self.body_space.grip(self.eye,at,0.077),self.yaw-side*0.66)
     }
 
     pub(super) fn duck_step(&mut self,action:Action,prev:f32,t:f32) {

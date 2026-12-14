@@ -9,6 +9,7 @@ use crate::Target;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 
 const TRANSITION_MS: u64 = 320;
+pub(in crate::ui) const LIVE_RESUME_MS: u64 = 500;
 const ACT_TRANSITION_MS: u64 = 260;
 const DANCE_TRANSITION_MS: u64 = 460;
 /// The elbow opens no further than this and folds no further than this, degrees.
@@ -450,7 +451,7 @@ impl Grab {
     ) {
         debug_assert!(!state.on_ledge() || limb.is_none(), "a ledge pose owns all four limbs");
         let resumed = motion.is_none() && clip.is_none() && !act
-            && self.sample_ms.zip(sample_ms).is_some_and(|(old, new)| new.saturating_sub(old) > 500);
+            && self.sample_ms.zip(sample_ms).is_some_and(|(old, new)| new.saturating_sub(old) > LIVE_RESUME_MS);
         self.sample_ms = sample_ms;
         let lift = matches!(state.activity(), crate::Activity::Lift(_));
         let layers = (motion, clip, act, sample_ms.is_some(), warmup, lift, limb);

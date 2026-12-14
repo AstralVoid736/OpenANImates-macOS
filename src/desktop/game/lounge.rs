@@ -3,6 +3,12 @@ use std::f32::consts::{FRAC_PI_2,PI};
 
 // Local -Z points out of the seat. The corner bag opens toward the aisle.
 const BAG_YAW: [f32;2]=[PI-0.235,0.];
+// The two panels share a travel limit, never the same rail or the other panel's grip.
+const TRAVEL:f32=0.69;
+const TRACKS:[f32;2]=[-2.988,-2.899];
+const CENTRES:[f32;2]=[-2.084,-1.116];
+
+fn direction(i:usize)->f32 { if i==0 {1.} else {-1.} }
 
 impl Room {
     pub(super) fn bag(&self) -> Option<usize> {
@@ -53,6 +59,8 @@ impl Room {
         let mut p=shelf.lerp(table,smooth(((t-0.27)/0.73).clamp(0.,1.)));
         p.x-=0.5*smooth((t/0.28).min(1.))*(1.-smooth(((t-0.37)/0.63).clamp(0.,1.)));
         p.y+=0.083*(std::f32::consts::PI*t).sin();
+        let free=smooth((t.min(1.-t)*5.).min(1.));
+        p=p.lerp(self.body_space.grip(self.eye,p,0.17),free);
         let rot=Quat::IDENTITY.slerp(flat,smooth(((t-0.32)/0.58).clamp(0.,1.)));
         Mat4::from_rotation_translation(rot,p)
     }
@@ -68,13 +76,14 @@ impl Room {
         let rot=self.rotation()*Quat::from_rotation_y(-0.18+turn);
         let mut p=home.lerp(self.eye+self.rotation()*vec3(-0.024,-0.047,-0.396),lift);
         p.y+=0.123*(1.-lift)*lift;
+        p=p.lerp(self.body_space.grip(self.eye,p,0.136),lift);
         Mat4::from_rotation_translation(Quat::IDENTITY.slerp(rot,lift),p)
     }
 
     pub(super) fn handle_window(&mut self, i:usize, opening:bool, prev:f32, t:f32, end:f32) {
         let u=if opening { t } else { end-t };
-        self.latch=smooth(((u-0.24)/0.21).clamp(0.,1.));
-        self.sash=smooth(((u-0.50)/(end-0.79)).clamp(0.,1.))*if i==0 { 1. } else { -1. };
+        self.latch=direction(i)*smooth(((u-0.24)/0.21).clamp(0.,1.));
+        self.sash=direction(i)*smooth(((u-0.50)/(end-0.79)).clamp(0.,1.));
         let latch=if opening { 0.30 } else { end-0.4 };
         let slide=if opening { 0.50 } else { 0.29 };
         if prev<latch && t>=latch { self.sound("Latch",self.window_grip(i)); }
@@ -83,10 +92,23 @@ impl Room {
         }
     }
 
+    pub(super) fn sash_offset(&self)->f32 { self.sash*TRAVEL }
+
+    pub(super) fn window_panel(&self,i:usize)->Vec3 {
+        let shift=(direction(i)*self.sash_offset()).max(0.)*direction(i);
+        vec3(TRACKS[i],1.64,CENTRES[i]+shift)
+    }
+
     pub(super) fn window_grip(&self,i:usize)->Vec3 {
-        let latch=vec3(-2.831,1.59+0.032*self.latch,-1.618);
-        let rail=vec3(if i==0 { -2.929 } else { -2.825 },1.42,
-            (if i==0 { -1.613 } else { -1.587 })+0.893*self.sash);
-        latch.lerp(rail,smooth(self.latch))
+        let d=direction(i);
+        let base=self.window_panel(i)+vec3(0.,-0.09,-0.334*d);
+        let unlocked=(d*self.latch).max(0.);
+        let angle=1.5*unlocked;
+        let latch=base+vec3(0.068,-0.036*angle.sin(),0.036*d*angle.cos());
+        latch.lerp(base+vec3(0.069,-0.145,0.),smooth(unlocked))
+    }
+
+    pub(super) fn window_midpoint(i:usize)->Vec3 {
+        vec3(TRACKS[i]+0.069,1.42,CENTRES[i]+direction(i)*(0.5*TRAVEL-0.334))
     }
 }

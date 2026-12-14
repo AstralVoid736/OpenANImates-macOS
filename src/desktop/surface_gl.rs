@@ -4,7 +4,9 @@ use glam::{Mat4,Quat,Vec2,Vec3};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::HashMap,path::Path,sync::{Arc,Mutex,Weak}};
-use super::{scene::{Model,Projected,View},rig::decode_image};
+use super::{scene::{Model,Projected,View},rig::{decode_image, gpu_skin, Rig}};
+#[path = "surface_skin.rs"]
+mod skin;
 #[path="surface_post.rs"]
 mod post;
 
@@ -729,6 +731,9 @@ impl Assets {
     }
     pub fn double_sided(&self, part:usize)->bool { self.materials[part].double }
     pub fn skin_bias(&self, part:usize)->bool { self.materials.get(part).is_some_and(|m| m.skin_depth_bias) }
+    pub(super) fn skin_uvs(&self, part: usize) -> Option<&[Vec<Vec2>; 5]> {
+        self.materials.get(part).filter(|m| m.mode != 2 && !m.nylon).map(|m| &m.uv)
+    }
     /// Whether the package carries the scene light its shadow map is cast from.
     pub fn lit(&self)->bool { self.light.is_some() }
     pub(super) fn new(materials:Vec<Material>,images:HashMap<usize,image::RgbaImage>,light:Option<Light>)->Self{
@@ -1375,7 +1380,7 @@ pub(super) fn load(doc:&gltf::Document,p:&gltf::Primitive,buffers:&[Vec<u8>],dir
 pub(super) struct Face {pub part:usize,pub ids:[usize;3],pub blend:Option<[Vec3;3]>,pub normals:[Vec3;3],pub double_sided:bool,pub skin:bool,pub hair:bool}
 // Sub-surface depth bias for a body skin underlay beneath closely fitted garments/skirts.
 pub(super) const SKIN_DEPTH_BIAS:f32=0.0012;
-struct Range {material:usize,start:i32,count:i32}
+struct Range {material:usize,start:i32,count:i32,skinned:bool}
 /// Opacity of the shadow thrown on the backdrop.
 const BACKDROP_SHADE:f32=0.30;
 /// The wall stands at least this far behind the hips, metres.
@@ -1384,6 +1389,7 @@ const WALL_DISTANCE:f32=0.50;
 const WALL_CLEARANCE:f32=0.12;
 /// A quad over the view and the two planes the fragment stage shades, in view space.
 struct Catcher {start:i32,count:i32,wall:[f32;4],floor:[f32;4],unit:[f32;2],span:f32,metre:f32,contacts:[[f32;4];2]}
+#[derive(PartialEq)]
 pub(super) struct RoomView {
     pub projection: Mat4,
     pub world: Mat4,
@@ -1414,6 +1420,7 @@ struct VertexAttributes {
 }
 pub(super) struct Geometry {
     pub room: Option<RoomView>,
+    skin: Option<(Arc<gpu_skin::Pose>, Mat4)>,
     blush:f32,metre:f32,shadow_direction:Vec3,
     light: Light,
     shader_preset: crate::profile::ShaderPreset,
@@ -1479,7 +1486,10 @@ impl Geometry{
     }
     pub fn with_room(model:&Model,faces:&[Projected],assets:&Assets,view:View,rect:egui::Rect,
                      lighting:crate::profile::LightingSettings,room:Option<RoomView>)->Self {
-        let count=if room.is_some() {model.faces.len()} else {faces.len()};
+        // A surface with no pointer or silhouette query needs no separate
+        // projection buffer. Transform its vertices once while packing the draw.
+        let direct = room.is_some() || (faces.is_empty() && !model.fragment_faces.is_empty());
+        let count=if direct {model.faces.len()} else {faces.len()};
         let mut solid=Vec::with_capacity(count);let mut blend=Vec::new();
         let rotation=view.rot();
         let mut light=assets.light.unwrap_or_default().with_user(lighting);
@@ -1578,6 +1588,18 @@ impl Geometry{
                 wall_distance = wall_distance.max(p.dot(rot_away) - under_proj + WALL_CLEARANCE * metre);
             }
         };
+        let skin = model.gpu_skin.as_ref().map(|pose| {
+            for &(center, half) in &pose.bounds {
+                for x in [-half.x, half.x] {
+                    for y in [-half.y, half.y] {
+                        for z in [-half.z, half.z] {
+                            bounds(rotation * (center + Vec3::new(x, y, z)));
+                        }
+                    }
+                }
+            }
+            (pose.clone(), Mat4::from_quat(rotation) * pose.to_model)
+        });
         // Sort face references, not three projected positions per triangle.
         // A room face only needs screen coordinates when packing the GL buffer.
         let mut used=vec![false;rotated_unique.len()];
@@ -1600,7 +1622,7 @@ impl Geometry{
                 blend.push((z,idx,slot));
             } else {solid.push((idx,slot));}
         };
-        if room.is_some() {
+        if direct {
             for idx in 0..count {
                 push(idx,idx,None);
             }
@@ -1636,7 +1658,7 @@ impl Geometry{
             let mut ranges:Vec<Range>=vec![];
             for (idx,slot) in list{
                 let f=&model.faces[idx];let m=part(idx);
-                if ranges.last().is_none_or(|r|r.material!=m){ranges.push(Range{material:m,start:indices.len() as i32,count:0});}
+                if ranges.last().is_none_or(|r|r.material!=m){ranges.push(Range{material:m,start:indices.len() as i32,count:0,skinned:false});}
                 ranges.last_mut().unwrap().count+=3;
                 let tag=model.fragment_faces.get(idx);
                 let geo=if tag.is_none_or(|t|t.normals.iter().any(|n|n.length_squared()==0.)){
@@ -1658,7 +1680,7 @@ impl Geometry{
                 let bias=if tag.is_some_and(|f|f.skin){SKIN_DEPTH_BIAS}else{0.};
                 let rp=face_rotated(idx);
                 let ids = model.indexed.get(idx).copied().unwrap_or([u32::MAX; 3]);
-                let points=if room.is_some() {rp.map(|p|view.center+egui::vec2(p.x,-p.y)*view.scale)}
+                let points=if direct {rp.map(|p|view.center+egui::vec2(p.x,-p.y)*view.scale)}
                     else {faces[slot].1};
                 for k in 0..3 {
                     let base_uv=surface.map_or([0.;2],|s|[s.uv[k].x,s.uv[k].y]);
@@ -1720,7 +1742,13 @@ impl Geometry{
             }
             ranges
         };
-        let solid=pack(solid);let blend=pack(blend);
+        let mut solid=pack(solid);let blend=pack(blend);
+        if let Some((pose, _)) = &skin {
+            solid.extend(pose.draws.iter().map(|d| Range {
+                material: d.part, start: d.first, count: d.count, skinned: true,
+            }));
+            solid.sort_by_key(|r| r.material);
+        }
         let catcher=catcher_info.filter(|_|lo.is_finite()).map(|(metre,away,under,..)|{
             let plane=|normal:Vec3,point:Vec3|{let n=rotation*normal;[n.x,n.y,n.z,n.dot(rotation*point)]};
             let start=(vertices.len()/FLOATS_PER_VERTEX) as i32;
@@ -1752,12 +1780,23 @@ impl Geometry{
         }else{Mat4::IDENTITY};
         let head=rotation*model.head_axes.unwrap_or(Quat::IDENTITY);
         let point=light.point.map_or(Vec3::ZERO,|p|match light.space{LightSpace::World=>rotation*Vec3::from(p.position),LightSpace::View=>Vec3::from(p.position)});
-        Self{room,blush:model.blush,metre:model.metre,shadow_direction,light,shader_preset:lighting.shader_preset,has_light,self_shadow_scale,vertices,indices,solid,blend,outline_scale:view.scale/250.,clip_scale:[rect.width()/(2.*view.scale),rect.height()/(2.*view.scale),-(max_z+0.01)],
+        Self{room,skin,blush:model.blush,metre:model.metre,shadow_direction,light,shader_preset:lighting.shader_preset,has_light,self_shadow_scale,vertices,indices,solid,blend,outline_scale:view.scale/250.,clip_scale:[rect.width()/(2.*view.scale),rect.height()/(2.*view.scale),-(max_z+0.01)],
             clip_offset:[(rect.center().x-view.center.x)/view.scale,(view.center.y-rect.center().y)/view.scale,0.],hair_dye_from:model.hair_dye_from,hair_dye:model.hair_dye,hair_dye_mix:model.hair_dye_mix,shadow_matrix,light_direction,head_light:head.inverse()*light_direction,point,nylon_masks:model.nylon_masks.clone(),catcher}
     }
 }
 
-struct Resident {owner:Arc<Assets>,textures:HashMap<usize,glow::Texture>}
+struct Resident {
+    owner: Arc<Assets>,
+    textures: HashMap<usize, glow::Texture>,
+    skin: Option<skin::Buffers>,
+}
+
+impl Resident {
+    unsafe fn destroy(self, gl: &glow::Context) {
+        for (_, texture) in self.textures { gl.delete_texture(texture); }
+        if let Some(buffers) = self.skin { buffers.destroy(gl); }
+    }
+}
 struct NylonTexture { texture:glow::Texture, source:Weak<super::nylon::Mask> }
 const SHADOW_SIZE:i32=1024;
 pub(super) struct Shadow {
@@ -1806,16 +1845,49 @@ pub(super) struct Renderer {
     post:Option<post::Post>,
 }
 impl Renderer{
-    pub unsafe fn new(gl:&glow::Context)->Result<Self,String>{
-        let header=if gl.version().is_embedded{"#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"}else{"#version 330 core\n"};
-        let program=gl.create_program()?;
-        for (kind,src) in [(glow::VERTEX_SHADER,concat!(include_str!("game/living.glsl"),"\n",include_str!("surface.vert"))),(glow::FRAGMENT_SHADER,include_str!("surface.frag"))]{
-            let shader=gl.create_shader(kind)?;gl.shader_source(shader,&format!("{header}{src}"));gl.compile_shader(shader);
-            if !gl.get_shader_compile_status(shader){let err=gl.get_shader_info_log(shader);gl.delete_shader(shader);gl.delete_program(program);return Err(err);}
-            gl.attach_shader(program,shader);gl.delete_shader(shader);
+    unsafe fn program(gl: &glow::Context, header: &str) -> Result<glow::Program, String> {
+        let program = gl.create_program()?;
+        for (kind, src) in [
+            (glow::VERTEX_SHADER, concat!(include_str!("game/living.glsl"), "\n", include_str!("surface.vert"))),
+            (glow::FRAGMENT_SHADER, include_str!("surface.frag")),
+        ] {
+            let shader = gl.create_shader(kind).map_err(|error| {
+                gl.delete_program(program);
+                error
+            })?;
+            gl.shader_source(shader, &format!("{header}{src}"));
+            gl.compile_shader(shader);
+            if !gl.get_shader_compile_status(shader) {
+                let error = gl.get_shader_info_log(shader);
+                gl.delete_shader(shader);
+                gl.delete_program(program);
+                return Err(error);
+            }
+            gl.attach_shader(program, shader);
+            gl.delete_shader(shader);
         }
         gl.link_program(program);
-        if !gl.get_program_link_status(program){let err=gl.get_program_info_log(program);gl.delete_program(program);return Err(err);}
+        if !gl.get_program_link_status(program) {
+            let error = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(error);
+        }
+        Ok(program)
+    }
+
+    pub unsafe fn new(gl:&glow::Context)->Result<Self,String>{
+        let header=if gl.version().is_embedded{"#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"}else{"#version 330 core\n"};
+        let program = if gl.get_parameter_i32(glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS) > skin::UNIT as i32
+            && gl.get_parameter_i32(glow::MAX_VERTEX_TEXTURE_IMAGE_UNITS) >= 2
+            && gl.get_parameter_i32(glow::MAX_VERTEX_ATTRIBS) >= 12
+        {
+            Self::program(gl, &format!("{header}#define GPU_SKIN 1\n")).or_else(|e| {
+                eprintln!("OpenANImates GPU skinning unavailable, using CPU: {e}");
+                Self::program(gl, header)
+            })?
+        } else {
+            Self::program(gl, header)?
+        };
         let vao=gl.create_vertex_array()?;let buffer=gl.create_buffer()?;
         let index_buffer = gl.create_buffer()?;
         gl.bind_vertex_array(Some(vao));gl.bind_buffer(glow::ARRAY_BUFFER,Some(buffer));
@@ -1850,7 +1922,8 @@ impl Renderer{
         for (i,name) in ["baseMap","addMap","addMask","shadowMap","shadowMask","alphaMap","alphaMask","aoMap","specMap","specColorMap","normalMap","faceMap","faceMask","casterDepth","detailMap","cameraDepth"].into_iter().enumerate(){
             gl.uniform_1_i32(gl.get_uniform_location(program,name).as_ref(),i as i32);
         }
-        let locations=["hallCurtain","zones","roomHall","roomProjection","roomWorld","deskLamp","roomSources","roomStrip","roomSash","roomSlope","roomMask","roomSun","roomPendant","roomTask","inRoom","cameraPass","casterBias","blush","rimDepth","metre","shadowDirection","shadowHSV","outlineStep","alphaMode","lighting","shadowColor","specColor","surface","outlineColor","emissive","outlineMix","addStyle","maskRange","addTint","alphaTint","capStyle","normalInfo","clipScale","clipOffset","lightDir","lightColor","ambient","sceneLight","shadowPass","shadowMatrix","pointPosition","pointRadiance","pointRange","scatterColor","skinShape","rimColor","rimBaseMix","rimMasked","faceParams","faceReplace","headLight","styleParams","styleShadow","hairDye","shadowTuning","specBaseMix","nylon","nylonMask","nylonOrigin","nylonScale","catcher","catcherStyle","wallPlane","floorPlane","catcherSpan","leftContact","rightContact","frameCorner"].into_iter().filter_map(|k|gl.get_uniform_location(program,k).map(|l|(k,l))).collect();
+        let locations=["skinned","skinToView","skinPalette","hallCurtain","zones","roomHall","roomProjection","roomWorld","deskLamp","roomSources","roomStrip","roomSash","roomSlope","roomMask","roomSun","roomPendant","roomTask","inRoom","cameraPass","casterBias","blush","rimDepth","metre","shadowDirection","shadowHSV","outlineStep","alphaMode","lighting","shadowColor","specColor","surface","outlineColor","emissive","outlineMix","addStyle","maskRange","addTint","alphaTint","capStyle","normalInfo","clipScale","clipOffset","lightDir","lightColor","ambient","sceneLight","shadowPass","shadowMatrix","pointPosition","pointRadiance","pointRange","scatterColor","skinShape","rimColor","rimBaseMix","rimMasked","faceParams","faceReplace","headLight","styleParams","styleShadow","hairDye","shadowTuning","specBaseMix","nylon","nylonMask","nylonOrigin","nylonScale","catcher","catcherStyle","wallPlane","floorPlane","catcherSpan","leftContact","rightContact","frameCorner"].into_iter().filter_map(|k|gl.get_uniform_location(program,k).map(|l|(k,l))).collect();
+        gl.uniform_1_i32(gl.get_uniform_location(program, "skinPalette").as_ref(), skin::UNIT as i32);
         gl.use_program(None);
         let shadow=Shadow::new(gl)?;
         let camera_depth=Shadow::new(gl)?;
@@ -1872,19 +1945,20 @@ impl Renderer{
         }
         Ok(texture)
     }
-    pub unsafe fn install(&self,gl:&glow::Context,owner:&Arc<Assets>)->Result<(),String>{
-        self.install_into(gl,owner,&self.resident)
+    pub unsafe fn install(&self,gl:&glow::Context,rig:&mut Rig)->Result<(),String>{
+        self.install_into(gl,rig,&self.resident)
     }
     #[cfg(feature="desktop")]
-    pub unsafe fn install_alternate(&self,gl:&glow::Context,owner:&Arc<Assets>)->Result<(),String>{
-        self.install_into(gl,owner,&self.alternate)
+    pub unsafe fn install_alternate(&self,gl:&glow::Context,rig:&mut Rig)->Result<(),String>{
+        self.install_into(gl,rig,&self.alternate)
     }
     pub unsafe fn clear_alternate(&self,gl:&glow::Context) {
         if let Some(old)=self.alternate.lock().unwrap().take() {
-            for (_,t) in old.textures { gl.delete_texture(t); }
+            old.destroy(gl);
         }
     }
-    unsafe fn install_into(&self,gl:&glow::Context,owner:&Arc<Assets>,slot:&Mutex<Option<Resident>>)->Result<(),String>{
+    unsafe fn install_into(&self,gl:&glow::Context,rig:&mut Rig,slot:&Mutex<Option<Resident>>)->Result<(),String>{
+        let Some(owner) = &rig.fragments else { return Ok(()) };
         let mut resident=slot.lock().unwrap();
         if resident.as_ref().is_some_and(|r|Arc::ptr_eq(&r.owner,owner)){return Ok(());}
         // Startup can precede egui's first input frame. These textures belong to this GL context.
@@ -1905,14 +1979,29 @@ impl Renderer{
         let caps=layers.clone().map(|t| [&t.additive_matcap,&t.shadow_matcap,&t.alpha_matcap].iter().filter(|l|l.texture.is_some()).count()).sum::<usize>();
         let outlines=layers.filter(|t|t.outline.width>0.).count();
         eprintln!("OpenANImates surface=fragment-gl installed primitives={} images={} matcap_layers={} outlined_primitives={} scene_light={} shadow_resolution={} point_light={} normal_mapped={} skin_shaded={} face_gradients={}",owner.materials.len(),textures.len(),caps,outlines,owner.light.is_some(),if owner.light.is_some(){SHADOW_SIZE}else{0},owner.light.is_some_and(|l|l.point.is_some()),owner.materials.iter().filter(|m|m.maps[10].is_some()).count(),owner.materials.iter().filter(|m|m.toon.as_ref().is_some_and(|t|t.skin.is_some())).count(),owner.materials.iter().filter(|m|m.maps[11].is_some()).count());
-        if let Some(old)=resident.replace(Resident{owner:owner.clone(),textures}){for (_,t) in old.textures{gl.delete_texture(t);}}
+        let mut skin = None;
+        rig.gpu_skin = None;
+        if self.locations.contains_key("skinPalette") {
+            if let Some((plan, bind)) = gpu_skin::Plan::build(rig, owner, limit as usize) {
+                match skin::Buffers::new(gl, &bind) {
+                    Ok(buffers) => {
+                        eprintln!("OpenANImates GPU skinning: {} static triangles, {} joints",
+                            bind.indices.len() / 3, bind.joints);
+                        skin = Some(buffers);
+                        rig.gpu_skin = Some(plan);
+                    }
+                    Err(e) => eprintln!("OpenANImates GPU skin upload failed, using CPU: {e}"),
+                }
+            }
+        }
+        if let Some(old)=resident.replace(Resident{owner:owner.clone(),textures,skin}){old.destroy(gl);}
         for (_,map) in self.nylon_textures.lock().unwrap().drain() {gl.delete_texture(map.texture);}
         Ok(())
     }
     pub unsafe fn clear(&self,gl:&glow::Context){
         self.clear_alternate(gl);
         *self.uploaded.lock().unwrap()=Weak::new();
-        if let Some(old)=self.resident.lock().unwrap().take(){for (_,t) in old.textures{gl.delete_texture(t);}}
+        if let Some(old)=self.resident.lock().unwrap().take(){old.destroy(gl);}
         for (_,map) in self.nylon_textures.lock().unwrap().drain() {gl.delete_texture(map.texture);}
     }
     pub unsafe fn destroy(&self,gl:&glow::Context){
@@ -1973,6 +2062,16 @@ impl Renderer{
             *uploaded=Arc::downgrade(geo);
         }
         gl.use_program(Some(self.program));gl.enable(glow::DEPTH_TEST);gl.depth_func(glow::LEQUAL);
+        if let Some(((pose, to_view), buffers)) = geo.skin.as_ref().zip(res.skin.as_ref()) {
+            buffers.bind(gl, pose, changed);
+            gl.uniform_matrix_4_f32_slice(self.locations.get("skinToView"), false, &to_view.to_cols_array());
+        } else if self.locations.contains_key("skinPalette") {
+            gl.active_texture(glow::TEXTURE0 + skin::UNIT);
+            gl.bind_sampler(skin::UNIT, None);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.white));
+        }
+        gl.active_texture(glow::TEXTURE0);
+        gl.uniform_1_i32(self.locations.get("skinned"), 0);
         gl.depth_mask(true);
         gl.uniform_1_i32(self.locations.get("inRoom"), i32::from(geo.room.is_some()));
         if let Some(room) = &geo.room {
@@ -2107,6 +2206,7 @@ impl Renderer{
             let transparent=pass==1 || pass>=5;
             gl.depth_mask(caster || !transparent);
             if transparent && !caster{gl.enable(glow::BLEND);}else{gl.disable(glow::BLEND);}
+            let mut skinned = false;
             for range in if transparent{&geo.blend}else{&geo.solid}{
                 let material=assets.materials.get(range.material);
                 let m=material.unwrap_or(&fallback);
@@ -2118,6 +2218,15 @@ impl Renderer{
                 let effective_toon = override_toon.as_ref().or(m.toon.as_ref());
                 let t=effective_toon.unwrap_or(&plain);
                 if outlines && (m.nylon || m.unlit || t.outline.width<=0.){continue;}
+                if skinned != range.skinned {
+                    let vao = if range.skinned {
+                        let Some(buffers) = &res.skin else { continue };
+                        buffers.vao
+                    } else { self.vao };
+                    gl.bind_vertex_array(Some(vao));
+                    skinned = range.skinned;
+                    gl.uniform_1_i32(self.locations.get("skinned"), i32::from(skinned));
+                }
                 // A single-sided surface throws its shadow by its far side: the lit side never shades itself.
                 let far_side=outlines || pass<2;
                 if outlines||!m.double{gl.enable(glow::CULL_FACE);gl.cull_face(if far_side{glow::FRONT}else{glow::BACK});}else{gl.disable(glow::CULL_FACE);}
@@ -2210,6 +2319,14 @@ impl Renderer{
                 vec3("addTint",a.tint);vec3("alphaTint",c.tint);
                 gl.draw_elements(glow::TRIANGLES, range.count, glow::UNSIGNED_INT, range.start * 4);
             }
+            if skinned {
+                gl.bind_vertex_array(Some(self.vao));
+                gl.uniform_1_i32(self.locations.get("skinned"), 0);
+            }
+        }
+        if self.locations.contains_key("skinPalette") {
+            gl.active_texture(glow::TEXTURE0 + skin::UNIT);
+            gl.bind_texture(glow::TEXTURE_2D, None);
         }
         if room_depth.is_some() {
             gl.active_texture(glow::TEXTURE0+15);

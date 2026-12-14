@@ -19,10 +19,12 @@ pub(super) struct Kit {
     pub stubs:usize,
     remaining:Option<f32>,
     lit:bool,
+    pub mist:[glam::Vec4;13],
 }
 
 impl Kit {
     pub fn in_hand(&self)->bool { self.remaining.is_some() }
+    pub fn smoking(&self)->bool { self.lit || self.mist.iter().any(|point|point.w>0.005) }
     pub fn needs_flame(&self)->bool { !self.lit && self.remaining.is_some_and(|s| s>0.) }
 
     pub fn title(&self,ru:bool)->String {
@@ -99,6 +101,31 @@ impl Room {
                 *seconds=(*seconds-dt*if drag { 6.4 } else { 1. }).max(0.);
                 if *seconds==0. { self.kit.lit=false; }
             }
+        }
+    }
+
+    // Transport density up the trail. Old smoke lags a moving ember and
+    // disperses after snuffing instead of rotating with the camera.
+    pub(super) fn tick_smoke(&mut self,dt:f32) {
+        if !self.kit.smoking() {return;}
+        let (_,stick,burn,_)=self.smoking_pose();
+        let trail=&mut self.kit.mist;
+        if burn[0]>0. && burn[1]>0. {
+            let tip=stick.transform_point3(-Vec3::Z*(burn[0]+0.004));
+            if trail[0].w<=0. || trail[0].truncate().distance_squared(tip)>0.42 {
+                trail.fill(tip.extend(0.));
+            }
+            trail[0]=tip.extend((burn[1]+0.35).min(1.));
+        } else {trail[0].w=0.;}
+        let step=(dt*12.).clamp(0.,1.);
+        let breeze=self.sash.abs()*(1.-self.curtain)*if self.eye.z<3. {1.} else {0.};
+        for i in (1..trail.len()).rev() {
+            let age=i as f32/12.;
+            let phase=self.clock*2.7-5.8*age;
+            let drift=vec3(0.007*phase.sin()+breeze*0.012,0.026,0.004*(phase*1.23).cos());
+            let row=trail[i].lerp(trail[i-1]+drift.extend(0.),step);
+            let air=self.body_space.deflect(row.truncate(),0.009+0.029*age);
+            trail[i]=air.extend(row.w);
         }
     }
 
@@ -182,8 +209,9 @@ impl Room {
         let side=self.kit.hand.sign();
         let rest=vec3(0.144*side,-0.123+0.004*(2.*self.clock).sin(),-0.357);
         let lip=if light>0. { vec3(0.026*side,-0.112,-0.212) } else { vec3(0.008*side,-0.083,-0.121) };
-        let lowered=self.above_throw(self.eye+camera*rest);
+        let lowered=self.clear_grip(self.above_throw(self.eye+camera*rest));
         let mut stick=lowered.lerp(self.eye+camera*lip,bring);
+        stick=self.body_space.grip(self.eye,stick,0.107);
         let mut rot=camera*Quat::from_rotation_y(0.47*side)*Quat::from_rotation_x(-0.12-0.13*bring)
             *Quat::from_rotation_z(-0.19*side);
         let taking=phase(TakeStick);
@@ -191,7 +219,7 @@ impl Room {
         if taking>0. {
             let lift=arc(taking,0.24,0.86)*(1.-arc(taking,1.82,2.35));
             let flick=arc(taking,0.84,0.98)*(1.-arc(taking,0.98,1.11));
-            let front=self.eye+camera*vec3(-0.086*side,-0.137+0.015*flick,-0.383);
+            let front=self.body_space.grip(self.eye,self.eye+camera*vec3(-0.086*side,-0.137+0.015*flick,-0.383),0.103);
             let at=PADS[PACK].lerp(front,lift)+Vec3::Y*(0.105*(PI*lift).sin());
             let upright=camera*Quat::from_rotation_z(-0.18*side)*Quat::from_rotation_x(0.23+0.08*flick);
             let pack=Quat::from_rotation_x(-FRAC_PI_2).slerp(upright,lift);

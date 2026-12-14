@@ -1,29 +1,42 @@
 //! The local cursor stays in the room. Only Control PC transfers the physical pointer.
-use super::{Room, Object, Mat4, Vec3, vec3, russian};
+use super::{Room, Object, Mat4, Vec3, vec3, russian, openani_os::Display};
 use eframe::egui::{self, pos2, vec2, Color32, Key, Pos2, Rect, ViewportCommand as Cmd};
 
 #[derive(Default,Copy,Clone)]
 pub(super) enum Mode {
     #[default]
     Look,
+    Phone,
+    System(usize,Pos2),
     Browse(usize,Pos2),
     Releasing(usize,Pos2),
     Desktop(usize),
 }
 
 impl Mode {
+    pub fn looking(self) -> bool { matches!(self,Self::Look) }
     pub fn native(self) -> bool { matches!(self,Self::Releasing(..)|Self::Desktop(_)) }
+    pub fn app(self) -> Option<Display> {
+        match self {
+            Self::System(i,_)=>Some(Display::Monitor(i)),
+            Self::Phone=>Some(Display::Phone),
+            _=>None,
+        }
+    }
+    pub fn phone(self) -> bool {matches!(self,Self::Phone)}
     pub fn panel(self) -> Option<usize> {
         match self {
-            Self::Look => None,
-            Self::Browse(i,_) | Self::Releasing(i,_) | Self::Desktop(i) => Some(i),
+            Self::Look | Self::Phone => None,
+            Self::System(i,_) | Self::Browse(i,_) | Self::Releasing(i,_) | Self::Desktop(i) => Some(i),
         }
     }
 }
 
-fn center_x(i: usize) -> f32 { if i==0 { -0.42 } else { 0.42 } }
+pub(super) fn center_x(i: usize) -> f32 { if i==0 { -0.42 } else { 0.42 } }
 
 impl Room {
+    pub(in crate::ui) fn system_cursor(&self)->bool { self.pointer.app().is_some() }
+
     pub(super) fn enter_monitor(&mut self, i: usize, control: bool) {
         let uv = if let Mode::Browse(current,uv) = self.pointer {
             if current==i { uv } else { pos2(0.5,0.5) }
@@ -56,6 +69,7 @@ impl Room {
     }
 
     pub(super) fn exit_monitor(&mut self, ctx: &egui::Context) {
+        if let Some(i)=self.pointer.app() {self.displays.os.leave_display(i);}
         if let Some(i)=self.pointer.panel() {
             self.sound("MonitorCursor",vec3(center_x(i),1.0,-2.59));
         }
@@ -112,7 +126,7 @@ impl Room {
     pub(super) fn monitor_hud(&self, ui: &egui::Ui, rect: Rect, matrix: Mat4) {
         let p = ui.painter();
         let pointer = match self.pointer {
-            Mode::Browse(i,uv) => Some((i,uv)),
+            Mode::System(i,uv) | Mode::Browse(i,uv) => Some((i,uv)),
             #[cfg(any(target_os="windows",target_os="macos"))]
             Mode::Desktop(i) => self.displays.native_pointer(i),
             _ => None,
@@ -125,6 +139,7 @@ impl Room {
             let view = Rect::from_two_pos(project(0.,0.),project(1.,1.)).intersect(rect);
             let at = project(uv.x,uv.y);
             let p = p.with_clip_rect(view);
+            if self.system_cursor() {self.displays.os.paint(&p,view,Display::Monitor(i),uv,self.displays.local(1-i));}
             let d = [vec2(0.,0.),vec2(1.,19.),vec2(5.,14.),vec2(9.,21.),vec2(12.,19.),
                      vec2(8.,12.),vec2(15.,12.)];
             let points = d.map(|v| at+v*(view.height()/235.).clamp(0.68,1.3));
@@ -134,6 +149,7 @@ impl Room {
             p.add(egui::Shape::mesh(mesh));
             p.add(egui::Shape::closed_line(points.to_vec(),egui::Stroke::new(1.45_f32,Color32::BLACK)));
         }
+        if self.system_cursor() {return;}
         let button = Self::return_button(rect);
         let text = if self.pointer.native() {
             if russian() { "ПК (альфа)    •    Вернуться в комнату" } else { "PC (alpha)    •    Return to room" }

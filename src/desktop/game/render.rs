@@ -7,7 +7,7 @@ mod shadows;
 
 pub(super) type Surface<'a> = (
     &'a Arc<surface_gl::Renderer>, &'a Arc<surface_gl::Assets>,
-    scene::View, crate::profile::LightingSettings,
+    scene::View, crate::profile::LightingSettings, &'a super::super::frame::Prepared,
 );
 
 #[derive(Clone, Copy)]
@@ -51,7 +51,7 @@ impl Lighting {
             let lift = (sole.y-0.018*walk::rug(sole)).max(0.);
             [sole.x,sole.z,dir.x.atan2(dir.z),1.-smooth((lift/0.071).min(1.))]
         });
-        Self { sources: [sun*room.settings.daylight, lamp, hour, room.curtain], slope, ceiling, sash:room.sash,
+        Self { sources: [sun*room.settings.daylight, lamp, hour, room.curtain], slope, ceiling, sash:room.sash_offset(),
             lamp_arm:room.task_lamp.arm(), desk_lamp:room.task_lamp.shade(),
             zones:room.home.lights.map(|on| if on { room.settings.ceiling_strength.unwrap_or(1.) } else { 0. }),
             hall_curtain:room.home.curtain,
@@ -171,7 +171,7 @@ struct Pipeline {
     mesh: Option<Mesh>,
     atlases: [Option<glow::Texture>;4],
     shadows: shadows::Cache,
-    monitors: [Option<(glow::Texture, std::sync::Weak<Vec<u8>>)>;3],
+    monitors: [Option<(glow::Texture, std::sync::Weak<Vec<u8>>, [usize;2])>;4],
 }
 
 struct Mesh {
@@ -180,9 +180,11 @@ struct Mesh {
     index: glow::Buffer,
     fallback: (glow::VertexArray, glow::Buffer),
     sections: Vec<interior::Section>,
+    transparent: Vec<(i32,u16)>,
     opaque: i32,
     body_start: i32,
     water_start: i32,
+    mist_start: i32,
     total: i32,
 }
 
@@ -192,7 +194,9 @@ struct Frame {
     eye: Vec3,
     light: Lighting,
     carried: [bool;2],
-    screens: [Option<screens::Picture>;3],
+    screens: [Option<screens::Snapshot>;4],
+    phone: [f32;3],
+    system: [bool;2],
     tv_bgra:bool,
     visible_wings:u8,
     avatar: Vec<interior::Vertex>,
@@ -200,21 +204,30 @@ struct Frame {
 
 impl Renderer {
     pub fn paint(&self, p: &egui::Painter, rect: egui::Rect, room: &Room, view_eye:Vec3, matrix: Mat4,
-                 model: &Model, transform: Mat4, visible: bool, surface: Option<Surface<'_>>, portrait:bool) -> bool {
+                 model: &Model, transform: Mat4, visible: bool, surface: Option<Surface<'_>>, portrait:bool,
+                 shutter:Option<Mat4>) {
         let state = self.0.clone();
         let light=Lighting::new(room,model,transform);
-        let actor=surface.filter(|_|visible).map(|(renderer,assets,view,lighting)| {
+        let actor=surface.filter(|_|visible).map(|(renderer,assets,view,lighting,prepared)| {
             let world=transform*Mat4::from_quat(view.rot().inverse());
             let [sun,lamp,_,curtain]=light.sources;
-            let geometry=surface_gl::Geometry::with_room(model,&[],assets,view,rect,lighting,Some(surface_gl::RoomView {
+            let geometry=prepared.geometry(assets,view,rect,lighting,Some(surface_gl::RoomView {
                 projection:matrix*world,world,desk_lamp:light.desk_lamp,slope:light.slope,
                 sources:[sun,lamp,light.ceiling,curtain],sash:light.sash,strip:light.strip,zones:light.zones,
                 hall_curtain:light.hall_curtain,
             }));
-            (renderer.clone(),assets.clone(),Arc::new(geometry))
+            (renderer.clone(),assets.clone(),geometry)
         });
-        let avatar=if visible && actor.is_none() { interior::fallback_avatar(model,transform) } else { Vec::new() };
+        let mut avatar=if visible && actor.is_none() { interior::fallback_avatar(model,transform) } else { Vec::new() };
+        if let Some(panel)=shutter {interior::shutter(&mut avatar,panel);}
+        let player=!portrait && !room.decor.visible && (!room.system_cursor() || room.pointer.phone()) && !room.chess.viewing()
+            && !(room.tv.visible && room.tv.lampa()) && (room.interactions.settled() || room.sitting>0.
+                || room.motion.is_some() || room.hand.is_some() || room.carry.is_some()
+                || room.hammer.is_some() || room.task_lamp.reach>0. || room.busy_hand());
         let [left,right]=room.displays.textures();
+        let portable=if player && room.pointer.phone() && room.phone.turn>=1. {
+            room.displays.os.picture(super::openani_os::Display::Phone)
+        } else {None};
         let [door,bath,_,_]=room.home.pose();
         let mut visible_wings=interior::BEDROOM|interior::LIVING|interior::BATH;
         if !room.decor.visible {
@@ -225,12 +238,16 @@ impl Renderer {
         }
         let tv=if visible_wings & interior::LIVING!=0 { room.tv.picture() } else { None };
         let pose=interior::Pose::new(room,model,transform);
+        let mist=!portrait && (room.kit.smoking() || pose.smoking[3]>0.);
         let wet=visible_wings & interior::BATH!=0 && pose.water[0]>=0.001;
         if wet {visible_wings|=interior::SUDS;}
         if pose.water[1]>=0.001 && (wet || room.water.held.is_some()) {visible_wings|=interior::TOYS;}
         let frame = Frame {
             pose, matrix, eye: view_eye,
-            screens: [left,right,tv],visible_wings,tv_bgra:room.tv.lampa(),
+            screens: [left,right,tv.map(screens::Snapshot::from),portable],visible_wings,tv_bgra:room.tv.lampa(),
+            phone:[if !room.phone.held {0.} else if player {1.} else {-1.},
+                room.phone.hand.sign(),room.phone.turn],
+            system:[0,1].map(|i| room.displays.local(i)),
             light, avatar, carried:[room.drink.held,room.remote.held],
         };
         p.add(egui::PaintCallback {
@@ -259,20 +276,9 @@ impl Renderer {
                 } else {
                     pipe.draw(gl,&frame,None);
                 }
-            })),
-        });
-        wet
-    }
-
-    // Composite the translucent player after the opaque resident. Drawing it
-    // in the room pass wrote hand depth over the character before she existed.
-    pub fn paint_player(&self, p: &egui::Painter, rect: egui::Rect, player:bool, water:bool) {
-        if !player && !water {return;}
-        let state = self.0.clone();
-        p.add(egui::PaintCallback {
-            rect,
-            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, painter| unsafe {
-                state.lock().unwrap().draw_player(painter.gl(),player,water);
+                // Preserve one camera depth attachment through the entire room.
+                // UI callbacks and the portrait avatar must not intervene here.
+                if !portrait && (player || wet || mist) {pipe.draw_player(gl,player,wet,mist);}
             })),
         });
     }
@@ -332,12 +338,13 @@ impl Mesh {
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER,bytes(&scene.vertices),glow::STATIC_DRAW);
         gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER,bytes(&scene.indices),glow::STATIC_DRAW);
         gl.bind_vertex_array(None);
-        Ok(Self { vao,buffer,index,fallback,sections:scene.sections,opaque:scene.opaque,body_start:scene.body_start,
-                  water_start:scene.water_start,total:scene.indices.len() as i32 })
+        Ok(Self { vao,buffer,index,fallback,sections:scene.sections,transparent:scene.transparent,
+                  opaque:scene.opaque,body_start:scene.body_start,
+                  water_start:scene.water_start,mist_start:scene.mist_start,total:scene.indices.len() as i32 })
     }
 
     unsafe fn draw_opaque(&self,gl:&glow::Context,vp:Mat4,visible_wings:Option<u8>,
-                         program:glow::Program,chess:&super::chess::Layout) {
+                         program:glow::Program,chess:&super::chess::Layout,variants:u16) {
         let w=vp.row(3);
         let planes=[w+vp.row(0),w-vp.row(0),w+vp.row(1),w-vp.row(1),w+vp.row(2),w-vp.row(2)];
         let mut start=0;
@@ -357,7 +364,7 @@ impl Mesh {
                 gl.uniform_1_i32(south.as_ref(),0);
             }
             let skip=visible_wings.map_or(!section.casts,|wings| section.wing & wings==0);
-            let hidden=skip || section.bounds.is_some_and(|(centre,extent)|
+            let hidden=skip || section.variants & variants==0 || section.bounds.is_some_and(|(centre,extent)|
                 planes.iter().any(|plane| {
                     let n=plane.truncate();
                     n.dot(centre)+plane.w+n.abs().dot(extent)< -0.002
@@ -473,17 +480,17 @@ impl Pipeline {
         if let Some(program) = self.program { gl.delete_program(program); }
         for atlas in self.atlases.into_iter().flatten() { gl.delete_texture(atlas); }
         if let Some(mesh) = self.mesh { mesh.destroy(gl); }
-        for (id,_) in self.monitors.into_iter().flatten() { gl.delete_texture(id); }
+        for (id,..) in self.monitors.into_iter().flatten() { gl.delete_texture(id); }
     }
 
     unsafe fn upload(&mut self, gl: &glow::Context, frame: &Frame) {
         gl.active_texture(glow::TEXTURE0);
         for (slot,source) in self.monitors.iter_mut().zip(&frame.screens) {
-            let Some(data) = source else {
-                if let Some((id,_)) = slot.take() { gl.delete_texture(id); }
-                continue;
-            };
-            let (w,h) = (screens::WIDTH as i32,screens::HEIGHT as i32);
+            if slot.as_ref().map(|s|s.2)!=source.as_ref().map(|image|image.size) {
+                if let Some((id,..)) = slot.take() { gl.delete_texture(id); }
+            }
+            let Some(image) = source else {continue;};
+            let [w,h]=image.size.map(|dim|dim as i32);
             if slot.is_none() {
                 let Ok(id) = gl.create_texture() else { continue };
                 gl.bind_texture(glow::TEXTURE_2D,Some(id));
@@ -492,13 +499,23 @@ impl Pipeline {
                 for param in [glow::TEXTURE_MIN_FILTER,glow::TEXTURE_MAG_FILTER] {
                     gl.tex_parameter_i32(glow::TEXTURE_2D,param,glow::LINEAR as i32);
                 }
-                *slot = Some((id,Default::default()));
+                *slot = Some((id,Default::default(),image.size));
             }
-            if let Some((id,previous)) = slot {
+            if let Some((id,previous,_)) = slot {
+                let data=&image.pixels;
                 if previous.as_ptr() == Arc::as_ptr(data) { continue; }
                 gl.bind_texture(glow::TEXTURE_2D,Some(*id));
-                gl.tex_sub_image_2d(glow::TEXTURE_2D,0,0,0,w,h,glow::RGBA,glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(data.as_slice())));
+                if let Some((_,[x,y,width,height]))=image.patch.as_ref().filter(|(base,_)|base.ptr_eq(previous)) {
+                    let start=(*y*image.size[0]+*x)*4;
+                    let stride=gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH);
+                    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH,w);
+                    gl.tex_sub_image_2d(glow::TEXTURE_2D,0,*x as i32,*y as i32,*width as i32,*height as i32,
+                        glow::RGBA,glow::UNSIGNED_BYTE,glow::PixelUnpackData::Slice(Some(&data[start..])));
+                    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH,stride);
+                } else {
+                    gl.tex_sub_image_2d(glow::TEXTURE_2D,0,0,0,w,h,glow::RGBA,glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(data.as_slice())));
+                }
                 *previous = Arc::downgrade(data);
             }
         }
@@ -516,6 +533,7 @@ impl Pipeline {
                         ("support",frame.pose.support),("body",frame.pose.body),("pot",frame.pose.service.0),
                         ("bathToys[0]",frame.pose.ducks[0]),("bathToys[1]",frame.pose.ducks[1]),
                         ("remoteModel",frame.pose.remote),("chessBoard",frame.pose.chess.base),("chessLid",frame.pose.chess.lid),
+                        ("phoneModel",frame.pose.phone),
                         ("lampArm",frame.light.lamp_arm),("deskLamp",frame.light.desk_lamp),
                         ("ashtray",frame.pose.accessories[0]),("lighter",frame.pose.accessories[1]),
                         ("packBox",frame.pose.accessories[2]),("cigarette",frame.pose.cigarette),
@@ -526,6 +544,7 @@ impl Pipeline {
         gl.uniform_1_f32(uniform("roomTime").as_ref(),frame.pose.clock);
         gl.uniform_1_i32(uniform("tubFilling").as_ref(),i32::from(frame.pose.filling));
         gl.uniform_1_f32(uniform("hallCurtain").as_ref(),frame.light.hall_curtain);
+        gl.uniform_1_f32(uniform("roomSash").as_ref(),frame.light.sash);
         let chess=&frame.pose.chess;
         if chess.pieces.batches.iter().any(|b| b.1>0) {
             gl.uniform_4_f32_slice(uniform("men[0]").as_ref(),&chess.pieces.data);
@@ -533,9 +552,12 @@ impl Pipeline {
         gl.uniform_1_i32_slice(uniform("chessTargets[0]").as_ref(),&chess.targets);
         gl.uniform_4_f32_slice(uniform("chessMarks").as_ref(),&chess.marks);
         gl.uniform_4_f32_slice(uniform("papers[0]").as_ref(),frame.pose.papers.as_flattened());
+        gl.uniform_4_f32_slice(uniform("floors[0]").as_ref(),frame.pose.floors.as_flattened());
+        gl.uniform_1_i32(uniform("bedStyle").as_ref(),frame.pose.bed_style as i32);
         gl.uniform_4_f32_slice(uniform("landing[0]").as_ref(),frame.pose.landing.as_flattened());
         gl.uniform_4_f32_slice(uniform("splashes[0]").as_ref(),frame.pose.ripples.as_flattened());
         gl.uniform_4_f32_slice(uniform("guestRows[0]").as_ref(),frame.pose.guest_drape.as_flattened());
+        gl.uniform_4_f32_slice(uniform("smokeTrail[0]").as_ref(),frame.pose.mist.as_flattened());
         gl.uniform_4_f32_slice(uniform("editBounds").as_ref(),&frame.pose.edit_bounds);
         gl.uniform_1_i32(uniform("chessCheck").as_ref(),chess.check);
         gl.uniform_2_f32(uniform("carried").as_ref(),frame.carried[0] as u8 as f32,frame.carried[1] as u8 as f32);
@@ -560,8 +582,11 @@ impl Pipeline {
         gl.uniform_3_f32_slice(uniform("eye").as_ref(),&frame.eye.to_array());
         gl.uniform_2_f32(uniform("activeScreen").as_ref(),screens[0].is_some() as u8 as f32,
             screens[1].is_some() as u8 as f32);
+        gl.uniform_2_f32(uniform("osScreen").as_ref(),frame.system[0] as u8 as f32,frame.system[1] as u8 as f32);
         gl.uniform_1_i32(uniform("tvOn").as_ref(),i32::from(screens[2].is_some()));
         gl.uniform_1_i32(uniform("tvBgra").as_ref(),i32::from(frame.tv_bgra));
+        gl.uniform_4_f32(uniform("phoneState").as_ref(),frame.phone[0],frame.phone[1],frame.phone[2],
+            screens[3].is_some() as u8 as f32);
         gl.enable(glow::DEPTH_TEST);
         gl.depth_mask(true);
         gl.depth_func(glow::LEQUAL);
@@ -577,6 +602,7 @@ impl Pipeline {
         let textures=[("atlas",atlas),("finishes",finishes),("editions",editions),("kitchenAtlas",kitchen),
             ("displayA",screens[0].unwrap_or(atlas)),("displayB",screens[1].unwrap_or(atlas)),
             ("television",screens[2].unwrap_or(atlas)),
+            ("phoneScreen",screens[3].unwrap_or(atlas)),
             ("occluders",depth.as_ref().map_or(atlas,|d|d.depth)),
             ("actorDepth",actor.map_or(atlas,|a|a.0))];
         for (i,(name,texture)) in textures.into_iter().enumerate() {
@@ -586,7 +612,7 @@ impl Pipeline {
             gl.uniform_1_i32(uniform(name).as_ref(),i as i32);
         }
         gl.clear(glow::DEPTH_BUFFER_BIT);
-        mesh.draw_opaque(gl,frame.matrix,Some(frame.visible_wings),program,chess);
+        mesh.draw_opaque(gl,frame.matrix,Some(frame.visible_wings),program,chess,frame.pose.variants);
         if !frame.avatar.is_empty() {
             gl.bind_vertex_array(Some(mesh.fallback.0));
             gl.bind_buffer(glow::ARRAY_BUFFER,Some(mesh.fallback.1));
@@ -597,7 +623,13 @@ impl Pipeline {
         gl.enable(glow::BLEND);
         gl.blend_func(glow::ONE,glow::ONE_MINUS_SRC_ALPHA);
         gl.depth_mask(false);
-        gl.draw_elements(glow::TRIANGLES,mesh.body_start-mesh.opaque,glow::UNSIGNED_INT,mesh.opaque*4);
+        let mut first=0;
+        for &(end,mask) in &mesh.transparent {
+            if mask & frame.pose.variants!=0 {
+                gl.draw_elements(glow::TRIANGLES,end-first,glow::UNSIGNED_INT,(mesh.opaque+first)*4);
+            }
+            first=end;
+        }
         gl.depth_mask(true);
         gl.disable(glow::DEPTH_TEST);
         gl.bind_vertex_array(None);
@@ -610,7 +642,7 @@ impl Pipeline {
         depth
     }
 
-    unsafe fn draw_player(&self, gl: &glow::Context,player:bool,water:bool) {
+    unsafe fn draw_player(&self, gl: &glow::Context,player:bool,water:bool,mist:bool) {
         let (Some(program),Some(mesh)) = (self.program,self.mesh.as_ref()) else { return };
         // Uniforms on this program still hold the pose and camera from draw().
         gl.use_program(Some(program));
@@ -632,9 +664,11 @@ impl Pipeline {
         }
         // Blend the surface once, over the submerged portions of both bodies.
         // Foam, exposed skin and toys already own their depth.
-        if water {
+        if water || mist {
             gl.depth_mask(false);
-            gl.draw_elements(glow::TRIANGLES,mesh.total-mesh.water_start,glow::UNSIGNED_INT,mesh.water_start*4);
+            let start=if water {mesh.water_start} else {mesh.mist_start};
+            let end=if mist {mesh.total} else {mesh.mist_start};
+            gl.draw_elements(glow::TRIANGLES,end-start,glow::UNSIGNED_INT,start*4);
             gl.depth_mask(true);
         }
         gl.disable(glow::DEPTH_TEST);

@@ -144,6 +144,16 @@ pub struct BehaviorSettings {
     pub apartment_autonomy: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecorSettings {
+    pub wallpapers: [u8;4],
+    pub wall_finishes: [u8;4],
+    pub floor_colors: [u8;4],
+    pub floor_finishes: [u8;4],
+    pub bedroom_furniture: [u8;3],
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -192,7 +202,8 @@ pub struct Profile {
     pub ledge: LedgeSettings,
     #[serde(default)]
     pub behavior: BehaviorSettings,
-    pub wallpapers: [u8;4],
+    #[serde(flatten)]
+    pub decor: DecorSettings,
     pub global_ptt: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alt_chat: Option<bool>,
@@ -510,7 +521,7 @@ impl Default for Profile {
             frame: FrameSettings::default(),
             ledge: LedgeSettings::default(),
             behavior: BehaviorSettings::default(),
-            wallpapers: [0;4],
+            decor: DecorSettings::default(),
             global_ptt: false,
             alt_chat: None,
             speech: Settings::default(),

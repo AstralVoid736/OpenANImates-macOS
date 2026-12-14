@@ -1,11 +1,31 @@
-layout(location=0) in vec3 position;
-layout(location=1) in vec3 normal;
+layout(location=0) in vec4 inputPosition;
+layout(location=1) in vec3 inputNormal;
 layout(location=2) in vec4 color;
 layout(location=3) in vec2 baseUV;
 layout(location=4) in vec4 maskAO;
 layout(location=5) in vec4 specUVs;
 layout(location=6) in vec2 normalUVs;
 layout(location=7) in vec2 damageUVs;
+#ifdef GPU_SKIN
+layout(location=8) in vec4 joints0;
+layout(location=9) in vec4 weights0;
+layout(location=10) in vec4 joints1;
+layout(location=11) in vec4 weights1;
+uniform sampler2D skinPalette;
+uniform mat4 skinToView;
+uniform bool skinned;
+
+void skinJoint(int j, float weight, inout vec3 p, inout vec3 n) {
+    if (weight <= 0.) return;
+    vec4 point = vec4(inputPosition.xyz, 1.);
+    p += weight * vec3(dot(texelFetch(skinPalette, ivec2(0, j), 0), point),
+                       dot(texelFetch(skinPalette, ivec2(1, j), 0), point),
+                       dot(texelFetch(skinPalette, ivec2(2, j), 0), point));
+    n += weight * vec3(dot(texelFetch(skinPalette, ivec2(3, j), 0).xyz, inputNormal),
+                       dot(texelFetch(skinPalette, ivec2(4, j), 0).xyz, inputNormal),
+                       dot(texelFetch(skinPalette, ivec2(5, j), 0).xyz, inputNormal));
+}
+#endif
 uniform vec2 outlineStep;
 uniform vec3 clipScale,clipOffset;
 uniform mat4 shadowMatrix;
@@ -53,6 +73,20 @@ float roomShadow(mat4 projection,vec3 tile,vec3 p,float bias){
     return blocked*(1.-smoothstep(.913,.99,edge));
 }
 void main() {
+    vec3 position = inputPosition.xyz;
+    vec3 normal = inputNormal;
+#ifdef GPU_SKIN
+    if (skinned) {
+        vec3 p = vec3(0.), n = vec3(0.);
+        for (int i = 0; i < 4; ++i) skinJoint(int(joints0[i]), weights0[i], p, n);
+        for (int i = 0; i < 4; ++i) skinJoint(int(joints1[i]), weights1[i], p, n);
+        p = (skinToView * vec4(p, 1.)).xyz;
+        p.z -= inputPosition.w;
+        position = (p - clipOffset) / clipScale;
+        n = mat3(skinToView) * n;
+        normal = n * inversesqrt(max(dot(n, n), 1.e-20));
+    }
+#endif
     N=normal;
     factor=color;
     uv=baseUV;
@@ -83,11 +117,12 @@ void main() {
         float reach=p.x+2.73;
         float across=p.z+1.6-roomSlope.y*reach;
         float stripe=abs(across);
-        float frame=min(stripe,abs(across-.893*roomSash));
+        float z=across-roomSash;
+        float frame=min(stripe,min(abs(z),abs(z+.968*sign(roomSash))));
         float height=p.y+roomSlope.x*reach;
         float beam=(1.-smoothstep(gap-.065,gap+.065,stripe))*smoothstep(.018,.075,frame);
         beam*=smoothstep(.76,.86,height)*(1.-smoothstep(2.42,2.52,height));
-        float opening=smoothstep(.016,.058,-across*sign(roomSash)-(.968-.893*abs(roomSash)));
+        float opening=smoothstep(.016,.058,-across*sign(roomSash)-(.968-abs(roomSash)));
         beam*=mix(smoothstep(.016,.054,abs(height-2.164)),1.,opening)*smoothstep(.02,.13,reach);
         float facing=dot(n,normalize(vec3(-1.,roomSlope.x,-roomSlope.y)));
         roomTint=mix(vec3(.148,.164,.203),vec3(.237,.264,.344),adapt)*(.98+.08*n.y);

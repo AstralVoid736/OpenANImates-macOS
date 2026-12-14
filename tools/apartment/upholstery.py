@@ -112,6 +112,7 @@ for i in range(5):
     box((-2.68+i*.24,.712,1.582),(.235,.462,.055),teal,.025)
     grid(18,30,bolster,"suede.407d80",True)
     bulb((-2.68+i*.24,.712,1.548),(.015,.015,.009),stitch,18,10)
+part("BedShared")
 box((-2.2,.44,.53),(1.25,.211,2.11),"fabric.fff0df",.083,segments=6)
 def quilt(u,v):
     a,b = (u-.5)*2,(v-.5)*2

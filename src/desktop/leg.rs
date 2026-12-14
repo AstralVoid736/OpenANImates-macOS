@@ -72,8 +72,9 @@ impl Rig {
         let raw = if room {
             (1.55*(time_sec*0.91+0.52*(time_sec*0.537).sin()).sin()).tanh()
         } else { (time_sec*0.62).sin() };
-        // A walking preload has support but no idle amplitude. Never add a step to it.
-        let mix = self.live_step_mix * smooth(amount / 0.25);
+        // A fading gesture must not crossfade into a sway with a different
+        // phase. Only the preset selects the rhythm. A walking preload has no step.
+        let mix = if amount > 0. { self.live_step_mix } else { 0. };
         let phase = (time_sec*0.84 + 0.39*(time_sec*0.63).sin()) / std::f32::consts::PI;
         let t = phase.fract();
         let beat = phase.floor() as u32;
@@ -100,7 +101,12 @@ impl Rig {
             let base_roll = if room {2.26} else {0.7};
             let roll = (sway*(base_roll+(3.4-base_roll)*mix)).to_radians();
             world_delta(self, local, world, hips, Quat::from_axis_angle(roll_axis, roll));
-            self.world_into(local, world);
+            if self.parents[spine] == Some(hips) {
+                world[hips] = parent * local[hips].matrix();
+                world[spine] = world[hips] * local[spine].matrix();
+            } else {
+                self.update_branch(local, world, hips);
+            }
             let correction = before * super::hands::rotation(world[spine]).inverse();
             world_delta(self, local, world, spine, correction);
         }
@@ -129,10 +135,21 @@ impl Rig {
                     goal += (stride*(out-back)+Vec3::Y*(0.027*lift))*(body.length*mix*unloaded);
                 }
             }
+            let previous = chain.map(|i| local[i].r);
             self.solve_leg_end(local, world, chain, goal, pole);
             let delta = tilt * super::hands::rotation(planted) * super::hands::rotation(world[chain[2]]).inverse();
             world_delta(self, local, world, chain[2], delta);
-            self.world_into(local, world);
+            // The leg solver keeps at least two degrees of flexion. Return
+            // even a straight bind knee to its exact incoming angle at rest.
+            let engage = smooth((amount + support.abs()) / 0.10);
+            if engage < 1. {
+                for (i, start) in chain.into_iter().zip(previous) {
+                    local[i].r = start.slerp(local[i].r, engage).normalize();
+                }
+                self.update_chain(local, world, chain);
+            } else {
+                self.update_branch(local, world, chain[2]);
+            }
         }
     }
 

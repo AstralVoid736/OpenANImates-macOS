@@ -144,6 +144,8 @@ impl Audio {
             Lamp | CeilingSwitch | Light(_) => &["LightRemoteSwitchOn"],
             Tower => &["PowerButton"],
             Remote => &["Grip","RemoteButton"],
+            Phone => &["Grip","PhoneTap"],
+            MediaUnit => &["RemoteSetDown"],
             BedCabinet | Desk | CoffeeTable | Kitchen | DiningTable => &["RemoteSetDown","MugSetDownDesk"],
             _ => &[],
         };

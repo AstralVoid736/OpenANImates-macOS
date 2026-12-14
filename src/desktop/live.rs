@@ -7,13 +7,72 @@ use crate::{
     Companion, Target,
 };
 use eframe::egui;
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Keep one 30 Hz source frame in reserve. The room, face and feet read the
+/// same pose time even if a prefetch or speech update delays a reply.
+#[derive(Default)]
+pub(super) struct Playout {
+    frames: VecDeque<Arc<Pose>>,
+    shown: u64,
+    last_tick: u64,
+    requested_frame: Option<u64>,
+}
+
+impl Playout {
+    fn sample(&mut self, now: u64, latest: Arc<Pose>) -> Arc<Pose> {
+        let end = latest.time_ms;
+        // After a long gap Grab::transition blends from the last displayed
+        // skeleton. Never replay missing steps under a single frozen gesture.
+        if self.frames.back().is_none_or(|p| {
+            p.time_ms > end || p.standing_arms != latest.standing_arms
+                || end.saturating_sub(p.time_ms) > super::rig::grab::LIVE_RESUME_MS
+        }) {
+            self.frames.clear();
+            self.shown = end;
+        }
+        if self.frames.back().is_none_or(|p| p.time_ms < end) {
+            self.frames.push_back(latest);
+        }
+        let dt = now.saturating_sub(self.last_tick).min(60);
+        self.last_tick = now;
+        let target = now.saturating_sub(1000 / 30).min(end);
+        // Repay a stall over several draws, without extrapolating beyond a known pose.
+        let gap = target.saturating_sub(self.shown);
+        let extra = gap.saturating_sub(dt) as f32 * (1. - (-(dt as f32) / 80.).exp());
+        self.shown += gap.min(dt + extra.ceil() as u64);
+        while self.frames.len() > 32 || self.frames.get(1).is_some_and(|p| p.time_ms <= self.shown) {
+            self.frames.pop_front();
+        }
+        let a = &self.frames[0];
+        self.shown = self.shown.max(a.time_ms);
+        let Some(b) = self.frames.get(1).filter(|_| self.shown > a.time_ms) else { return a.clone() };
+        let t = (self.shown - a.time_ms) as f32 / (b.time_ms - a.time_ms) as f32;
+        let mut pose = (**a).clone();
+        pose.time_ms = self.shown;
+        for (name, q) in &mut pose.rotations {
+            if let Some(&next) = b.rotations.get(name) {
+                *q = Quat::from_array(*q).slerp(Quat::from_array(next), t).normalize().to_array();
+            }
+        }
+        for weight in pose.face.values_mut() { *weight *= 1. - t; }
+        for (name, &weight) in &b.face {
+            *pose.face.entry(name.clone()).or_default() += weight * t;
+        }
+        pose.support += (b.support - a.support) * t;
+        if let (Some(x), Some(y)) = (a.room_idle, b.room_idle) {
+            pose.room_idle = Some(x + (y - x) * t);
+        }
+        Arc::new(pose)
+    }
+}
 
 fn discover_default_openani() -> Option<crate::openani::Settings> {
     static DISCOVERED: std::sync::OnceLock<Option<crate::openani::Settings>> =
@@ -88,6 +147,7 @@ impl App {
             Some(Arc::new(move || wake_ctx.request_repaint())),
         )?);
         self.live_clock_ms = 0;
+        self.live_frames = Playout::default();
         self.live_last_tick = None;
         Ok(())
     }
@@ -96,6 +156,7 @@ impl App {
             process.stop();
         }
         self.live_last_tick = None;
+        self.live_frames = Playout::default();
         self.live_pending_gesture = None;
         if let Some(Resource::Animated(rig)) = &mut self.mesh {
             rig.live_pose = None;
@@ -136,7 +197,10 @@ impl App {
             }
             return;
         };
-        ctx.request_repaint_after(Duration::from_millis(16));
+        self.frame.schedule(ctx);
+        let command = self.speech.cleared_speech || self.speech.started_speech.is_some()
+            || self.live_pending_gesture.is_some();
+        if !self.frame.due() && !command { return; }
         let mut next = None;
         let mut dt = 0.;
         match process.status() {
@@ -176,14 +240,28 @@ impl App {
                     }
                 }
                 let Some(Resource::Animated(rig)) = &self.mesh else { return };
-                process.sample(
-                    ms,
-                    sample_context(rig, &self.state, self.contact.map(|v| v.0), &self.saved.openani),
-                );
+                let buffered = self.saved.openani.idle_preset.uses_weight_shift();
+                // Playout interpolates this 30 Hz source locally. A quarter-frame
+                // allowance keeps a slightly early 60 Hz wake in its intended slot.
+                let slot = (self.live_clock_ms.saturating_mul(30).saturating_add(250_000)) / 1_000_000;
+                if command || !buffered || self.live_frames.requested_frame != Some(slot) {
+                    self.live_frames.requested_frame = buffered.then_some(slot);
+                    process.sample(
+                        ms,
+                        sample_context(rig, &self.state, self.contact.map(|v| v.0), &self.saved.openani),
+                    );
+                }
                 // Accept freshly received frames even if a diffusion chunk took >500 ms.
                 next = latest
                     .filter(|(at, _)| at.elapsed() <= Duration::from_secs(4))
-                    .map(|(_, p)| p);
+                    .map(|(_, p)| {
+                        if buffered {
+                            self.live_frames.sample(ms, p)
+                        } else {
+                            self.live_frames.frames.clear();
+                            p
+                        }
+                    });
                 // Keep the displayed base through a brief inference pause. Contacts keep solving on that pose.
                 if next.is_none() {
                     return;
@@ -196,6 +274,7 @@ impl App {
                     self.notice = e;
                 }
                 self.live = None;
+                self.live_frames = Playout::default();
                 self.live_last_tick = None;
                 if !manual_stop && self.saved.openani_auto_start && !self.live_user_stopped {
                     // Unexpected exit or timeout: automatically reconnect after a short cooldown.
@@ -206,30 +285,8 @@ impl App {
         }
         if let Some(Resource::Animated(rig)) = &mut self.mesh {
             rig.live_pose = next;
-            let preset = self.saved.openani.idle_preset;
-            let gain = if rig.live_pose.is_none() { 0. }
-                else if preset.uses_weight_shift() { 1. }
-                else if rig.room_pose.is_none() && rig.selfie.is_none() { 0. }
-                else if preset==crate::openani::IdlePreset::Calm { 0.32 } else { 0.78 };
-            let idle = rig.live_pose.as_ref().map_or(0., |p| {
-                if !preset.uses_weight_shift() { 1. }
-                else if p.hem_contact { 0. }
-                else { p.room_idle.unwrap_or(1.) }
-            });
-            let want_ws = gain * idle * self.saved.openani.idle_amplitude.clamp(0.0, 1.5);
-            // Settle onto both feet before the hands meet. Resume more slowly after the gesture.
-            let rate = if want_ws < rig.live_weight_shift { 10. } else { 4. };
-            let follow = 1. - (-rate * dt).exp();
-            let step = if preset.uses_weight_shift() && rig.live_pose.is_some() {1.} else {0.};
-            rig.live_step_mix += (step-rig.live_step_mix)*follow;
-            if (step-rig.live_step_mix).abs()<0.001 {rig.live_step_mix=step;}
-            let support = rig.live_pose.as_ref().map_or(0., |p| p.support) * idle
-                * self.saved.openani.idle_amplitude.clamp(0., 1.);
-            rig.live_support += (support - rig.live_support) * follow;
-            rig.live_weight_shift += (want_ws - rig.live_weight_shift) * follow;
-            if (want_ws - rig.live_weight_shift).abs() < 1e-3 {
-                rig.live_weight_shift = want_ws;
-            }
+            let held = self.contact.is_some() || self.releasing.is_some() || self.frame.grab_active();
+            update_stance(rig, &self.state, &self.saved.openani, held, dt);
         }
     }
     pub(super) fn live_settings(&mut self, ui: &mut egui::Ui) {
@@ -399,6 +456,43 @@ impl App {
         }
     }
 }
+fn update_stance(
+    rig: &mut Rig,
+    state: &Companion,
+    cfg: &crate::openani::Settings,
+    held: bool,
+    dt: f32,
+) {
+    let preset = cfg.idle_preset;
+    let weight_shift = preset.uses_weight_shift();
+    let gain = if rig.live_pose.is_none() { 0. }
+        else if weight_shift { 1. }
+        else if rig.room_pose.is_none() && rig.selfie.is_none() { 0. }
+        else if preset == crate::openani::IdlePreset::Calm { 0.32 } else { 0.78 };
+    // Let the stance decay under an upper-body action so the first frame
+    // after a grab or intro cannot resume on a fully loaded leg.
+    let idle = rig.live_pose.as_ref().map_or(0., |p| {
+        if !weight_shift { 1. }
+        else if held || p.hem_contact || state.activity() != crate::Activity::Idle
+            || state.contact.is_some() || state.avatar_swap_time.is_some()
+            || state.turn_fraction() > 0. || state.ledge_seat_blend > 0.
+            || rig.warmup.is_some() || rig.act.is_some() || rig.knock_time.is_some()
+            || super::rig::task_anim::frame().is_some() { 0. }
+        else { p.room_idle.unwrap_or(1.) }
+    });
+    let want_ws = gain * idle * cfg.idle_amplitude.clamp(0., 1.5);
+    // Settle onto both feet before the hands meet. Resume more slowly after the gesture.
+    let rate = if want_ws < rig.live_weight_shift { 10. } else { 4. };
+    let follow = 1. - (-rate * dt).exp();
+    let step = if weight_shift && rig.live_pose.is_some() { 1. } else { 0. };
+    rig.live_step_mix += (step - rig.live_step_mix) * follow;
+    if (step - rig.live_step_mix).abs() < 0.001 { rig.live_step_mix = step; }
+    let support = rig.live_pose.as_ref().map_or(0., |p| p.support) * idle * cfg.idle_amplitude.clamp(0., 1.);
+    rig.live_support += (support - rig.live_support) * follow;
+    rig.live_weight_shift += (want_ws - rig.live_weight_shift) * follow;
+    if (want_ws - rig.live_weight_shift).abs() < 0.001 { rig.live_weight_shift = want_ws; }
+}
+
 fn sample_context(
     rig: &Rig,
     state: &Companion,
@@ -522,7 +616,8 @@ pub fn probe_openani(args: &[String]) -> Result<Value, String> {
     let mut session = if baseline {
         None
     } else {
-        Some(Session::start(p.openani.for_avatar(model), bones.clone())?)
+        let cfg = resolve_openani_settings(&p.openani).ok_or("Не найден генератор OpenANI-1")?;
+        Some(Session::start(cfg.for_avatar(model), bones.clone())?)
     };
     let result = (|| {
         if let Some(s) = &session {
@@ -530,13 +625,15 @@ pub fn probe_openani(args: &[String]) -> Result<Value, String> {
         }
         let mut frames = vec![];
         for &time in &times {
-            state.advance(time - state.now());
+            let elapsed = time - state.now();
+            state.advance(elapsed);
             if let Some(s) = &mut session {
                 s.sample(
                     time,
-                    sample_context(&rig, &state, reach.map(|v| v.0), &crate::openani::Settings::default()),
+                    sample_context(&rig, &state, reach.map(|v| v.0), &p.openani),
                 );
                 rig.live_pose = wait(s, Some(time), Duration::from_secs(3))?;
+                update_stance(&mut rig, &state, &p.openani, reach.is_some(), elapsed as f32 * 0.001);
             }
             frames.push(snapshot(&rig, &state, time)?);
         }

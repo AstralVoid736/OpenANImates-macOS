@@ -6,7 +6,20 @@ flat in int assembly;
 flat in float opacity;
 uniform sampler2D atlas, finishes, editions, kitchenAtlas, displayA, displayB;
 uniform sampler2D television;
+uniform sampler2D phoneScreen;
+uniform mat4 phoneModel;
+uniform vec4 phoneState; // carried, hand side, rotation progress, terminal frame
 uniform bool tvBgra;
+vec3 appColor(sampler2D surface, vec2 st) {
+    vec2 size=vec2(textureSize(surface,0));
+    vec2 frame=vec2(1280.,676.);
+    vec2 fit=size*min(frame.x/size.x,frame.y/size.y);
+    vec2 mapped=(st*vec2(1280.,720.)-.5*(frame-fit))/fit;
+    if(any(lessThan(mapped,vec2(0.))) || any(greaterThanEqual(mapped,vec2(1.))))
+        return vec3(.035,.048,.067);
+    vec2 edge=.5/size;
+    return texture(surface,clamp(mapped,edge,1.-edge)).bgr;
+}
 vec3 tvColor(vec2 at) {
     vec3 pixel=texture(television,at).rgb;
     return tvBgra?pixel.bgr:pixel;
@@ -23,13 +36,15 @@ uniform vec2 windowSlope;
 uniform int shadowPass;
 uniform vec4 cardViewport;
 uniform float cardRadius;
-uniform vec2 activeScreen;
+uniform vec2 activeScreen,osScreen;
 uniform vec3 eye;
 uniform mat4 body,cup,ashtray,lighter,packBox,remoteModel;
 uniform mat4 deskLamp;
 uniform vec4 lounge,liquid,smoking,props,serving;
-uniform vec4 computer,roomStrip,landing[5],buttons;
-uniform vec4 papers[4],editBounds;
+uniform float roomSash;
+uniform vec4 computer,roomStrip,landing[9],buttons;
+uniform vec4 papers[4],floors[4],editBounds;
+uniform int bedStyle;
 uniform vec2 carried;
 uniform int chessTargets[8],chessCheck;
 uniform vec4 chessMarks;
@@ -104,6 +119,14 @@ float actorShadow(vec3 at,vec3 normal){
     }
     return shadow*(1./9.)*smoothstep(.015,.315,facing);
 }
+// Distance to the fixed inner stile and both edges of the sliding pane.
+float sashFrame(float across){
+    float z=across-roomSash;
+    return min(abs(across),min(abs(z),abs(z+.968*sign(roomSash))));
+}
+float sashOpening(float across){
+    return smoothstep(.016,.058,-across*sign(roomSash)-(.968-abs(roomSash)));
+}
 // Reflect the rectangular light source in the glazing, clear coat and steel.
 float windowImage(vec3 origin,vec3 ray,float gap,float blur){
     if(ray.x>-.015 || gap<.001) return 0.;
@@ -111,15 +134,78 @@ float windowImage(vec3 origin,vec3 ray,float gap,float blur){
     vec2 offset=abs(hit.zy-vec2(-1.6,1.64));
     vec2 edge=offset-vec2(gap,.84);
     float pane=1.-smoothstep(-blur,blur,max(edge.x,edge.y));
-    float frame=min(offset.x,abs(hit.z+1.6-.893*lounge.z));
+    float frame=sashFrame(hit.z+1.6);
     pane*=.38+.62*smoothstep(.017,.048+blur*.45,frame);
-    pane*=.54+.46*smoothstep(.01,.033+blur*.45,abs(hit.y-2.164));
+    pane*=mix(.54+.46*smoothstep(.01,.033+blur*.45,abs(hit.y-2.164)),1.,sashOpening(hit.z+1.6));
     return pane*smoothstep(.0,.13,origin.x+2.85);
 }
 float line(float t,float width){
     float aa=max(fwidth(t),.0001);
     float detail=1.-smoothstep(width-aa,width+aa,abs(fract(t+.5)-.5));
     return mix(detail,min(1.,2.*width),smoothstep(.21,.76,aa));
+}
+// A woven seascape, sized in metres so the disc stays round on the long rug.
+vec3 loungeRug(vec2 p,vec3 ground){
+    float aa=max(.001,max(fwidth(p.x),fwidth(p.y)));
+    float sun=length(p-vec2(.55,.335));
+    float farBank=length(p-vec2(-1.32,-1.92))-2.28;
+    float nearBank=length(p-vec2(1.05,-2.14))-2.16;
+    vec3 dye=mix(ground,vec3(.864,.554,.408),1.-smoothstep(.323-aa,.323+aa,sun));
+    vec3 flax=vec3(.938,.836,.651);
+    dye=mix(dye,flax,1.-smoothstep(.008,.009+aa,abs(sun-.37)));
+    dye=mix(dye,vec3(.266,.463,.497),1.-smoothstep(-aa,aa,farBank));
+    dye=mix(dye,flax,.74*line(farBank*14.,.068)*(1.-smoothstep(.11,.29,abs(farBank+.16))));
+    dye=mix(dye,vec3(.188,.365,.404),1.-smoothstep(-aa,aa,nearBank));
+    dye=mix(dye,flax,.77*line(nearBank*10.,.082)*(1.-smoothstep(.085,.136,abs(nearBank+.106))));
+    float hem=min(1.764-abs(p.x),1.161-abs(p.y));
+    return mix(ground,dye,smoothstep(.096,.096+aa,hem));
+}
+vec3 floorFinish(vec4 sampleColor,vec2 p){
+    vec3 base=sampleColor.rgb;
+    if(sampleColor.w<1.5){
+        // Half-bond planks. Keep derivatives continuous at each end joint.
+        vec2 st=p/vec2(1.34,.173);
+        float board=floor(st.y);
+        st.x+=mod(board,2.)*.5;
+        vec2 id=floor(st);
+        float boardTone=fract(dot(id,vec2(.618,.377)));
+        float grain=valueOf(tile(vec2(0),p*vec2(.81,2.1)+boardTone*.3));
+        float seam=max(line(st.x,.0013),line(st.y,.008));
+        return base*(.96+.082*boardTone)*clamp(.65+.54*grain,.8,1.19)*(1.-.21*seam);
+    }
+    float grain=valueOf(finishTile(vec2(1,0),p*.86));
+    if(sampleColor.w<2.5){
+        vec2 st=p/.56;
+        float seam=max(line(st.x,.003),line(st.y,.003));
+        float glaze=.981+.038*fract(dot(floor(st),vec2(.273,.618)));
+        return mix(base*glaze*(.81+.22*grain),mix(base,vec3(.69,.69,.66),.51),seam);
+    }
+    float mineral=valueOf(kitchenTile(vec2(0),p*1.16));
+    return base*clamp(.49+.38*grain+.19*mineral,.79,1.14);
+}
+// A two-panel landscape at rest. The dock uses the bottom 44 logical rows.
+vec3 osWallpaper(vec2 st,float panel){
+    float x=st.x+panel;
+    float y=st.y;
+    vec2 p=vec2((st.x-.754)*1.7778,st.y-.348);
+    float sun=length(p);
+    vec3 sky=mix(vec3(.151,.236,.412),vec3(.562,.786,.813),smoothstep(.0,.63,y));
+    sky=mix(sky,vec3(.986,.772,.649),.84*smoothstep(.01,.65,y)*smoothstep(.04,.77,st.x));
+    float aa=max(.0006,fwidth(y));
+    vec3 color=mix(sky,vec3(1.,.924,.799),1.-smoothstep(.125-aa,.125+aa,sun));
+    color+=vec3(.081,.046,.023)*(1.-smoothstep(.13,.41,sun));
+    float ridge=.596+.047*sin(x*14.)+.062*cos(10.*x)+.015*cos(31.*x)+.011*sin(49.*x);
+    color=mix(color,vec3(.357,.47,.618),smoothstep(ridge-aa,ridge+aa,y));
+    ridge=.641+.079*cos(10.*x-1.6)+.012*sin(x*38.)+.008*cos(x*54.);
+    color=mix(color,vec3(.214,.334,.488),smoothstep(ridge-aa,ridge+aa,y));
+    float water=smoothstep(.694-aa,.694+aa,y);
+    vec3 lake=mix(vec3(.385,.576,.658),vec3(.169,.362,.456),smoothstep(.69,.90,y));
+    float reflection=1.-smoothstep(.01,.108+.028*sin(285.*y),abs(st.x-.754+.021*sin(152.*y)));
+    lake+=reflection*vec3(.463,.276,.164)*(.6+.4*sin(538.*y));
+    color=mix(color,lake,water);
+    ridge=.887+.089*sin(6.6*x-2.69)+.034*sin(16.*x)+.008*cos(82.*x);
+    color=mix(color,vec3(.075,.163,.237),smoothstep(ridge-aa,ridge+aa,y));
+    return mix(color,vec3(.063,.108,.191),.73*(1.-smoothstep(.04,.64,st.x)));
 }
 float ellipse(vec2 p,vec2 r){
     vec2 d=p/r;
@@ -265,6 +351,11 @@ void main(){
             || any(lessThan(world.xz,editBounds.xy)) || any(greaterThan(world.xz,editBounds.zw))) discard;
         if(world.y>.065 && (world.x<editBounds.x+.126 || world.z>editBounds.w-.126)) discard;
     }
+    if(kind==62){
+        float edge=min(min(uv.x,1.-uv.x),min(uv.y,1.-uv.y));
+        result=vec4(tint+vec3(.04)*(1.-smoothstep(.0,.004,edge)),1.);
+        return;
+    }
     if(assembly==30 && serving.x<.999){
         float grain=fract(52.982*fract(dot(floor(gl_FragCoord.xy),vec2(.06711,.00584))));
         if(grain>smoothstep(.26,.86,serving.x)) discard;
@@ -309,18 +400,52 @@ void main(){
         result=vec4(color*(.79+.21*max(dot(n,view),0.)),1.);
         return;
     }
+    if(kind==63){
+        // The wrist turns in opposite directions for the two hands.
+        vec2 st=phoneState.y<0.?1.-uv:uv;
+        if(phoneState.w>.5){
+            result=vec4(st.y>=676./720.?vec3(.067,.093,.132):appColor(phoneScreen,st),1.);
+            return;
+        }
+        vec2 upright=vec2(1.-uv.y,uv.x);
+        float gloss=1.-smoothstep(.02,.36,abs(upright.x-.7*upright.y+.21*view.x-.21));
+        vec3 lockScreen=osWallpaper(vec2(.51+.316*upright.x,upright.y),0.);
+        lockScreen*=phoneState.x>.5?.88:.51;
+        lockScreen+=vec3(.064,.087,.11)*(gloss+.49*grazing);
+        vec3 desk=st.y>=676./720.?vec3(.067,.093,.132):osWallpaper(st,0.);
+        result=vec4(mix(lockScreen,desk,smoothstep(.55,1.,phoneState.z)),1.);
+        return;
+    }
     if(kind==54){
         if(tvOn) {
             result=vec4(tvColor(clamp(uv,vec2(.0008),vec2(.9992))),1.);
         }else{
-            float reflection=1.-smoothstep(.0,.32,abs(uv.x+.31*uv.y+.14*view.z-.87));
-            result=vec4(vec3(.043,.061,.092)+vec3(.035,.044,.061)*(reflection+grazing),1.);
+            vec3 glass=vec3(.026,.037,.059)+vec3(.025,.032,.048)*(1.-uv.y+grazing);
+            if(reflected.z>.03){
+                vec2 hit=world.xy+reflected.xy*((9.74-world.z)/reflected.z)-vec2(1.23,1.44);
+                float pane=1.-smoothstep(-.072,.072,max(abs(hit.x)-2.18,abs(hit.y)-1.19));
+                pane*=.44+.56*smoothstep(.016,.09,abs(abs(hit.x)-.75));
+                glass+=vec3(.13,.17,.21)*pane*day*(1.-hallCurtain);
+            }
+            glass+=vec3(.112,.09,.061)*zones.x*fixtureGlint(n,view,loungeKey-world);
+            result=vec4(glass,1.);
         }
         return;
     }
     if(kind==7 || kind==8){
-        if((kind==7?activeScreen.x:activeScreen.y)>.5){
-            vec3 picture=kind==7?texture(displayA,uv).rgb:texture(displayB,uv).rgb;
+        bool desktop=(kind==7?osScreen.x:osScreen.y)>.5;
+        bool pictureOn=(kind==7?activeScreen.x:activeScreen.y)>.5;
+        if(desktop && uv.y>=676./720.){
+            result=vec4(.067,.093,.132,1.);
+            return;
+        }
+        if(desktop && !pictureOn){
+            result=vec4(osWallpaper(uv,kind==7?0.:1.),1.);
+            return;
+        }
+        if(pictureOn){
+            vec3 picture=desktop?(kind==7?appColor(displayA,uv):appColor(displayB,uv)):
+                (kind==7?texture(displayA,uv).rgb:texture(displayB,uv).rgb);
             result=vec4(picture,1.);
             return;
         }
@@ -383,17 +508,22 @@ void main(){
         color=vec3(.39,.247,.179);
     }else if(kind==31){
         float v=uv.y;
-        float wisps=.67+.33*sin(24.*v-roomTime*3.4);
-        alpha=.156*(.63+props.x)*wisps*(1.-smoothstep(.14,1.,v))*
-              (1.-smoothstep(.07,.49,abs(uv.x-.5)));
-        result=vec4(color*alpha,alpha);
+        float wisps=.74+.26*sin(20.*v-roomTime*3.4);
+        float curl=.102*v*sin(18.*v-roomTime*2.4);
+        float falloff=1.-smoothstep(.03,.46,abs(uv.x-.5+curl));
+        alpha=.26*visibility.x*(.72+.65*props.x)*wisps*(1.-smoothstep(.13,1.,v))*falloff;
+        alpha*=smoothstep(.045,.15,length(eye-world));
+        result=vec4(color*alpha*(.54+.34*day+.21*ceiling),alpha);
         return;
     }else if(kind==32){
-        vec2 cell=uv*vec2(114.,29.);
+        bool audio=hall && assembly==0;
+        vec2 cell=audio?(abs(n.z)>.8?localPoint.xy:localPoint.zy)*235.:uv*vec2(114.,29.);
+        float footprintPx=max(fwidth(cell.x),fwidth(cell.y));
         cell.x+=.5*mod(floor(cell.y),2.);
         float d=length(fract(cell)-.5);
-        float aa=min(.19,.5*fwidth(d));
+        float aa=min(.19,.5*(audio?footprintPx:fwidth(d)));
         float hole=1.-smoothstep(.28-aa,.32+aa,d);
+        if(audio) hole=mix(hole,.283,smoothstep(.4,.96,footprintPx));
         color*=1.143-.573*hole;
     }else if(kind==33){
         alpha=.72*smoking.w;
@@ -413,10 +543,14 @@ void main(){
         return;
     }
     bool galley=assembly==86 || assembly==87;
-    bool wood=kind==1 || kind==46;
+    bool bathFixture=assembly==0 && world.x>4. && world.z>4.59;
+    vec4 floorMat=assembly>=88 && assembly<=91?floors[clamp(assembly-88,0,3)]:vec4(0.);
+    bool wood=floorMat.w>0.?floorMat.w==1.:kind==1 || kind==46;
     bool blanket=kind==56 || kind==61;
     bool fabric=kind==3 || kind==4 || kind==6 || kind==12 || kind==24 || kind==29 || kind==48 || blanket;
-    if(kind==1){
+    if(floorMat.w>0.){
+        color=floorFinish(floorMat,world.xz);
+    }else if(kind==1){
         vec3 grain=tile(vec2(0),uv);
         float streak=clamp(valueOf(grain)/.65,.72,1.26);
         color*=mix(vec3(streak),grain/vec3(.85,.61,.364),.31);
@@ -424,13 +558,30 @@ void main(){
     }else if(kind==46){
         vec3 grain=finishTile(vec2(0,1),uv);
         color=mix(color,grain*vec3(1.05,1.19,1.29),.66);
-    }else if(galley && kind==5){
+    }else if((galley || bathFixture) && kind==5){
         // Continuous flecks across the sink cutout and the rolled front edge.
-        color*=kitchenTile(vec2(0),vec2(localPoint.z,localPoint.x+localPoint.y)*1.46);
+        vec2 top=galley?localPoint.zx:localPoint.xz;
+        color*=kitchenTile(vec2(0),(top+vec2(0.,localPoint.y))*1.46);
     }else if(galley && kind==3){
         color*=kitchenTile(vec2(0,1),uv*vec2(1.,assembly==87?4.6:1.55));
+    }else if(assembly==82 && kind==3){
+        float band=abs(uv.y-.939);
+        float trim=1.-smoothstep(.0012,.0023,abs(band-.013));
+        float thread=line(uv.x*62.,.29);
+        color*=1.-.112*(1.-smoothstep(.011,.013,band));
+        color=mix(color,vec3(.977,.838,.636),trim*(.48+.34*thread));
     }else if(galley && kind==49){
         color*=.932+.077*valueOf(kitchenTile(vec2(1,0),uv));
+    }else if(bathFixture && kind==49){
+        vec2 glaze=vec2(localPoint.x+localPoint.z,localPoint.y+.35*localPoint.z);
+        color*=.913+.105*valueOf(kitchenTile(vec2(1,0),glaze*2.7));
+    }else if(assembly==92 && bedStyle!=0 && (kind==4 || (kind==3 && tint.r-tint.b>.25))){
+        vec3 base=bedStyle==1?vec3(.32,.425,.543):vec3(.67,.793,.755);
+        if(kind==4){
+            float seam=max(line(uv.x*5.,.012),line(uv.y*6.,.013));
+            color=base*(1.-.11*seam);
+            color+=vec3(.08)*line((uv.x+uv.y)*176.,.09)*seam;
+        }else color=mix(base,vec3(.91,.952,.92),.44);
     }else if(kind==4){
         color=tile(vec2(0,1),uv*vec2(2.4,2.86));
         vec2 seam=abs(fract(uv*vec2(5.,6.)+.5)-.5);
@@ -445,6 +596,8 @@ void main(){
         color=mix(color,vec3(1.,.868,.639),.57*hem*line(uv.x*38.,.07));
     }else if(kind==11){
         color=tile(vec2(1),uv);
+    }else if(kind==12 && hall){
+        color=loungeRug(localPoint.zx-vec2(7.45,2.196),tint);
     }else if(kind==12){
         vec2 p=(world.xz-vec2(-.2,.42))/vec2(3.2,2.43)+.5;
         color=texture(finishes,.504+.492*clamp(p,0.,1.)).rgb;
@@ -457,7 +610,7 @@ void main(){
     }else if(blanket){
         float hood=kind==61 && float(assembly-70)==home.w?smoothstep(2.,3.,home.z):0.;
         vec2 hem=min(uv,1.-uv);
-        // A visible binding on both corners makes the overlapping layers legible.
+        // Highlight the binding on each free edge of the shawl.
         float band=min(hem.x,hem.y*(kind==61?.31:1.54));
         float aa=clamp(fwidth(band),.0006,.009);
         float stitch=1.-smoothstep(.0009,.002+aa,abs(band-.013));
@@ -486,39 +639,60 @@ void main(){
             color+=vec3(.41)*gleam+vec3(.14)*smoothstep(.49,.67,grazing);
         }
     }else if(kind==60){
-        // Brushed silver backing and a soft, frosted diagonal highlight.
-        float stripe=world.x-4.882+.43*(world.y-1.62)+.092*view.x;
-        color=mix(vec3(.498,.654,.743),vec3(.85,.935,.962),smoothstep(1.25,2.,world.y));
-        color+=vec3(.135)*(1.-smoothstep(.026,.11,abs(stripe+.13)));
+        // Frosted silver picks up the opposite dado, lamp and curved bevel.
+        float wallY=world.y+reflected.y*(world.z-4.66)/max(.16,-reflected.z);
+        float edge=length(vec2(world.x-4.881,world.y-clamp(world.y,1.553,1.69)));
+        float stripe=world.x-4.881+.43*(world.y-1.62)+.092*view.x;
+        color=mix(vec3(.46,.694,.727),vec3(.796,.865,.937),smoothstep(1.12,1.57,wallY));
+        color+=vec3(.081,.069,.056)*(1.-smoothstep(.025,.132,abs(wallY-1.35)));
+        color+=vec3(.122)*(1.-smoothstep(.026,.11,abs(stripe+.13)));
         color+=vec3(.076)*(1.-smoothstep(.011,.026,abs(stripe+.26)));
+        color+=vec3(.145)*smoothstep(.318,.327,edge);
     }else if(kind==57){
-        if(galley){
-            vec2 p=localPoint.zy-vec2(4.66,.928);
-            vec2 st=p/vec2(.0985,.219);
-            vec2 edge=min(fract(st),1.-fract(st))*vec2(.0985,.219);
+        if(assembly==91){
+            vec2 p=world.xz-vec2(4.06,4.66);
+            vec2 st=p/vec2(.412,.378);
+            float grout=max(line(st.x,.004),line(st.y,.004));
+            color*=mix(vec3(1.),kitchenTile(vec2(0),p*1.35),.66);
+            color=mix(color,vec3(.709,.763,.747),grout);
+        }else{
+            bool endWall=abs(n.z)>.5;
+            vec2 p=galley?localPoint.zy-vec2(4.66,.928):
+                vec2(endWall?world.x-4.06:world.z-4.66,world.y-.086);
+            vec2 pitch=galley?vec2(.0985,.219):vec2(endWall?.1235:.1135,.20533);
+            vec2 st=p/pitch;
+            vec2 edge=min(fract(st),1.-fract(st))*pitch;
             float d=min(edge.x,edge.y);
             float aa=max(.0004,.48*max(fwidth(p.x),fwidth(p.y)));
             vec3 glaze=kitchenTile(vec2(1,0),p*2.15);
             float batch=fract(dot(floor(st),vec2(.618,.377)));
             glaze*=.92+.135*batch+.083*(1.-smoothstep(.001,.006,d));
+            if(!galley){
+                float fade=1.-smoothstep(.003,.012,aa);
+                float bevel=(1.-smoothstep(.002,.007,d))*fade;
+                glaze*=1.+bevel*(edge.y<edge.x?.12*sign(fract(st.y)-.5):-.09);
+            }
             color=mix(vec3(.927,.902,.824),glaze*color,smoothstep(.0012-aa,.0012+aa,d));
-        }else{
-            vec2 st=abs(n.y)>.6?world.xz/.29:vec2(abs(n.z)>.5?world.x:world.z,world.y)/vec2(.204,.112);
-            st.x+=mod(floor(st.y),2.)*(abs(n.y)>.6?0.:.5);
-            vec2 edge=min(fract(st),1.-fract(st));
-            vec2 joint=smoothstep(vec2(.003),vec2(.009)+fwidth(st)*.55,edge);
-            color=mix(vec3(.942,.92,.865),color,min(joint.x,joint.y));
         }
     }else if(kind==14 || kind==47 || (kind>=51 && kind<=53)){
         vec2 p=kind==47?world.xz:vec2(abs(n.z)>.5?world.x:world.z,world.y);
         vec4 paper=papers[clamp(kind-50,0,3)];
+        float finish=kind==47?0.:(paper.w>0.?paper.w-1.:-paper.w);
         if(kind!=47 && paper.w>.5) color=paper.rgb;
         float plaster=valueOf(finishTile(vec2(1,0),p*.86));
-        color*=clamp(.45+.616*plaster,.9,1.067);
+        if(finish==1.){
+            color*=.949+.058*plaster;
+        }else if(finish==2.){
+            color*=.68+.32*linen(p*3.35);
+        }else if(finish==3.){
+            float join=max(line(p.x/.66,.004),line((p.y-.14)/1.34,.002));
+            float bevel=line((p.x+.004)/.66,.004);
+            color*=(.9+.114*plaster)*(1.-.24*join+.074*bevel);
+        }else color*=clamp(.45+.616*plaster,.9,1.067);
         if(kind==14){
             color*=.945+.066*smoothstep(.15,2.36,world.y);
             // A low-contrast wave print on the sea-glass wall behind the desk.
-            if(paper.w<.5 && world.z< -2.91 && n.z>.9){
+            if(paper.w==0. && world.z< -2.91 && n.z>.9){
                 vec2 scale=p*vec2(4.,8.);
                 vec2 a=fract(scale)-.5;
                 vec2 b=fract(scale+.5)-.5;
@@ -567,10 +741,15 @@ void main(){
         if(kind==61) yarn=uv*vec2(1.49,.46);
         if(kind==12) yarn=world.xz;
         color*=mix(1.,linen(yarn*(kind==12?2.36:4.44)),kind==48?.43:.29);
+        if(bathFixture && kind==3){
+            float pile=line(yarn.x*310.,.22)*line(yarn.y*272.,.29);
+            color*=.966+.127*pile;
+        }
     }
 
     // The diorama stays outdoors. Interior switches never change its exposure.
     if(kind==9 || kind==20){
+        if(kind==9 && hall && assembly==0 && !tvOn) color*=.15;
         result=vec4(kind==20?mix(vec3(.858,.94,1.),color,day):color,1.);
         return;
     }
@@ -599,7 +778,8 @@ void main(){
     fill*=.91+.135*n.y;
     fill+=vec3(.09,.048,.022)*max(-n.y,0.)*min(1.,windowLight+ceiling);
     float coating=0.;
-    if(kind==2) coating=.84;
+    if(floorMat.w>0.) coating=floorMat.w==2.?.47:(wood?.14:.064);
+    else if(kind==2) coating=.84;
     else if(kind==5 || kind==49 || kind==57 || (galley && kind==42)) coating=.67;
     else if(kind==27 || kind==36 || kind==50 || kind==58 || kind==60) coating=.96;
     else if(kind==59) coating=.38;
@@ -648,11 +828,11 @@ void main(){
         // Project the unoccluded part of the window and both mullions onto receivers.
         float across=world.z+1.6-windowSlope.y*reach;
         float stripe=abs(across);
-        float frame=min(stripe,abs(across-.893*lounge.z));
+        float frame=sashFrame(across);
         float height=world.y+windowSlope.x*reach;
         float beam=(1.-smoothstep(gap-.065,gap+.065,stripe))*smoothstep(.018,.075,frame);
         beam*=smoothstep(.76,.86,height)*(1.-smoothstep(2.42,2.52,height));
-        float opening=smoothstep(.016,.058,-across*sign(lounge.z)-(.968-.893*abs(lounge.z)));
+        float opening=sashOpening(across);
         beam*=mix(smoothstep(.016,.054,abs(height-2.164)),1.,opening)*smoothstep(.02,.13,reach);
         if(beam>.001 && shadowMask.x>.5 && kind!=22)
             windowBlock=shadowTile(sunView,vec3(1280.,0.,768.),world+n*.0023,.00029);
@@ -791,11 +971,17 @@ void main(){
         float weight=1.-smoothstep(.002,.022,abs(world.y+.059-cup[3].y));
         fill*=1.-.185*weight*(1.-smoothstep(.032,.077,length(world.xz-cup[3].xz)));
     }
-    if((wood || counter) && n.y>.93 && abs(world.y+.0125-remoteModel[3].y)<.036){
+    if((wood || counter || assembly==93) && n.y>.93 && abs(world.y+.0125-remoteModel[3].y)<.036){
         vec3 local=world-remoteModel[3].xyz;
         vec2 pad=vec2(dot(local,remoteModel[0].xyz),dot(local,remoteModel[2].xyz));
         float weight=1.-smoothstep(.001,.036,abs(local.y+.0125));
         fill*=1.-.235*weight*footprint(pad,vec2(.034,.079),.018);
+    }
+    if(phoneModel[3].w>.5 && assembly!=94 && n.y>.93 && abs(world.y+.005-phoneModel[3].y)<.025){
+        vec3 local=world-phoneModel[3].xyz;
+        vec2 pad=vec2(dot(local,phoneModel[0].xyz),dot(local,phoneModel[2].xyz));
+        float weight=1.-smoothstep(.001,.025,abs(local.y+.005));
+        fill*=1.-.24*weight*footprint(pad,vec2(.041,.0805),.012);
     }
     if(smoking.w>.001){
         vec3 delta=(lighter*vec4(.007,.041,0.,1.)).xyz-world;
@@ -803,7 +989,8 @@ void main(){
     }
     if(world.z < -1.32){
         vec3 deltaScreen=vec3(world.x,world.y-1.23,world.z+2.63);
-        fill+=vec3(.033,.081,.146)*max(activeScreen.x,activeScreen.y)/(.24+dot(deltaScreen,deltaScreen));
+        fill+=vec3(.033,.081,.146)*max(max(activeScreen.x,activeScreen.y),max(osScreen.x,osScreen.y))
+            /(.24+dot(deltaScreen,deltaScreen));
     }
     float edge=smoothstep(.69,.94,grazing);
     float cavity=.29*(1.-visibility.x)+.203*(1.-visibility.y);
@@ -820,14 +1007,16 @@ void main(){
         painted+=env*coating*fresnel*bounceLight*(1.-cavity);
     }
     if(kind==22) painted+=vec3(.135,.251,.29)*(.41+.59*edge);
-    if((carried.x>.5 || carried.y>.5) && n.y>.91){
-        for(int i=0;i<5;i++){
+    if((carried.x>.5 || carried.y>.5 || phoneState.x>.5) && n.y>.91){
+        int count=phoneState.x>.5?(carried.x>.5?9:4):5;
+        for(int i=0;i<count;i++){
             vec4 slot=landing[i];
             if(slot.w<=0. || abs(world.y-slot.y)>.005) continue;
             vec2 d=abs(world.xz-slot.xz);
             if(i==2) d=d.yx;
-            vec2 q=d-vec2(.026,.071);
-            float sdf=carried.x>.5 ? length(d)-.062 : length(max(q,vec2(0.)))+min(max(q.x,q.y),0.)-.012;
+            bool phoneSlot=phoneState.x>.5 && i<4;
+            vec2 q=d-(phoneSlot?vec2(.029,.069):vec2(.026,.071));
+            float sdf=carried.x>.5 && !phoneSlot ? length(d)-.062 : length(max(q,vec2(0.)))+min(max(q.x,q.y),0.)-.012;
             float aa=max(fwidth(sdf),.0014);
             float outline=1.-smoothstep(.001,.003+aa,abs(sdf));
             float ghost=1.-smoothstep(.0,aa,sdf);

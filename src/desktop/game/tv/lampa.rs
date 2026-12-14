@@ -1,7 +1,7 @@
 //! Only the hidden Lampa window sends pixels. There is no desktop capture or TCP listener.
 use super::{Command,Shared,tr};
 use super::super::{Mat4,Vec3,vec3};
-use eframe::egui::{self,Align2,Color32 as Ink,FontId,Key,Pos2,Rect,Sense,vec2};
+use eframe::egui::{self,Align2,Color32 as Ink,FontId,Key,Pos2,Rect,Sense,Vec2,vec2};
 use super::super::screens::{WIDTH,HEIGHT};
 use serde_json::json;
 use std::io::{BufRead,BufReader,Read,Write};
@@ -10,23 +10,27 @@ use std::process::{ChildStdout,Stdio};
 use std::sync::{Arc,mpsc::{Receiver,RecvTimeoutError}};
 use std::time::{Duration,Instant};
 
-const STARTUP:Duration=Duration::from_secs(120);
+const STARTUP:Duration=Duration::from_secs(60);
+
+#[derive(Default)]
+pub(super) struct Pointer {
+    hover:Option<(u32,u32)>,
+    down:bool,
+    pulse:Option<(Pos2,f64)>,
+    back:Option<Instant>,
+}
 
 fn loading(line:&[u8])->Option<String> {
     let mut fields=std::str::from_utf8(line.strip_prefix(b"OA-LOAD ")?).ok()?.split_ascii_whitespace();
     let stage=fields.next()?;
-    let bytes=fields.next()?.parse::<u32>().ok()?;
-    let title=match stage {
+    Some(match stage {
+        "boot"=>tr("Запускаю Electron…","Starting Electron…"),
+        "window"=>tr("Создаю экран телевизора…","Creating TV surface…"),
         "page"=>tr("Открываю Lampa…","Opening Lampa…"),
-        "retry"=>tr("Ошибка сети, повторяю…","Network error, retrying…"),
-        "bundle"=>tr("Загрузка Lampa","Downloading Lampa"),
-        "catalog"=>tr("Открываю каталог…","Opening catalog…"),
+        "retry"=>tr("Повторяю загрузку…","Retrying…"),
         "frame"=>tr("Ожидаю изображение…","Waiting for picture…"),
         _=>return None,
-    };
-    Some(if stage=="bundle" && bytes>0 {
-        format!("{title} · {} {}",bytes/1024,tr("КиБ","KiB"))
-    } else {title.to_owned()})
+    }.to_owned())
 }
 
 fn executable()->PathBuf {
@@ -65,13 +69,31 @@ impl super::Tv {
         self.send(Command::Remote(json!({"op":"key","key":key})));
     }
 
-    fn mouse(&self,kind:&str,(x,y):(u32,u32),dy:f32) {
-        self.send(Command::Remote(json!({"op":"mouse","kind":kind,"x":x,"y":y,"dy":dy,
-            "down":self.pressed.is_some()})));
+    pub(in crate::ui::game) fn back(&mut self) {
+        if self.pointer.back.is_some_and(|t|t.elapsed()<Duration::from_millis(70)) {return;}
+        self.pointer.back=Some(Instant::now());
+        self.key("Backspace");
+    }
+
+    fn mouse(&self,kind:&str,scroll:Vec2) {
+        // Release outside the page on cancellation. Releasing at the last
+        // in-bounds point would activate a button after dragging away.
+        let (x,y)=self.pointer.hover.map_or((-1,-1),|(x,y)|(x as i32,y as i32));
+        self.send(Command::Remote(json!({"op":"mouse","kind":kind,"x":x,"y":y,
+            "dx":-scroll.x.clamp(-480.,480.),"dy":-scroll.y.clamp(-480.,480.),"down":self.pointer.down})));
+    }
+
+    fn hover(&mut self,at:Option<(u32,u32)>) {
+        if self.pointer.hover!=at {
+            self.pointer.hover=at;
+            self.mouse("mouseMoved",Vec2::ZERO);
+        }
     }
 
     pub(in crate::ui::game) fn release_mouse(&mut self) {
-        if let Some(at)=self.pressed.take() { self.mouse("mouseReleased",at,0.); }
+        self.hover(None);
+        if std::mem::take(&mut self.pointer.down) { self.mouse("mouseReleased",Vec2::ZERO); }
+        self.pointer.pulse=None;
     }
 
     pub(super) fn remote(&mut self,host:&egui::Ui,screen:Rect,matrix:Mat4,open:bool) {
@@ -89,9 +111,22 @@ impl super::Tv {
                     return;
                 }
                 if wait { return; }
-                if i.pointer.secondary_pressed() { self.key("Backspace"); }
+                if i.pointer.secondary_pressed() { self.back(); }
+                let pixel=|pos:Pos2| if bar.contains(pos) {None} else {at_pixel(screen,matrix,pos)};
                 for event in &i.events {
                     match event {
+                        egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,..}=>{
+                            let at=pixel(*pos);
+                            self.hover(at);
+                            if *pressed && at.is_some() && !self.pointer.down {
+                                self.pointer.down=true;
+                                self.pointer.pulse=Some((*pos,i.time));
+                                self.mouse("mousePressed",Vec2::ZERO);
+                            } else if !pressed && std::mem::take(&mut self.pointer.down) {
+                                self.mouse("mouseReleased",Vec2::ZERO);
+                            }
+                        }
+                        egui::Event::PointerGone=>self.release_mouse(),
                         egui::Event::Key{key,pressed:true,modifiers,..} if !modifiers.command && !modifiers.alt=>{
                             let name=match key {
                                 Key::ArrowUp=>"ArrowUp",Key::ArrowDown=>"ArrowDown",
@@ -108,25 +143,27 @@ impl super::Tv {
                         _=>{}
                     }
                 }
-                let at=i.pointer.interact_pos().filter(|p|!bar.contains(*p))
-                    .and_then(|p|at_pixel(screen,matrix,p));
-                if let Some(at)=at {
-                    if i.pointer.delta().length_sq()>0. {
-                        if self.pressed.is_some() {self.pressed=Some(at);}
-                        self.mouse("mouseMoved",at,0.);
-                    }
-                    if i.pointer.primary_pressed() {
-                        self.pressed=Some(at);
-                        self.mouse("mousePressed",at,0.);
-                    }
-                    if i.raw_scroll_delta.y.abs()>0. {
-                        self.mouse("wheel",at,-i.raw_scroll_delta.y.clamp(-480.,480.));
-                    }
+                self.hover(i.pointer.hover_pos().and_then(pixel));
+                if self.pointer.hover.is_some() && i.raw_scroll_delta!=Vec2::ZERO {
+                    self.mouse("wheel",i.raw_scroll_delta);
                 }
-                if !i.pointer.primary_down() {self.release_mouse();}
+                if self.pointer.down && !i.pointer.primary_down() {self.release_mouse();}
             });
         }
         if !self.visible {return;}
+        if self.pointer.hover.is_some() {
+            let icon=self.session.as_ref().and_then(|s|Some(s.state.lock().ok()?.cursor)).unwrap_or_default();
+            ctx.set_cursor_icon(icon);
+        }
+        if let Some((point,start))=self.pointer.pulse {
+            let t=ctx.input(|i|((i.time-start)/0.24).clamp(0.,1.)) as f32;
+            if t<1. {
+                let radius=(5.+14.*t)*k;
+                host.painter().circle_stroke(point,radius,egui::Stroke::new(2.*k,
+                    Ink::from_rgba_unmultiplied(151,255,225,(230.*(1.-t)) as u8)));
+                ctx.request_repaint();
+            } else {self.pointer.pulse=None;}
+        }
         if wait {
             let p=host.painter();
             let at=screen.center()-vec2(0.,screen.height()*0.05);
@@ -146,15 +183,16 @@ impl super::Tv {
                 let area=rect(x,w);
                 let resp=ui.interact(area,ui.id().with(x.to_bits()),Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                p.rect_filled(area,8.,if resp.hovered(){Ink::from_rgb(68,79,95)}else{Ink::from_rgb(46,54,67)});
-                p.text(area.center(),Align2::CENTER_CENTER,title,FontId::proportional(14.*k),white);
+                let held=resp.is_pointer_button_down_on();
+                p.rect_filled(area,8.,if held {mint} else if resp.hovered(){Ink::from_rgb(68,79,95)}else{Ink::from_rgb(46,54,67)});
+                p.text(area.center(),Align2::CENTER_CENTER,title,FontId::proportional(14.*k),if held {Ink::BLACK} else {white});
                 resp.clicked()
             };
             p.rect_filled(bar,16.,Ink::from_rgba_unmultiplied(25,30,39,247));
             p.text(rect(14.,90.).center(),Align2::CENTER_CENTER,if wait {"Lampa…"} else {"Lampa"},
                 FontId::proportional(20.*k),mint);
-            if button(112.,82.,tr("Назад","Back")) { self.key("Backspace"); }
-            p.text(rect(202.,145.).center(),Align2::CENTER_CENTER,"←  ↑  ↓  →    Enter",FontId::proportional(14.*k),white);
+            if button(112.,82.,tr("Назад","Back")) { self.back(); }
+            p.text(rect(202.,145.).center(),Align2::CENTER_CENTER,tr("ЛКМ · ПКМ назад","Click · RMB back"),FontId::proportional(14.*k),white);
             if button(354.,37.,"−") {self.volume=self.volume.saturating_sub(5);}
             p.text(rect(392.,54.).center(),Align2::CENTER_CENTER,format!("{}%",self.volume),FontId::proportional(14.*k),white);
             if button(447.,37.,"+") {self.volume=(self.volume+5).min(100);}
@@ -186,6 +224,18 @@ fn frames(output:ChildStdout,state:&Shared)->std::io::Result<()> {
             state.lock().unwrap().message=Some(message);
             continue;
         }
+        if let Some(kind)=line.strip_prefix(b"OA-CURSOR ") {
+            use egui::CursorIcon;
+            state.lock().unwrap().cursor=match kind {
+                b"hand\n"=>CursorIcon::PointingHand,
+                b"text\n"=>CursorIcon::Text,
+                b"wait\n"=>CursorIcon::Wait,
+                b"grab\n"=>CursorIcon::Grab,
+                b"grabbing\n"=>CursorIcon::Grabbing,
+                _=>CursorIcon::Default,
+            };
+            continue;
+        }
         if !line.ends_with(b"OA-TV\n") { continue; }
         let mut bytes=reuse.take().unwrap_or_else(||vec![0u8;WIDTH*HEIGHT*4]);
         pipe.read_exact(&mut bytes)?;
@@ -198,12 +248,14 @@ fn frames(output:ChildStdout,state:&Shared)->std::io::Result<()> {
     }
 }
 
-pub(super) fn play(gain:u8,rx:Receiver<Command>,state:&Shared)->Result<(),String> {
+pub(super) fn play(mut gain:u8,rx:Receiver<Command>,state:&Shared)->Result<(),String> {
+    let Some(url)=super::lampac::prepare(state,&rx,&mut gain)? else {return Ok(())};
+    state.lock().unwrap().message=None;
     let dir=tempfile::Builder::new().prefix("openanimates-tv-").tempdir().map_err(|e|e.to_string())?;
     let script=dir.path().join("lampa.cjs");
     std::fs::write(&script,include_bytes!("lampa.cjs")).map_err(|e|e.to_string())?;
     let mut app=std::process::Command::new(executable());
-    app.arg(script).arg(gain.to_string())
+    app.arg(script).arg(gain.to_string()).env("OPENANIMATES_LAMPA_URL",url.as_str())
         .env_remove("ELECTRON_RUN_AS_NODE").env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
@@ -221,8 +273,15 @@ pub(super) fn play(gain:u8,rx:Receiver<Command>,state:&Shared)->Result<(),String
         let reader=scope.spawn(move ||frames(output,state));
         let result=loop {
             if reader.is_finished() || child.try_wait().ok().flatten().is_some() { break Err(None); }
-            if start.elapsed()>STARTUP && !state.lock().unwrap().loaded {
-                break Err(Some(tr("Lampa не загрузилась за 2 минуты","Lampa timed out after 2 minutes")));
+            if start.elapsed()>Duration::from_secs(15) {
+                let s=state.lock().unwrap();
+                if !s.loaded && s.message.is_none() {
+                    break Err(Some(tr("Electron не ответил. Проверь OPENANIMATES_ELECTRON",
+                                      "Electron did not respond. Check OPENANIMATES_ELECTRON")));
+                }
+                if !s.loaded && start.elapsed()>STARTUP {
+                    break Err(Some(tr("Lampa не передала изображение","Lampa did not send a picture")));
+                }
             }
             let message=match rx.recv_timeout(Duration::from_millis(75)) {
                 Err(RecvTimeoutError::Disconnected)=>break Ok(()),
@@ -250,8 +309,8 @@ pub(super) fn play(gain:u8,rx:Receiver<Command>,state:&Shared)->Result<(),String
                 Some(2)=>tr("Ошибка запуска Electron","Electron initialization failed"),
                 Some(3)=>tr("Процесс отрисовки Lampa завершился","Lampa renderer exited"),
                 Some(4)=>tr("Неверный размер кадра Lampa","Invalid Lampa frame size"),
-                Some(5)=>tr("Не удалось открыть lampa.app","Could not open lampa.app"),
-                Some(6)=>tr("Lampa не загрузила каталог","Lampa catalog did not load"),
+                Some(5)=>tr("Не удалось открыть страницу Lampa","Could not open the Lampa page"),
+                Some(6)=>tr("Lampa не передала изображение","Lampa did not send a picture"),
                 Some(8)=>tr("Не удалось скачать скрипт Lampa","Could not download the Lampa script"),
                 _=>tr("Потеряна связь с Lampa","Lost connection to Lampa"),
             });

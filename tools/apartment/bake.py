@@ -12,6 +12,7 @@ FIXED = {
     "Shell", "Door", "WallPlate", "Wardrobe", "Library", "Planters", "Bed",
     "BedCabinet", "GameShelf", "LowTable", "Beanbag0", "Beanbag1", "Rug",
     "Desk", "Tower", "DeskSpeaker", "Wastebasket", "Ceiling",
+    "BedroomFloor", "EntryFloor", "BathFloor", "BedShared", "DeskShared", "WardrobeShared",
     "HallShell", "HallFloor", "Roof", "DoorTrim", "EntryShell", "Entrance",
     "Sofa", "MediaUnit", "Television", "Console", "HallRug", "Workbench",
     "Kitchen", "DiningTable", "BathShell", "Bath", "Toilet", "Vanity",
@@ -56,8 +57,11 @@ class Occlusion:
         name = mesh.name
         if name in SKIP:
             return
-        if name in FIXED:
+        if name in FIXED or name.endswith("@finish"):
             tree = self.static
+        elif "@" in name and name.partition("@")[0] in ("Bed", "Desk", "Wardrobe"):
+            # A different frame must not bake the timber frame's silhouette.
+            tree = build_tree(self.groups, [name, name.partition("@")[0]+"Shared"])
         elif name in ("Seat", "Base"):
             tree = self.seat
         else:

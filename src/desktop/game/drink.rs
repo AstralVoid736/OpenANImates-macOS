@@ -70,12 +70,16 @@ fn depth_at_rim(slope:f32) -> f32 {
 }
 
 impl Room {
+    pub(super) fn can_sip(&self)->bool {
+        self.drink.level>0.001 && self.drink.service.is_none() && !self.apartment.reserved(Object::Mug)
+    }
+
     pub(super) fn cup_actions(&self)->Vec<Action> {
         use Action::*;
         let m=&self.drink;
         if m.service.is_some() { return vec![CancelPour]; }
         let mut actions=Vec::new();
-        if m.level>0.001 { actions.push(Drink); }
+        if self.can_sip() { actions.push(Drink); }
         if !m.held {
             actions.push(TakeCup);
             if m.place==Surface::Desk { actions.push(Move); }
@@ -160,11 +164,13 @@ impl Room {
         let rest=Quat::from_rotation_y(m.rest_yaw);
         let mut rot=if m.held { hand } else { rest };
         let mut p=if m.held { self.in_hand() } else { m.place.cup(self.mug) };
+        let mut free=if m.held {1.} else {0.};
         if let Some(motion)=&self.motion {
             let t=motion.time;
             let f=smooth(((t.min(motion.duration-t)-0.25)/0.58).clamp(0.,1.));
             match motion.action {
                 Action::Drink=>{
+                    if !m.held {free=f;}
                     rot=rot.slerp(hand,f)*Quat::from_rotation_x(handle*self.sip_angle());
                     let lip=self.eye+self.rotation()*vec3(0.014*side,-0.073,-0.122);
                     let width=if m.hand==m.handle_side { 0.145 } else { 0.205 };
@@ -179,6 +185,7 @@ impl Room {
                     let place=if taking { m.place } else { Surface::from_object(motion.object).unwrap_or(m.place) };
                     let phase=smooth(((t-0.25)/(motion.duration-0.5)).clamp(0.,1.));
                     let u=if taking { phase } else { 1.-phase };
+                    free=smooth((u*3.).min(1.));
                     let from=place.cup(self.mug);
                     let to=self.in_hand();
                     let lower=smooth(((u-0.63)/0.37).clamp(0.,1.));
@@ -189,6 +196,7 @@ impl Room {
                 _=>{}
             }
         }
+        if free>0. {p=p.lerp(self.body_space.grip(self.eye,p,0.114),free);}
         Mat4::from_rotation_translation(rot,p)
     }
 

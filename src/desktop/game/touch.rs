@@ -651,11 +651,22 @@ impl App {
             && (bath || (!self.game.interactions.reserved()
                 && self.game.resident.rest.is_none_or(|s|!s.bath() && s.progress>=1. && !s.leaving)))
             && !self.game.apartment.reserved(super::Object::Resident)
-            && self.game.carry.is_none() && self.game.airtime==0. && !self.game.busy_hand()
+            && self.game.airtime==0. && !self.game.busy_hand()
             && !self.game.panel_open() && self.game.drink.service.is_none()
-            && self.game.wheel.is_none() && self.game.pointer.panel().is_none()
+            && self.game.wheel.is_none() && self.game.pointer.looking()
             && !self.game.displays.choosing() && self.avatar_change.is_none() && self.switching.is_none()
             && !(0.001..0.999).contains(&self.game.resident.bed);
+        let tap=allowed && self.contact.is_none() && self.state.contact.is_none();
+        if self.game.shoulder_tap(tap,pressed && self.state.back_tap.is_none(),ms as f32*0.001)
+            && self.state.begin_contact(Target::Backside,true,Some(1.)).is_ok() {
+            let _=self.state.release();
+            let source=self.frame.last_model().and_then(|m| {
+                let hips=m.anchor(Target::Backside)?;
+                Some(self.game.avatar_transform(m,self.state.turn_yaw()).transform_point3(hips))
+            }).unwrap_or(self.game.eye);
+            self.game.sound("Slap",source);
+        }
+        let allowed=allowed && self.game.carry.is_none();
         if self.game.holding() {
             let cancel = !allowed || if self.game.brushing() {!bath}
                 else {self.contact.is_none() && self.breast_grab.is_none()};

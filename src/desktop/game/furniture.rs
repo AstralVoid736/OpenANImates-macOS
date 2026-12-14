@@ -40,7 +40,7 @@ pub(super) const SLOTS:&[Slot]=&[
     slot("sofa","sofa",Sofa,&["Sofa","ThrowA","ThrowB"],SOFA,vec3(0.66,SOFA.y,1.751)),
     slot("tv","television",Television,&["Television"],vec3(3.807,1.515,7.45),vec3(0.088,0.665,1.16)),
     slot("console","console",Console,&["Console"],vec3(3.587,0.344,7.45),vec3(0.217,0.186,0.449)),
-    slot("tv_unit","cabinet",Solid,&["MediaUnit"],vec3(3.656,0.30,7.45),vec3(0.254,0.30,1.322)),
+    slot("tv_unit","cabinet",MediaUnit,&["MediaUnit"],vec3(3.656,0.30,7.45),vec3(0.254,0.30,1.322)),
     slot("kitchen","kitchen",Kitchen,&["Kitchen"],vec3(-3.566,0.463,6.536),vec3(0.359,0.463,1.866)),
     slot("dining_table","table",DiningTable,&["DiningTable"],DINING,vec3(0.558,0.389,0.678)),
     slot("dining_chair_0","chair",DiningChair(0),&["DiningChair0"],DINING_CHAIRS[0],CHAIR_HALF),
@@ -62,29 +62,82 @@ impl Slot {
     }
 }
 
-pub(super) struct Skins(BTreeMap<String,String>);
+// One bit per mutually exclusive mesh. A shared mesh can serve several
+// choices, and the same selection drives the colour pass and shadow atlas.
+const BEDROOM_SLOTS: [&str;3] = ["bed","desk","wardrobe"];
+const FLOOR_PARTS: [&str;2] = ["BedroomFloor","HallFloor"];
+const DADO: u16 = 1<<13;
+
+fn furniture_bit(slot:usize,style:usize)->u16 { 1 << (3*slot+style) }
+fn floor_bit(room:usize,flat:bool)->u16 { 1 << (9+room*2+usize::from(flat)) }
+
+pub(super) fn choices(d:&crate::profile::DecorSettings)->u16 {
+    let mut mask=if d.wall_finishes[0]==0 {DADO} else {0};
+    for (slot,style) in d.bedroom_furniture.iter().enumerate() {
+        mask |= furniture_bit(slot,*style as usize);
+    }
+    for room in 0..2 {
+        mask |= floor_bit(room,d.floor_finishes[room]!=0);
+    }
+    mask
+}
+
+pub(super) struct Skins(BTreeMap<String,(&'static str,u16)>);
 
 impl Skins {
     pub fn load(bytes:&[u8],doc:&gltf::Gltf) -> Result<Self,String> {
         let styles:BTreeMap<String,String>=serde_json::from_slice(bytes).map_err(|e|e.to_string())?;
         let names:HashSet<_>=doc.meshes().filter_map(|m|m.name()).collect();
-        let mut selected=BTreeMap::new();
-        for (id,style) in styles {
-            let item=SLOTS.iter().find(|f| f.id==id).ok_or_else(||format!("Unknown furniture slot: {id}"))?;
+        let mut bindings=BTreeMap::new();
+        for (id,style) in &styles {
+            let item=SLOTS.iter().find(|f| f.id==id.as_str()).ok_or_else(||format!("Unknown furniture slot: {id}"))?;
             if style.is_empty() || style.contains('@') { return Err(format!("Invalid style for {id}")); }
             for &part in item.parts {
                 let mesh=format!("{part}@{style}");
                 if !names.contains(mesh.as_str()) { return Err(format!("Missing {id} mesh: {mesh}")); }
-                selected.insert(part.to_owned(),style.clone());
+                bindings.insert(part.to_owned(),(part,0));
+                bindings.insert(mesh,(part,u16::MAX));
             }
         }
-        Ok(Self(selected))
+        for (slot,id) in BEDROOM_SLOTS.into_iter().enumerate() {
+            let item=SLOTS.iter().find(|f| f.id==id).unwrap();
+            let default=styles.get(id).map_or("",String::as_str);
+            let shared=match id {"bed"=>"BedShared","desk"=>"DeskShared",_=>"WardrobeShared"};
+            let mut shared_mask=0;
+            for (index,style) in [default,"tech","modern"].into_iter().enumerate() {
+                // Older custom rooms may only include the original slot.
+                let available=style.is_empty() || item.parts.iter()
+                    .all(|part| names.contains(format!("{part}@{style}").as_str()));
+                let style=if available {style} else {default};
+                let bit=furniture_bit(slot,index);
+                if matches!(style,""|"tech"|"modern") { shared_mask |= bit; }
+                for &part in item.parts {
+                    let mesh=if style.is_empty() {part.to_owned()} else {format!("{part}@{style}")};
+                    let entry=bindings.entry(mesh).or_insert((part,0));
+                    if index==0 {entry.1=0;}
+                    entry.1 |= bit;
+                }
+            }
+            bindings.insert(shared.to_owned(),(shared,shared_mask));
+        }
+        for (room,part) in FLOOR_PARTS.into_iter().enumerate() {
+            let flat=format!("{part}@finish");
+            if names.contains(flat.as_str()) {
+                bindings.insert(part.into(),(part,floor_bit(room,false)));
+                bindings.insert(flat,(part,floor_bit(room,true)));
+            }
+        }
+        for part in ["DadoTrim","DadoPanels"] {
+            bindings.insert(part.into(),(part,DADO));
+        }
+        Ok(Self(bindings))
     }
 
-    pub fn binding<'a>(&self,name:&'a str) -> Option<&'a str> {
-        match name.split_once('@') {
-            Some((part,style))=>self.0.get(part).is_some_and(|s|s==style).then_some(part),
-            None=>(!self.0.contains_key(name)).then_some(name),
+    pub fn binding<'a>(&self,name:&'a str) -> Option<(&'a str,u16)> {
+        match self.0.get(name).copied() {
+            Some((_,0))=>None,
+            Some(binding)=>Some(binding),
+            None=>(!name.contains('@')).then_some((name,u16::MAX)),
         }
     }
 }

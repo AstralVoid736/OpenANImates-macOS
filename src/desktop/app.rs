@@ -771,6 +771,8 @@ struct App {
     #[cfg(all(feature="desktop",not(target_os="android")))]
     live:Option<crate::openani::producer::Session>,
     #[cfg(all(feature = "desktop", not(target_os = "android")))]
+    live_frames: live::Playout,
+    #[cfg(all(feature = "desktop", not(target_os = "android")))]
     live_pending_gesture: Option<(&'static str, bool)>,
     #[cfg(all(feature = "desktop", not(target_os = "android")))]
     live_start_pending: bool,
@@ -936,6 +938,8 @@ impl Default for App {
             account_panel: None,
             #[cfg(all(feature="desktop",not(target_os="android")))]
             live:None,
+            #[cfg(all(feature = "desktop", not(target_os = "android")))]
+            live_frames: Default::default(),
             #[cfg(all(feature = "desktop", not(target_os = "android")))]
             live_pending_gesture: None,
             #[cfg(all(feature = "desktop", not(target_os = "android")))]
@@ -1290,7 +1294,7 @@ impl App {
         #[cfg(feature = "desktop")]
         {
             self.speech.settings = p.speech.clone();
-            self.game.set_wallpapers(p.wallpapers);
+            self.game.set_decor(p.decor);
             self.global_ptt = p.alt_chat.unwrap_or(true);
         }
         self.profile_path = path;
@@ -1357,7 +1361,7 @@ impl App {
             if self.window_mode == WindowMode::Game && self.requested == Some(*i)
                 && !self.game.dance_on_floor() && self.playback.is_none()
             {
-                ctx.request_repaint_after(Duration::from_millis(16));
+                self.frame.schedule(ctx);
                 return Ok(());
             }
             let done = match rx.try_recv() {
@@ -1509,8 +1513,8 @@ impl App {
         }
         if !live(){return Err("Ход завершён".into());}
         if let Some((gl,renderer))=&self.gpu{
-            if let Some(Resource::Animated(r))=&next{
-                if let Some(assets)=&r.fragments{unsafe{renderer.install(gl,assets)?;}}
+            if let Some(Resource::Animated(r))=&mut next{
+                unsafe{renderer.install(gl,r)?;}
             }else{unsafe{renderer.clear(gl);}}
         }
         #[cfg(all(feature="desktop",not(target_os="android")))]
@@ -1537,6 +1541,8 @@ impl App {
         self.mesh = next;
         self.window_press=None;
         self.frame = Default::default();
+        #[cfg(feature = "desktop")]
+        { self.last_input_region = None; }
         self.loaded_path = label;
         self.selected_clip = 0;
         self.releasing = None;
@@ -1613,8 +1619,8 @@ impl App {
                     if let Some(values)=self.saved.body_sliders_by_character.get(&self.saved.body_slider_profile_id()) {
                         r.apply_body_sliders(values);
                     }
-                    if let (Some((gl,renderer)),Some(assets))=(&self.gpu,&r.fragments) {
-                        unsafe { renderer.install_alternate(gl,assets)?; }
+                    if let Some((gl,renderer))=&self.gpu {
+                        unsafe { renderer.install_alternate(gl,&mut r)?; }
                     }
                     Ok(BathLook::Ready(*outfit,Some(r)))
                 }),
@@ -1826,6 +1832,9 @@ impl App {
             || self.state.hairstyle != previous.hairstyle
             || !installed
         {
+            #[cfg(feature = "desktop")]
+            { self.last_input_region = None; }
+            self.frame.invalidate();
             let path = self.saved.selected_asset(&self.state).map(Path::to_owned);
             if let Err(e) = self.sync_asset(ctx, path.as_deref()) {
                 self.state = previous;
@@ -1861,7 +1870,7 @@ impl App {
         #[cfg(feature = "desktop")]
         {
             current.speech = self.speech.settings.clone();
-            current.wallpapers = self.game.wallpapers();
+            current.decor = self.game.decor_settings();
             if current.alt_chat.unwrap_or(true) != self.global_ptt {
                 current.alt_chat = Some(self.global_ptt);
                 current.global_ptt = self.global_ptt;
@@ -2156,6 +2165,9 @@ impl App {
             self.nylon.release();
         }
         self.window_mode = mode;
+        self.frame.invalidate();
+        #[cfg(feature = "desktop")]
+        { self.last_input_region = None; }
         if let Some(Resource::Animated(r))=&mut self.mesh {
             r.selfie=None;
         }
@@ -2660,7 +2672,7 @@ impl App {
                 self.answer_knock_at = None;
                 let _ = self.state.act(Action::Knock);
                 ctx.request_repaint();
-            } else { ctx.request_repaint_after(Duration::from_millis(due.saturating_sub(now).clamp(16, 100))); }
+            } else { frame::wake_after(ctx, Duration::from_millis(due.saturating_sub(now).clamp(16, 100))); }
         }
         if command == Some(false) {
             self.requested = None;
@@ -2720,7 +2732,7 @@ impl App {
             }
         }
         self.performing = Some((name, started, landed));
-        ctx.request_repaint();
+        self.frame.schedule(ctx);
     }
 
     /// The first snap puts the outfit on over a bare body; the second shows its garments.
@@ -2748,7 +2760,7 @@ impl App {
         }
         if time < switch.lower_from + SNAP_LOWER.1 {
             self.switching = Some(switch);
-            ctx.request_repaint();
+            self.frame.schedule(ctx);
         }
     }
 
@@ -5579,7 +5591,10 @@ impl App {
 impl eframe::App for App {
     #[cfg(feature = "desktop")]
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if self.window_mode == WindowMode::Game && self.menu.is_some() {
+        if self.window_mode != WindowMode::Game { return; }
+        #[cfg(target_os = "linux")]
+        if let Some(bridge) = &self.shoji { bridge.room_scroll(input); }
+        if self.menu.is_some() {
             let visible = self.visible_screen(ctx);
             self.game.menu_input(input, visible);
         }
@@ -5616,6 +5631,21 @@ impl eframe::App for App {
                 self.account_panel=None;
             } else {ctx.request_repaint_after(Duration::from_millis(200));}
         }
+        let (focused, minimized, pressed) = ctx.input(|i| (
+            i.focused, i.viewport().minimized == Some(true), i.pointer.any_down(),
+        ));
+        #[cfg(feature = "desktop")]
+        let background_hz = if self.window_mode == WindowMode::Game {
+            self.game.background_hz()
+        } else if self.speech.active() {
+            60
+        } else { 30 };
+        #[cfg(not(feature = "desktop"))]
+        let background_hz = 30;
+        let hz = if minimized { 20 }
+            else if focused || pressed || self.contact.is_some() || self.playback.is_some() { 60 }
+            else { background_hz };
+        self.frame.begin_tick(Instant::now(), hz);
         #[cfg(all(feature="desktop",not(target_os="android")))]
         self.tick_live(ctx);
         #[cfg(feature = "desktop")]
@@ -5702,14 +5732,14 @@ impl eframe::App for App {
         }
         #[cfg(all(feature = "desktop", target_os = "linux"))]
         let (bridge_menu, bridge_wheel, global_ptt, bridge_ready, release_tap) = self.shoji.as_ref()
-            .map_or((None, 0, false, false, None), |b| b.input(ctx.screen_rect()));
+            .map_or((None, 0, false, false, None), |b| b.input(ctx.screen_rect(), self.window_mode == WindowMode::Game));
         #[cfg(not(all(feature = "desktop", target_os = "linux")))]
         let (bridge_menu, bridge_wheel, global_ptt, bridge_ready, release_tap) = (None::<Pos2>, 0i32, false, false, None);
         #[cfg(feature = "desktop")]
-        let global_ptt = self.global_ptt
+        let global_ptt = self.global_ptt && !self.game.system_cursor()
             && (global_ptt || (!bridge_ready && self.input_native.global_ptt(ctx)));
         #[cfg(feature = "desktop")]
-        let release_tap = if self.global_ptt { release_tap } else { Some(false) };
+        let release_tap = if self.global_ptt && !self.game.system_cursor() { release_tap } else { Some(false) };
         #[cfg(feature = "desktop")]
         let in_room = self.window_mode == WindowMode::Game;
         #[cfg(feature="desktop")]
@@ -5827,7 +5857,16 @@ impl eframe::App for App {
                     }
                     let room_pose = self.game.advance_resident(dt,free,ready,can_lift,can_reach,self.state.turn_yaw());
                     self.sync_bath_look(ctx);
-                    let view = self.game.avatar_view(screen_rect, self.state.turn_yaw());
+                    #[cfg(target_os = "linux")]
+                    let (outputs,window) = self.shoji.as_ref().filter(|_| self.game.needs_layout())
+                        .map(|s| (s.display_rects(),s.window_rect())).unwrap_or_default();
+                    #[cfg(not(target_os = "linux"))]
+                    let (outputs,window) = (Vec::new(),None);
+                    let advance_view = |game: &mut game::Room| game.prepare_view(
+                        ctx, screen_rect, blocked, self.menu.is_some(), bridge_menu,
+                        dt, &self.speech.reference, _frame, &outputs, window,
+                    );
+                    let camera;
                     let model: &Model = match &mut self.mesh {
                         Some(Resource::Animated(r)) => {
                             let (outfit,other)=match self.bath_look.as_mut() {
@@ -5850,6 +5889,10 @@ impl eframe::App for App {
                                 .then(|| r.room_look(self.game.look_at_player()));
                             r.dance_index = self.playback.as_ref().map(|p| p.index);
                             r.hide_shadow = true;
+                            camera = advance_view(&mut self.game);
+                            let view = self.game.avatar_view(screen_rect, self.state.turn_yaw());
+                            self.frame.room_budget(ready && !camera.animate && !self.nylon.active(), self.state.now());
+                            self.frame.gpu_allowed = camera.distant && self.avatar_change.is_none() && self.gpu.is_some();
                             let prepared=if let Some(outfit)=outfit {
                                 let saved=std::mem::replace(&mut self.state.outfit,outfit);
                                 let frame=self.frame.prepare(r,&self.state,clip,reach,sample.as_ref(),view,None).0;
@@ -5860,25 +5903,20 @@ impl eframe::App for App {
                                     view,None,Some(&mut self.nylon)).0
                             };
                             if let (Some((_, renderer)), Some(assets)) = (&self.gpu, &r.fragments) {
-                                surface = Some((renderer, assets, view, self.lighting));
+                                surface = Some((renderer, assets, view, self.lighting, prepared));
                             }
                             &prepared.model
                         }
-                        Some(Resource::Static(m)) => m,
+                        Some(Resource::Static(m)) => { camera = advance_view(&mut self.game); m }
                         None => {
+                            camera = advance_view(&mut self.game);
                             fallback = Model::room_mannequin(&self.state, reach);
                             &fallback
                         }
                     };
-                    #[cfg(target_os = "linux")]
-                    let (outputs,window) = self.shoji.as_ref().filter(|_| self.game.needs_layout())
-                        .map(|s| (s.display_rects(),s.window_rect())).unwrap_or_default();
-                    #[cfg(not(target_os = "linux"))]
-                    let (outputs,window) = (Vec::new(),None);
                     self.game.follow_fabric(self.nylon.grip());
-                    if let Some(at) = self.game.show(ui, screen_rect, model, surface, self.state.turn_yaw(),
-                        blocked, self.menu.is_some(), (bridge_menu,bridge_wheel),
-                        dt, &self.speech.reference, _frame, self.avatar_change.as_mut(),&outputs,window) {
+                    if let Some(at) = self.game.show(ui, camera, model, surface, self.state.turn_yaw(),
+                        dt, self.avatar_change.as_mut()) {
                         self.open_menu(at);
                     }
                     self.handle_grab_events();
@@ -5961,7 +5999,7 @@ impl eframe::App for App {
                     && shoji_cursor_pos.is_none()
                     && native_cursor_pos.is_some()
                 {
-                    ctx.request_repaint_after(Duration::from_millis(25));
+                    frame::wake_after(ctx, Duration::from_millis(25));
                 }
                 let press = ctx.input(|i| i.events.iter().find_map(|event| match event {
                     egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
@@ -6009,7 +6047,7 @@ impl eframe::App for App {
                 }
                 self.zoom += (self.target_zoom - self.zoom) * (1. - (-14. * ms as f32 / 1000.).exp());
                 if (self.target_zoom - self.zoom).abs() > 1e-4 {
-                    ctx.request_repaint();
+                    self.frame.schedule(ctx);
                 } else {
                     self.zoom = self.target_zoom;
                 }
@@ -6052,7 +6090,7 @@ impl eframe::App for App {
                             settings.offset_x.clamp(-1.,1.)*rect.width()*0.5,
                             (settings.offset_y.clamp(-1.,1.)*0.5-0.105)*rect.height());
                     }
-                    ctx.request_repaint_after(Duration::from_millis(33));
+                    self.frame.schedule(ctx);
                     let active=self.contact.is_none() && self.playback.is_none()
                         && self.performing.is_none() && self.state.activity()==Activity::Idle;
                     let dt=if active {(ms as f32*0.001).min(0.06)} else {0.};
@@ -6185,7 +6223,7 @@ impl eframe::App for App {
                 let wanted = if led.is_some() { 1. } else { 0. };
                 self.look.1 += (wanted - self.look.1).clamp(-3. * seconds, 3. * seconds);
                 if self.look.1 > 0. && self.look.1 < 1. {
-                    ctx.request_repaint();
+                    self.frame.schedule(ctx);
                 }
                 let task_snapshot = crate::agent_task::hub().snapshot();
                 if let Some(Resource::Animated(r)) = &mut self.mesh {
@@ -6277,6 +6315,20 @@ impl eframe::App for App {
                 let mut head_anchor = None;
                 let mut launch_anchor = None;
                 let (hit, anchor, nylon_hit, foot_grip) = if let Some(Resource::Animated(r)) = &self.mesh {
+                    #[cfg(feature = "desktop")]
+                    let reuse_region = self.last_input_region.as_ref()
+                        .filter(|(at, prev_rect, prev_zoom, _)| {
+                            *prev_rect == rect && (*prev_zoom - zoom).abs() < 1e-4
+                                && at.elapsed() < Duration::from_millis(160)
+                        })
+                        .map(|(_, _, _, cached)| cached.clone());
+                    #[cfg(feature = "desktop")]
+                    let refresh_region = self.window_mode == WindowMode::Transparent
+                        && self.input_native.enabled() && !drag && reuse_region.is_none();
+                    #[cfg(not(feature = "desktop"))]
+                    let refresh_region = false;
+                    self.frame.gpu_allowed = self.gpu.is_some() && self.avatar_change.is_none()
+                        && hit_pointer.is_none() && !refresh_region && !primary_down;
                     // A hand or a foot is taken before anything else under the pointer, even from
                     // behind cloth.
                     let hand = press.filter(|_| clear && !self.state.hammer && !self.state.on_ledge() && self.contact.is_none()
@@ -6362,16 +6414,6 @@ impl eframe::App for App {
                         body = std::sync::Arc::from([rect]);
                         self.last_input_region = None;
                     } else if !drag && self.input_native.enabled() {
-                        let now_inst = Instant::now();
-                        let reuse_region = self
-                            .last_input_region
-                            .as_ref()
-                            .filter(|(at, prev_rect, prev_zoom, _)| {
-                                *prev_rect == rect
-                                    && (*prev_zoom - zoom).abs() < 1e-4
-                                    && now_inst.saturating_duration_since(*at) < Duration::from_millis(160)
-                            })
-                            .map(|(_, _, _, cached)| cached.clone());
                         if let Some(cached) = reuse_region {
                             body = cached;
                         } else {
@@ -6388,7 +6430,7 @@ impl eframe::App for App {
                                     region = rects.into();
                                 }
                             }
-                            self.last_input_region = Some((now_inst, rect, zoom, region.clone()));
+                            self.last_input_region = Some((Instant::now(), rect, zoom, region.clone()));
                             body = region;
                         }
                     }
@@ -6450,9 +6492,6 @@ impl eframe::App for App {
                     (None, None, None, None)
                 };
                 self.state.nylon_torn = self.nylon.damaged();
-                if self.breast_grab.is_some() {
-                    ctx.request_repaint_after(Duration::from_millis(16));
-                }
                 if self.nylon.ruptured {
                     self.state.log("stocking_tear".into());
                     let _ = self.state.release();
@@ -6473,7 +6512,7 @@ impl eframe::App for App {
                     || self.state.affection > 0.
                     || rig::task_anim::needs_repaint(&task_snapshot)
                 {
-                    ctx.request_repaint_after(Duration::from_millis(16));
+                    self.frame.schedule(ctx);
                 }
                 if clear {
                     let touch_wait = ctx.input(|i| {
@@ -6707,7 +6746,6 @@ impl eframe::App for App {
                         let metre=self.frame.last_model().map_or(1.,|m|m.metre.max(0.001));
                         self.state.back_motion(at.distance(last)/metre,(at.x-self.grab_origin.x)/metre);
                         self.contact=Some((Target::Backside,at));
-                        ctx.request_repaint_after(Duration::from_millis(16));
                     }
                 } else if let (Some((target, last)), Some(p)) = (self.contact, pointer) {
                     if target == Target::Torso {
@@ -6976,7 +7014,8 @@ impl eframe::App for App {
         let reacting=matches!(&self.mesh,Some(Resource::Animated(r)) if r.interaction.is_some());
         #[cfg(not(feature="desktop"))]
         let reacting=false;
-        if reacting || self.contact.is_some()
+        if in_room || reacting || self.contact.is_some()
+            || self.frame.skirt_active()
             || self.breast_grab.is_some()
             || self.nylon.active()
             || self.frame.grab_active()
@@ -6991,10 +7030,7 @@ impl eframe::App for App {
                     if r.warmup.is_some() || (r.live_pose.is_some() && r.live_blend < 0.999)
             )
         {
-            // Active interaction or dance: smooth 60 FPS pacing without pegging a CPU core at 100%.
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.frame.skirt_active() {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            self.frame.schedule(ctx);
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

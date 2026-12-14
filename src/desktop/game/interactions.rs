@@ -61,7 +61,7 @@ impl Controller {
 
 impl Room {
     pub(in crate::ui) fn can_reload_interactions(&self)->bool {
-        !self.panel_open() && !self.pointer.native() && !self.displays.choosing()
+        !self.panel_open() && !self.pointer.native() && !self.system_cursor() && !self.displays.choosing()
     }
 
     pub(in crate::ui) fn refresh_interactions(&mut self,model:&str,rig:Option<&Rig>,force:bool)->Option<String> {
@@ -115,7 +115,7 @@ impl Room {
         let Some(scene)=c.library.entries.get(index) else {return false;};
         if !c.ready || !c.compatible.get(index).copied().unwrap_or(false)
             || c.running() || self.motion.is_some() || self.holding() || self.chess.viewing()
-            || self.pointer.panel().is_some() || self.airtime>0. || self.stand_requested
+            || !self.pointer.looking() || self.airtime>0. || self.stand_requested
             || self.panel_open() || self.displays.choosing() || self.task_lamp.dragging {return false;}
         if scene.paired {
             let supported=if scene.anchor==Anchor::Sofa {c.recline_rig} else {self.can_lift};

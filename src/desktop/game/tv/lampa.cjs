@@ -1,10 +1,11 @@
 // The only window is an offscreen surface. IPC stays on the parent's pipes.
 'use strict'
+process.stdout.write('OA-LOAD boot\n')
 const {app, BrowserWindow, session} = require('electron')
 const {join} = require('node:path')
 const {mkdirSync} = require('node:fs')
 const {createInterface} = require('node:readline')
-const url = 'https://lampa.app/'
+const url = process.env.OPENANIMATES_LAMPA_URL || 'https://lampa.app/'
 const width = 1280, height = 720
 const data = join(app.getPath('appData'), 'OpenANImates', 'Lampa')
 mkdirSync(data, {recursive:true, mode:0o700})
@@ -30,6 +31,23 @@ app.on('window-all-closed', () => finish())
 
 const keys = {ArrowUp:38, ArrowDown:40, ArrowLeft:37, ArrowRight:39,
   Enter:13, Backspace:8, Escape:27, Space:32, Tab:9, Delete:46}
+let lastKey = 0
+// Feedback stays inside the offscreen document. Only the real page can
+// acknowledge a selector; never follow a mouse click with a second Enter.
+function pointerFeedback() {
+  const flash = event => {
+    const node=event.target
+    if (!(node instanceof Element)) return
+    const control=event.type==='hover:enter' ? node : node.closest('button,a[href],input,select,[role="button"]')
+    if (!control || (event.type==='click' && control.closest('.selector'))) return
+    control.animate([
+      {outline:'3px solid #aaffdf',outlineOffset:'-3px',boxShadow:'inset 0 0 0 60vmax #72e8c64d'},
+      {outline:'3px solid transparent',outlineOffset:'-3px',boxShadow:'inset 0 0 0 60vmax transparent'}
+    ], {duration:260,easing:'ease-out'})
+  }
+  document.addEventListener('hover:enter',flash,true)
+  document.addEventListener('click',flash,true)
+}
 function volume(web) {
   web.setAudioMuted(gain===0)
   // The page can replace the player when the selected episode changes.
@@ -56,21 +74,29 @@ async function control(web,c) {
     await web.debugger.sendCommand('Input.dispatchKeyEvent',{type:'keyDown',...key,
       ...(c.key==='Space'?{text:' '}:{})})
     await web.debugger.sendCommand('Input.dispatchKeyEvent',{type:'keyUp',...key})
+    lastKey=Date.now()
   } else if (c.op==='text' && typeof c.value==='string') {
     await web.debugger.sendCommand('Input.insertText',{text:c.value.slice(0,512)})
   } else if (c.op==='mouse' && Number.isFinite(c.x) && Number.isFinite(c.y)) {
-    const x=Math.max(0,Math.min(width-1,c.x)), y=Math.max(0,Math.min(height-1,c.y))
+    const x=Math.max(-1,Math.min(width-1,c.x)), y=Math.max(-1,Math.min(height-1,c.y))
+    const send = event => web.debugger.sendCommand('Input.dispatchMouseEvent',{x,y,pointerType:'mouse',...event})
     if (c.kind==='wheel') {
-      await web.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,deltaX:0,deltaY:c.dy})
+      await send({type:'mouseWheel',deltaX:c.dx,deltaY:c.dy,buttons:c.down?1:0})
     } else if (['mouseMoved','mousePressed','mouseReleased'].includes(c.kind)) {
       const click=c.kind!=='mouseMoved'
-      await web.debugger.sendCommand('Input.dispatchMouseEvent',{type:c.kind,x,y,
-        button:click?'left':'none',buttons:c.down?1:0,clickCount:click?1:0})
+      if (c.kind==='mousePressed') {
+        // Lampa suppresses mouse activation for 200 ms after keyboard navigation.
+        const remaining=205-(Date.now()-lastKey)
+        if (remaining>0 && remaining<=205) await new Promise(resolve=>setTimeout(resolve,remaining))
+        await send({type:'mouseMoved',button:'none',buttons:0})
+      }
+      await send({type:c.kind,button:click||c.down?'left':'none',buttons:c.down?1:0,clickCount:click?1:0})
     }
   }
 }
 
 app.whenReady().then(async()=>{
+  process.stdout.write('OA-LOAD window\n')
   if (process.platform==='darwin') app.dock.hide()
   const profile=session.fromPartition('persist:lampa')
   profile.setPermissionRequestHandler((_contents,_permission,answer)=>answer(false))
@@ -83,6 +109,14 @@ app.whenReady().then(async()=>{
       webSecurity:true,allowRunningInsecureContent:false,navigateOnDragDrop:false,
       autoplayPolicy:'no-user-gesture-required'}})
   const web=win.webContents
+  let cursor='pointer'
+  web.on('cursor-changed',(_event,type)=>{
+    const next=['hand','text','wait','grab','grabbing'].includes(type)?type:'pointer'
+    if (cursor!==next && !stopped) {
+      cursor=next
+      process.stdout.write('OA-CURSOR '+cursor+'\n')
+    }
+  })
   // Lampa selects its desktop client by UA. This surface has only web APIs.
   web.setUserAgent(web.getUserAgent().replace(/\sElectron\/[^\s]+/gi,''))
   web.setWindowOpenHandler(()=>({action:'deny'}))
@@ -94,9 +128,9 @@ app.whenReady().then(async()=>{
   web.on('will-redirect',(event,destination,_same,main)=>{if (event.isMainFrame ?? main) restrict(event,destination)})
   web.on('render-process-gone',()=>finish(3))
   web.setFrameRate(30)
-  let ready=false, sent=false
+  let ready=false, sent=false, failed=0
   function publish(image) {
-    if (stopped || !ready || !drawing || !image || image.isEmpty()) return
+    if (stopped || failed || !ready || !drawing || !image || image.isEmpty()) return
     if (busy) { dirty=true; return }
     const size=image.getSize()
     if (size.width!==width || size.height!==height) image=image.resize({width,height})
@@ -120,89 +154,82 @@ app.whenReady().then(async()=>{
   web.on('paint',(_event,_dirty,image)=>publish(image))
   // Native input needs a focused top-level window. This private session only
   // targets the offscreen page. No remote debugging port or host input.
-  web.debugger.attach()
-  const cdp=(method,params)=>web.debugger.sendCommand(method,params).catch(()=>{})
-  await cdp('Emulation.setFocusEmulationEnabled',{enabled:true})
-  let queued=Promise.resolve()
+  const focus=()=>{
+    if (!web.debugger.isAttached()) web.debugger.attach()
+    web.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true}).catch(()=>{})
+  }
+  let queued=Promise.resolve(), move=null
   const lines=createInterface({input:process.stdin, crlfDelay:Infinity})
   lines.on('close',()=>finish())
   lines.on('line',line=>{
     if (line.length>8192) return
     let cmd
     try {cmd=JSON.parse(line)} catch {return}
-    queued=queued.then(()=>control(web,cmd)).catch(()=>{})
+    // Slow pages only need the latest hover. Never merge across a click,
+    // drag, wheel or keyboard event.
+    const hover=cmd?.op==='mouse' && cmd.kind==='mouseMoved' && !cmd.down
+    if (hover && move) {move.cmd=cmd;return}
+    const packet={cmd}
+    move=hover?packet:null
+    queued=queued.then(()=>{
+      if (move===packet) move=null
+      const {cmd}=packet
+      if (['mouse','key','text'].includes(cmd?.op) && !web.debugger.isAttached()) focus()
+      return control(web,cmd)
+    }).catch(()=>{})
   })
-  web.on('dom-ready',()=>volume(web))
-  // The host schedules its bundle dynamically. Readiness can precede
-  // window.load by minutes when a poster or an API request stalls.
+  // A local Lampac, a first-run wizard and the hosted app have different DOMs.
+  // Show the first real paint even when a bundle, poster or CDP command stalls.
+  const status=stage=>{
+    if (!stopped && !sent) process.stdout.write('OA-LOAD '+stage+'\n')
+  }
+  web.on('dom-ready',()=>{
+    volume(web)
+    web.insertCSS(
+      '.selector:not([aria-disabled="true"]),button:not(:disabled),[role="button"],a[href]{cursor:pointer!important}'+
+      '.selector:not([aria-disabled="true"]):hover{outline:2px solid #a6ffe0!important;outline-offset:-2px!important}'+
+      '.selector:active,button:active{box-shadow:inset 0 0 0 3px #a6ffe0!important}'
+    ).catch(()=>{})
+    web.executeJavaScriptInIsolatedWorld(197,[{code:'('+pointerFeedback.toString()+')()'}]).catch(()=>{})
+    try { focus() } catch {} // Retried on first input.
+  })
+  web.on('did-navigate',(event,_url,http)=>{
+    if (stopped || sent) return
+    if ((event.responseCode ?? http)>=400) { failed=5; return }
+    ready=true
+    status('frame')
+    if (drawing) { web.startPainting(); web.invalidate() }
+  })
+  const bundle=details=>{
+    if (sent || details.resourceType!=='script') return false
+    const script=new URL(details.url)
+    return script.origin===new URL(url).origin && /\/app(?:\.min)?\.js$/.test(script.pathname)
+  }
+  profile.webRequest.onErrorOccurred(d=>{if (bundle(d) && d.error!=='net::ERR_ABORTED') failed=8})
+  profile.webRequest.onCompleted(d=>{if (bundle(d) && d.statusCode>=400) failed=8})
   const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))
-  const status=(stage,n=0)=>{
-    if (!stopped && !sent) process.stdout.write('OA-LOAD '+stage+' '+n+'\n')
-  }
-  let bundle, bytes=0, failed=0, navigated=false
-  web.on('did-navigate',(_e,_url,http)=>{
-    navigated=true
-    if (http>=400) failed=5
-  })
-  const network=(_event,method,p)=>{
-    if (method==='Network.requestWillBeSent' && p.type==='Script'
-        && /^https:\/\/lampa\.app\/(?:[^?#]*\/)?app(?:\.min)?\.js(?:[?#]|$)/.test(p.request.url)) {
-      bundle=p.requestId
-      bytes=0
-      status('bundle')
-    }
-    if (!bundle || p.requestId!==bundle) return
-    if (method==='Network.dataReceived') {
-      const prev=bytes
-      bytes+=p.dataLength
-      if ((prev>>16)!==(bytes>>16)) status('bundle',bytes)
-    } else if (method==='Network.loadingFailed' ||
-               (method==='Network.responseReceived' && p.response.status>=400)) {
-      failed=8
-    } else if (method==='Network.loadingFinished') {
-      status('catalog')
-      bundle=null
-    }
-  }
-  web.debugger.on('message',network)
-  await cdp('Network.enable',{})
-  // Only the Rust owner enforces the startup deadline. Retry once on
-  // an actual network failure, keeping the persistent Chromium cache.
+  let capturing=false
   for (let attempt=0;attempt<2 && !stopped;attempt++) {
     failed=0
-    navigated=false
-    bundle=null
+    ready=false
     status(attempt?'retry':'page')
-    let loaded=false
-    web.loadURL(url).then(()=>{loaded=true}).catch(error=>{
-      if (!stopped && error.code!=='ERR_ABORTED' && error.errno!==-3) failed=5
+    web.loadURL(url).catch(error=>{
+      if (!stopped && !sent && error.code!=='ERR_ABORTED' && error.errno!==-3) failed=5
     })
-    while (!stopped && !failed) {
+    for (let n=0;n<65 && !failed && !sent && !stopped;n++) {
       await delay(350)
-      if (!navigated || stopped || failed) continue
-      const result=await cdp('Runtime.evaluate',{returnByValue:true,expression:
-        'window.appready ? 1 : document.querySelector(".no-network:not(.hide)")?.getClientRects().length ? -1 : '+
-        'document.querySelector("#app > *, .modal, .selectbox, .welcome .selector") ? 1 : 0'})
-      const state=result?.result?.value
-      // The site's offline banner may appear while a slow script is
-      // still downloading. Never reload halfway through that request.
-      if (state===-1 && loaded && !bundle) { failed=6; break }
-      if (state!==1 || stopped) continue
-      web.debugger.removeListener('message',network)
-      await cdp('Network.disable',{})
-      status('frame')
-      ready=true
-      web.startPainting()
+      if (!ready || sent || stopped || failed || !drawing) continue
       web.invalidate()
-      // The first complete paint can precede the readiness signal.
-      for (let n=0;n<6 && !stopped && !sent;n++) {
-        await delay(350)
-        if (!sent && !stopped) publish(await web.capturePage(undefined,{stayHidden:true}).catch(()=>null))
-      }
-      // A late first paint is still valid. The parent owns the timeout.
-      return
+      if (capturing || n%3) continue
+      capturing=true
+      web.capturePage(undefined,{stayHidden:true})
+        .then(image=>{if (!sent) publish(image)})
+        .catch(()=>{}).finally(()=>{capturing=false})
     }
-    if (!attempt && !stopped) await delay(900)
+    if (sent || stopped) return
+    ready=false
+    web.stop()
+    if (!attempt) await delay(900)
   }
   finish(failed || 6)
 }).catch(()=>finish(2))

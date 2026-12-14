@@ -18,6 +18,8 @@ mod render;
 mod interior;
 mod wheel;
 mod screens;
+mod openani_os;
+mod phone;
 mod walk;
 mod navigation;
 mod carry;
@@ -32,7 +34,6 @@ mod reload;
 use super::{listening, scene::Model};
 use eframe::egui::{self, Key, ViewportCommand as Cmd};
 use glam::{vec3, Mat4, Quat, Vec3};
-use std::time::Duration;
 
 const DESK: Vec3 = vec3(0., 0.736, -2.47);
 const DRAWER_TRAVEL: f32 = 0.365;
@@ -56,7 +57,7 @@ const POWER_BUTTON: Vec3 = vec3(TOWER.x-0.063,0.496,-2.123);
 enum Object {
     Chair, Mug, Curtain, Lamp, CeilingSwitch, Closet, Bed, Drawer(usize), Monitor(usize), Resident, Solid,
     Window(usize), Beanbag(usize), Desk, CoffeeTable, Game(usize), Book(usize), Speaker, Kit(usize), Cigarette, Tower,
-    BedCabinet, Remote,
+    BedCabinet, Remote, Phone, MediaUnit,
     Door(usize), Light(usize), Entrance, Sofa, Kitchen, DiningTable, DiningChair(usize), Workbench, Television, Console,
     Bath, Toilet, HallCurtain,
 }
@@ -69,10 +70,12 @@ enum Action {
     TakeCup, SetCup, PourTea, PourCoffee, CancelPour, SwitchMusic, PlaceGame, StoreGame, ReadBook,
     TakeKit, StowKit, TakeStick, Ignite, Inhale, Snuff,
     TakeRemote, SetRemote,
+    #[serde(skip)] TakePhone, #[serde(skip)] SetPhone,
     #[serde(skip)] Unfold, #[serde(skip)] Fold, #[serde(skip)] PlayChess, #[serde(skip)] NewChess,
     #[serde(skip)] Shoulder, #[serde(skip)] Cradle, #[serde(skip)] PutDown,
     #[serde(skip)] PutToBed, #[serde(skip)] AskUp,
     #[serde(skip)] Mirror, #[serde(skip)] Stop, #[serde(skip)] Browse, #[serde(skip)] Control,
+    #[serde(skip)] OpenAniOs,
     #[serde(skip)] WatchTv, #[serde(skip)] Decorate, #[serde(skip)] Inspect,
     #[serde(skip)] BlanketLap, #[serde(skip)] BlanketShoulders, #[serde(skip)] BlanketTent,
     #[serde(skip)] Uncover, #[serde(skip)] SwapThrow,
@@ -119,7 +122,7 @@ impl Action {
             Pull => ("Выдвинуть", "Pull out"), Push => ("Задвинуть", "Push in"),
             ScootIn => ("К столу", "Roll in"), ScootOut => ("Отодвинуться", "Roll back"),
             Drink => ("Отпить", "Sip"), Move => ("Подвинуть", "Move"),
-            TakeCup => ("Взять кружку","Take mug"), SetCup => ("Поставить","Set down"),
+            TakeCup => ("Взять кружку","Take mug"), SetCup => ("Поставить кружку","Set down mug"),
             PourTea => ("Попросить чай","Ask for tea"), PourCoffee => ("Попросить кофе","Ask for coffee"),
             CancelPour => ("Отменить заказ","Cancel order"),
             SwitchMusic => ("Музыка","Music"), PlaceGame => ("На столик","Set on table"),
@@ -130,6 +133,7 @@ impl Action {
             TakeStick => ("Достать сигарету","Take one"), Ignite => ("Прикурить","Light"),
             Inhale => ("Затяжка","Take a drag"), Snuff => ("Затушить","Put out"),
             TakeRemote => ("Взять пульт","Pick up remote"), SetRemote => ("Положить пульт","Put down remote"),
+            TakePhone => ("Взять смартфон","Pick up phone"), SetPhone => ("Положить смартфон","Put down phone"),
             Open => ("Открыть", "Open"), Close => ("Закрыть", "Close"),
             On => ("Включить", "Turn on"), Off => ("Выключить", "Turn off"),
             Rest => ("Присесть", "Sit down"),
@@ -141,7 +145,8 @@ impl Action {
             Cradle => ("На руки", "Bridal carry"),
             PutDown => ("Поставить на пол", "Put down"),
             PutToBed => ("Уложить на кровать", "Lay on the bed"),
-            Mirror => ("Показать экран", "Mirror display"),
+            OpenAniOs => ("Курсор · OpenANI OS", "OpenANI OS cursor"),
+            Mirror => ("Трансляция с ПК", "Mirror display"),
             Stop => ("Отключить", "Disconnect"),
             Browse => ("Курсор", "Cursor"),
             Control => ("Управлять ПК (альфа)", "Control PC (alpha)"),
@@ -169,6 +174,20 @@ impl Action {
 }
 
 fn russian() -> bool { super::i18n::language() == crate::profile::UiLanguage::Ru }
+
+pub(super) struct RoomView {
+    rect: egui::Rect,
+    view_eye: Vec3,
+    matrix: Mat4,
+    visible: bool,
+    pub(super) animate: bool,
+    pub(super) distant: bool,
+    active: bool,
+    tv_input: bool,
+    overlay: bool,
+    panel: bool,
+    menu: bool,
+}
 
 pub(super) struct Room {
     settings: settings::Settings,
@@ -214,7 +233,9 @@ pub(super) struct Room {
     chess: chess::Chess,
     drink: drink::Mug,
     kit: kit::Kit,
+    body_space: placement::BodySpace,
     remote: lighting::Remote,
+    phone: phone::Phone,
     speaker: music::Speaker,
     closet_open: bool,
     slide: f32,
@@ -260,7 +281,9 @@ impl Default for Room {
             sash: 0., latch: 0., clock: 0., game_box: None,
             chess: Default::default(),
             drink: Default::default(), kit: Default::default(), speaker: Default::default(),
+            body_space:Default::default(),
             remote: Default::default(),
+            phone: Default::default(),
             closet_open: false, slide: 0., lamp: false, ceiling: false, moved: false, mug: 0.,
             task_lamp: Default::default(),
             motion: None, stand_requested: false, selection: Default::default(),
@@ -347,8 +370,8 @@ impl Room {
             (CeilingSwitch, WALL_SWITCH, vec3(0.105,0.135,0.035)),
             (Curtain, vec3(-2.732,1.69,-2.75+drape), vec3(0.118,0.99,drape)),
             (Curtain, vec3(-2.732,1.69,-0.45-drape), vec3(0.118,0.99,drape)),
-            (Window(0), vec3(-2.96,1.64,-2.084+0.893*self.sash.max(0.)),vec3(0.032,0.84,0.5)),
-            (Window(1), vec3(-2.874,1.64,-1.116+0.893*self.sash.min(0.)),vec3(0.052,0.84,0.5)),
+            (Window(0),self.window_panel(0),vec3(0.027,0.84,0.498)),
+            (Window(1),self.window_panel(1),vec3(0.027,0.84,0.498)),
             (Speaker, SPEAKER,vec3(0.112,0.106,0.112)),
             (Tower, TOWER,vec3(0.132,0.275,0.266)),
             (Solid, FLOOR_PLANT, vec3(0.227,0.38,0.227)),
@@ -431,6 +454,10 @@ impl Room {
             let half=if self.remote.place==placement::Surface::Cabinet { vec3(0.089,0.027,0.049) } else { vec3(0.049,0.027,0.089) };
             probe(Object::Remote,self.remote.home(),half);
         }
+        if !self.phone.held {
+            let (at,half)=self.phone.hit_box();
+            probe(Object::Phone,at,half);
+        }
         (hit,nearest)
     }
 
@@ -469,9 +496,13 @@ impl Room {
             }
         }
         if aimed==Some(Sofa) && self.sofa_access() { return aimed; }
-        if let Some(place)=self.aimed_marker(aimed,distance) {
-            if self.can_place(place) { return Some(place); }
-            return self.held_item().map(|item|self.seat.unwrap_or(item));
+        // A prop under the reticle takes priority over a nearby landing marker.
+        if matches!((self.held_item(),aimed),(Some(Phone),Some(Mug))|(Some(Mug),Some(Phone))) {
+            return aimed;
+        }
+        if let Some((place,action))=self.aimed_marker(aimed,distance) {
+            if self.placements(place).any(|a|a==action) { return Some(place); }
+            return self.held_item().and_then(|item|self.seat.or((item!=Phone).then_some(item)));
         }
         if self.remote.held {
             return match aimed {
@@ -482,20 +513,20 @@ impl Room {
             };
         }
         if let Some(item)=self.held_item() {
+            if aimed.is_some_and(|obj|self.can_place(obj)) {return aimed;}
             if item==Mug && self.drink.service.is_some() { return Some(Mug); }
             return match aimed {
-                Some(obj) if self.can_place(obj) => aimed,
                 Some(Kit(0)) if item==Cigarette => aimed,
                 Some(Kit(1)) if item==Cigarette && self.kit.needs_flame() => aimed,
-                Some(Window(_)) if self.sash!=0. => Some(Window(usize::from(self.sash<0.))),
+                Some(Window(_)) if !self.hands_full() && self.sash!=0. => Some(Window(usize::from(self.sash<0.))),
                 Some(Window(_) | Curtain | HallCurtain | Closet | Speaker | Tower |
-                    Lamp | CeilingSwitch | Light(_)) => aimed,
-                Some(Drawer(i)) if self.eye.z>=self.drawer(i).z => aimed,
+                    Lamp | CeilingSwitch | Light(_)) if !self.hands_full() => aimed,
+                Some(Drawer(i)) if !self.hands_full() && self.eye.z>=self.drawer(i).z => aimed,
                 Some(Television) if self.seat!=Some(Sofa) => aimed,
                 Some(Chair | Beanbag(_) | DiningChair(_)) if self.seat.is_none() => aimed,
                 Some(Bed) if self.bed_access() => aimed,
                 Some(Bath | Toilet) if self.seat.is_none() && self.around_bath() => aimed,
-                _ => self.seat.or(Some(item)),
+                _ => self.seat.or((item!=Phone).then_some(item)),
             };
         }
         match aimed {
@@ -506,19 +537,25 @@ impl Room {
             Some(Resident) if !self.lift_ready() && !self.standing_scene() => self.seat,
             Some(Window(_)) if self.sash!=0. => Some(Window(usize::from(self.sash<0.))),
             Some(Game(i)) if self.game_box.is_some_and(|j| i!=j) => self.seat,
-            Some(Desk | CoffeeTable | BedCabinet | Kitchen | DiningTable | Sofa | Book(_) | Solid) | None => self.seat,
+            Some(Desk | CoffeeTable | BedCabinet | Kitchen | DiningTable | MediaUnit | Sofa | Book(_) | Solid) | None => self.seat,
             other => other,
         }
     }
 
+    // The mug owns the E wheel when paired. R still belongs to the phone.
     fn held_item(&self) -> Option<Object> {
         if self.drink.held { Some(Object::Mug) }
         else if self.kit.in_hand() { Some(Object::Cigarette) }
+        else if self.phone.held { Some(Object::Phone) }
         else { None }
     }
 
     fn busy_hand(&self) -> bool {
         self.held_item().is_some() || self.remote.held || self.water.held.is_some()
+    }
+
+    fn hands_full(&self) -> bool {
+        self.phone.held && self.drink.held
     }
 
     fn clamp_seated_view(&mut self) {
@@ -572,7 +609,7 @@ impl Room {
             Object::DiningChair(_) if self.seat.is_none() => vec![Sit],
             Object::DiningChair(i) if self.seat==Some(obj) =>
                 vec![if self.dining[i]>0.5 {ScootIn} else {ScootOut},Stand],
-            Object::Chair if self.seat.is_none() && self.remote.held => vec![Sit],
+            Object::Chair if self.seat.is_none() && (self.remote.held || self.hands_full()) => vec![Sit],
             Object::Chair if self.seat.is_none() => {
                 let mut options = vec![Sit];
                 let delta = (self.eye - CHAIR).abs();
@@ -596,7 +633,9 @@ impl Room {
             Object::Drawer(i) => vec![if self.drawers[i]>0. { Close } else { Open }],
             Object::Mug => self.cup_actions(),
             Object::Remote if !self.busy_hand() => vec![TakeRemote],
-            _ if self.can_place(obj) => vec![if self.remote.held { SetRemote } else { SetCup }],
+            Object::Phone if !self.phone.held && (!self.busy_hand() || self.drink.held) => vec![TakePhone],
+            Object::Desk | Object::CoffeeTable | Object::DiningTable | Object::Kitchen |
+                Object::BedCabinet | Object::MediaUnit => self.placements(obj).collect(),
             Object::Beanbag(i) if self.seat.is_none() && self.resident.bag!=Some(i) => vec![Sit],
             Object::Window(_) => vec![if self.sash==0. { Open } else { Close }],
             Object::Speaker => vec![SwitchMusic],
@@ -608,7 +647,8 @@ impl Room {
             Object::Kit(_) | Object::Cigarette => self.kit_actions(obj),
             Object::Tower => vec![if self.displays.powered() { Off } else { On }],
             Object::Monitor(_) if !self.displays.powered() => Vec::new(),
-            Object::Monitor(i) if !self.displays.active(i) => vec![Mirror],
+            Object::Monitor(i) if !self.displays.active(i) => vec![OpenAniOs,Mirror],
+            Object::Monitor(i) if self.displays.local(i) => vec![OpenAniOs,Mirror,Stop],
             Object::Monitor(i) if self.seat==Some(Object::Chair) && self.displays.ready(i) => {
                 let mut actions = Vec::new();
                 if !matches!(self.pointer,control::Mode::Browse(..)) { actions.push(Browse); }
@@ -748,10 +788,20 @@ impl Room {
                     self.sound("MonitorCursor",source);
                     self.enter_monitor(i,matches!(action,Control));
                 }
+                OpenAniOs => {
+                    self.displays.select_system(i,true);
+                    self.sound("MonitorCursor",source);
+                    if self.seat==Some(Object::Chair) {
+                        self.pointer=control::Mode::System(i,egui::pos2(0.5,0.5));
+                    } else {
+                        self.notice(if russian() {"Для управления сядь в кресло"} else {"Sit at the desk to use the cursor"}.into());
+                    }
+                }
                 Mirror | Stop => {
                     self.sound("MonitorSwitch",source);
                     self.pointer = control::Mode::Look;
-                    self.displays.toggle(i);
+                    if action==Mirror {self.displays.mirror(i);}
+                    else {self.displays.select_system(i,false);}
                 }
                 _ => {}
             }
@@ -778,6 +828,7 @@ impl Room {
             }
             TakeCup | SetCup => 1.21,
             TakeRemote | SetRemote => 1.06,
+            TakePhone | SetPhone => 0.94,
             PlaceGame | StoreGame => 1.92,
             Unfold | Fold => 1.62,
             Scene(_) | PlayChess | NewChess | WatchTv | Decorate | Inspect | OnShoulder | AtFeet | InviteBath => return,
@@ -828,7 +879,7 @@ impl Room {
             },
             On | Off => 0.56,
             Wait => 1.,
-            Mirror | Stop | Browse | Control | Shoulder | Cradle | PutDown | PutToBed | AskUp => return,
+            OpenAniOs | Mirror | Stop | Browse | Control | Shoulder | Cradle | PutDown | PutToBed | AskUp => return,
         }};
         let around_bed=self.foot_seat() && obj==Object::Bed &&
             (action==Stand || (action==Rest && self.seat.is_none()));
@@ -842,6 +893,7 @@ impl Room {
             TakeCup | Drink | Move => self.grasp_cup(hand),
             TakeStick => self.kit.hand=hand,
             TakeRemote => self.remote.hand=hand,
+            TakePhone => self.phone.hand=hand,
             _ => {}
         }
         self.motion = Some(Motion { action, object: obj, hand, time: 0., duration, speed, sounds: step.sounds,
@@ -882,6 +934,7 @@ impl Room {
             self.dining_step(i,prev);
         } else {match action {
             TakeRemote | SetRemote => self.remote_step(obj,action,prev,t,end),
+            TakePhone | SetPhone => self.phone_step(obj,action,prev,t,end),
             TakeDuck(_) | TossDuck(_)=>self.duck_step(action,prev,t),
             Unfold | Fold => self.fold_board(action==Unfold,prev,t,end),
             ShowDucks | HideDucks if crossed(0.19)=>self.show_ducks(action==ShowDucks),
@@ -1106,8 +1159,11 @@ impl Room {
         self.chess.exit();
         self.apartment.suspend();
         self.exit_monitor(ctx);
+        self.phone.focus=0.;
+        self.phone.turn=0.;
         self.finish_carry();
         self.can_serve=false;
+        self.kit.mist=Default::default();
         self.speaker.leave();
         self.tv.leave();
         self.decor.visible=false;
@@ -1185,7 +1241,7 @@ impl Room {
         (eye,matrix):(Vec3,Mat4),model:&Model) {
         // The portrait pass owns the avatar, including its hit mask and facial reactions.
         let transform=render::avatar_transform(model,&self.resident,0.);
-        self.renderer.paint(p,rect,self,eye,matrix,model,transform,false,None,true);
+        self.renderer.paint(p,rect,self,eye,matrix,model,transform,false,None,true,None);
     }
 
     pub(super) fn avatar_view(&self, rect: egui::Rect, turn: f32) -> super::scene::View {
@@ -1230,12 +1286,13 @@ impl Room {
             egui::Color32::WHITE,egui::Stroke::new(1.7f32,egui::Color32::BLACK)));
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, rect: egui::Rect, model: &Model,
-        surface: Option<render::Surface<'_>>, turn: f32, blocked: bool, menu_open: bool,
-        (bridge,bridge_wheel): (Option<egui::Pos2>,i32), dt: f32, reference: &listening::Reference, frame: &eframe::Frame,
-        change: Option<&mut super::avatar_change::Change>, outputs: &[egui::Rect], window: Option<egui::Rect>)
-        -> Option<egui::Pos2> {
-        let ctx = ui.ctx();
+    pub(super) fn background_hz(&self) -> u32 {
+        if self.pointer.native() { 30 } else { 20 }
+    }
+
+    pub(super) fn prepare_view(&mut self, ctx: &egui::Context, rect: egui::Rect, blocked: bool, menu_open: bool,
+        bridge: Option<egui::Pos2>, dt: f32, reference: &listening::Reference, frame: &eframe::Frame,
+        outputs: &[egui::Rect], window: Option<egui::Rect>) -> RoomView {
         self.audio.get_or_insert_with(|| audio::Audio::start(reference.clone()));
         self.clock=(self.clock+dt)%6283.185;
         self.displays.tick_fans(dt);
@@ -1256,6 +1313,9 @@ impl Room {
             }
         }
         let tv_input=focused && !blocked && !choosing;
+        if tv_input && self.tv.visible && self.tv.lampa() && bridge.is_some() {
+            self.tv.back();
+        }
         let overlay=blocked || panel || choosing;
         let table_view=self.chess.viewing();
         if table_view && focused && !overlay && ctx.input_mut(|i|
@@ -1266,19 +1326,21 @@ impl Room {
         if table_view && focused && !overlay { self.chess.orbit_input(ctx,dt); }
         let blocked=overlay || table_view;
         if !menu_open { self.menu_cursor = None; }
-        let monitoring = self.pointer.panel().is_some();
+        let monitoring = !self.pointer.looking();
         let native = self.pointer.native();
+        let system = self.system_cursor();
         #[cfg(feature = "room-dev")]
         {
-            let force = focused && !native && !blocked
+            let force = focused && !native && !system && !blocked
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F5));
             if force {
                 if let Some(audio) = &mut self.audio { audio.refresh(reference); }
             }
             self.reload_room(frame, force);
         }
-        let cancel = !blocked && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)
-            || (!native && (bridge.is_some() || i.pointer.button_pressed(egui::PointerButton::Secondary))));
+        let cancel = !blocked && ctx.input_mut(|i| (!system || !i.modifiers.shift)
+            && i.consume_key(egui::Modifiers::NONE, Key::Escape)
+            || (!native && !system && (bridge.is_some() || i.pointer.button_pressed(egui::PointerButton::Secondary))));
         let return_click = native && ctx.input(|i| i.pointer.primary_clicked()
             && i.pointer.interact_pos().is_some_and(|p| Self::return_button(rect).contains(p)));
         let menu = focused && !blocked && cancel && self.wheel.is_none() && !monitoring;
@@ -1290,7 +1352,7 @@ impl Room {
             self.previous_pointer = click;
         }
         let taking_seat = self.motion.as_ref().is_some_and(|m| matches!(m.action,Action::Sit|Action::Rest|Action::SitRim|Action::Soak));
-        let space = focused && !blocked && ctx.input(|i| pressed(i,Key::Space));
+        let space = focused && !blocked && !system && ctx.input(|i| pressed(i,Key::Space));
         let stopped=space && self.interactions.reserved();
         if stopped {self.stop_scene();}
         let stand = space && !stopped && (self.seat.is_some() || taking_seat);
@@ -1302,7 +1364,7 @@ impl Room {
             }
         }
         let exiting = monitoring && (blocked || stand || return_click || (cancel && self.wheel.is_none())
-            || (!native && !focused) || (native && self.displays.escape()));
+            || (!native && !system && !focused) || (native && self.displays.escape()));
         if exiting {
             self.exit_monitor(ctx);
             if native && !blocked { ctx.send_viewport_cmd(Cmd::Focus); }
@@ -1312,17 +1374,19 @@ impl Room {
         if blocked || cancel || !focused || stand { self.wheel = None;self.interactions.reset_menu(); }
         let active = focused && !blocked && !cancel && !native && !exiting && !stand && !self.holding()
             && self.wheel.is_none();
-        let controls=active && self.captured && self.motion.is_none() && !self.lifting();
+        let controls=active && (self.captured || self.pointer.phone()) && self.motion.is_none() && !self.lifting();
         if !controls || !ctx.input(|i| i.pointer.primary_down()) {
             self.task_lamp.dragging=false;
         }
-        let inspect=controls && self.remote.held && ctx.input(|i| i.key_down(Key::R));
+        let inspect=controls && !system && self.remote.held && ctx.input(|i| i.key_down(Key::R));
         self.remote.tick(dt,inspect);
         if focused && self.captured && !blocked && !cancel && !monitoring && !stand && self.wheel.is_none()
             && (self.holding() || self.motion.is_some() || self.task_lamp.dragging) {
             ctx.input(|i| self.gesture_camera(i,dt));
         }
-        if controls {
+        if controls && system {
+            if ctx.input(|i|self.system_input(i,rect,bridge.is_some())) { self.exit_monitor(ctx); }
+        } else if controls {
             ctx.input(|i| {
                 let axis = |a,b| i.key_down(a) as i32 as f32 - i.key_down(b) as i32 as f32;
                 let mouse = i.pointer.motion().unwrap_or_else(|| i.pointer.delta());
@@ -1331,8 +1395,12 @@ impl Room {
                     if pressed(i,Key::E) { self.open_wheel(i.time); }
                     return;
                 }
+                if self.phone.held && pressed(i,Key::R) {
+                    self.open_phone();
+                    return;
+                }
                 if self.remote.held {
-                    self.remote_input(i,bridge_wheel,rect,inspect);
+                    self.remote_input(i,rect,inspect);
                     if inspect { return; }
                 }
                 if self.water.held.is_some() && i.pointer.primary_pressed() {self.squeeze_duck();}
@@ -1416,35 +1484,67 @@ impl Room {
             }
         }
         self.capture(ctx, focused && !self.panel_open() && !self.chess.viewing() && (!blocked || menu_open)
-            && !self.displays.choosing() && !self.pointer.native());
+            && !self.displays.choosing() && !self.pointer.native() && !self.pointer.phone());
+        // Make room for the cup without leaving the launcher or the active app.
+        let sipping=self.motion.as_ref().is_some_and(|m|m.action==Action::Drink);
+        self.phone.tick(self.pointer.phone() && !sipping,self.displays.os.on(openani_os::Display::Phone),dt);
         // Continue a sound-linked gesture even if a menu opens during it.
         if self.motion.is_some() || self.kit.in_hand() || (!blocked && focused) { self.tick(dt); }
         if focused && !overlay {
             if let Some(at)=self.chess.tick(dt,self.apartment.awaiting_move()) { self.sound("BookSetDownDeskSoft",at); }
         }
-        self.slosh(dt);
-        let right=self.rotation()*Vec3::X;
+        let aspect = rect.aspect_ratio().max(0.1);
+        let fov = if self.pointer.panel().is_some() {
+            2.*((0.89/aspect).max(0.34)/(self.eye.z+2.596)).atan()
+        } else { self.phone.fov(self.settings.fov_degrees.to_radians(),aspect) };
+        let editing=self.decor.visible;
+        let (view_eye,matrix)=if editing { self.decor.camera(rect) }
+            else if let control::Mode::System(i,_)=self.pointer {openani_os::camera(i,aspect)}
+            else if self.tv.visible && self.tv.lampa() { tv::camera(aspect) }
+            else { self.chess.camera(self.eye,self.rotation(),fov,aspect) };
+        if table_view && focused && !overlay { self.chess.input(ctx,rect,matrix); }
+        let screens_visible=editing || self.home.sightline(view_eye,vec3(0.,1.23,-2.59),vec3(0.82,0.23,0.04));
+        // The native CanvasTTY permission dialog temporarily owns keyboard focus.
+        let cursor=if focused && (!self.pointer.phone() || self.phone.focus>=1.) {self.pointer.app()} else {None};
+        self.displays.update(ctx,rect,matrix,(focused && screens_visible) || self.pointer.native(),cursor);
+        if self.pointer.panel().is_some_and(|i| if self.system_cursor() {
+            !self.displays.local(i) || self.seat!=Some(Object::Chair)
+        } else {!self.displays.ready(i)}) {
+            self.exit_monitor(ctx);
+            self.wheel = None;
+        }
+        let (_,centre,half)=self.resident.volume(self.interactions.frame.as_deref());
+        let agent=matrix*centre.extend(1.);
+        let visible=!editing && (self.carry.is_some() || (agent.w > -0.75 && agent.x.abs()<agent.w+1.85
+            && agent.y.abs()<agent.w+2.55 && self.home.sightline(view_eye,centre,half)));
+        // Hands, held props and staged actions can still depend on off-camera anchors.
+        let animate = visible || self.hand.is_some() || self.carry.is_some() || self.drink.service.is_some()
+            || self.interactions.reserved() || self.busy_hand() || self.hammer.is_some();
+        // Picking uses the previous pose. Include the reach of an outstretched
+        // arm and a sprint step before switching to the exact CPU surface.
+        let distance = ((self.eye - centre).abs() - half).max(Vec3::ZERO);
+        let distant = distance.length_squared() > (self.settings.reach_m + 1.05).powi(2)
+            && self.hand.is_none() && self.carry.is_none() && self.hammer.is_none();
+        RoomView { rect, view_eye, matrix, visible, animate, distant, active, tv_input, overlay, panel, menu }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, view: RoomView, model: &Model,
+        surface: Option<render::Surface<'_>>, turn: f32, dt: f32, change: Option<&mut super::avatar_change::Change>)
+        -> Option<egui::Pos2> {
+        let RoomView { rect, view_eye, matrix, visible, active, tv_input, overlay, panel, menu, .. } = view;
+        let ctx = ui.ctx();
+        let editing = self.decor.visible;
         let transform = self.avatar_transform(model,turn);
+        self.body_space.update(model,transform,self.eye);
+        self.slosh(dt);
+        self.tick_smoke(dt);
+        let right=self.rotation()*Vec3::X;
         self.drink.aligned=self.drink.service.is_some() && self.pour_aligned(model,transform);
         let pouring=self.drink.service.filter(|s| self.drink.aligned && (0.81..2.53).contains(&s.pour)).map(|_| self.cup());
         if let Some(a)=&mut self.audio {
             a.listener(self.eye,right);
             a.ambience(self.settings.hour.unwrap_or_else(render::hour),self.sash.abs(),self.curtain,&self.home,pouring,&self.water);
             self.speaker.update(&a.music);
-        }
-        let aspect = rect.aspect_ratio().max(0.1);
-        let fov = if self.pointer.panel().is_some() {
-            2.*((0.89/aspect).max(0.34)/(self.eye.z+2.596)).atan()
-        } else { self.settings.fov_degrees.to_radians() };
-        let editing=self.decor.visible;
-        let (view_eye,matrix)=if editing { self.decor.camera(rect) }
-            else if self.tv.visible && self.tv.lampa() { tv::camera(aspect) }
-            else { self.chess.camera(self.eye,self.rotation(),fov,aspect) };
-        if table_view && focused && !overlay { self.chess.input(ctx,rect,matrix); }
-        self.displays.update(ctx,rect,matrix,focused || self.pointer.native());
-        if self.pointer.panel().is_some_and(|i| !self.displays.ready(i)) {
-            self.exit_monitor(ctx);
-            self.wheel = None;
         }
         let camera = self.rotation();
         if let Some(hand) = &mut self.hand {
@@ -1456,22 +1556,13 @@ impl Room {
             }
         }
         if self.hand.as_ref().is_some_and(|h| !h.held && h.amount<=0.) { self.hand=None; }
-        let (_,centre,half)=self.resident.volume(self.interactions.frame.as_deref());
-        let agent=matrix*centre.extend(1.);
-        let visible=!editing && (self.carry.is_some() || (agent.w > -0.75 && agent.x.abs()<agent.w+1.85
-            && agent.y.abs()<agent.w+2.55 && self.home.sightline(view_eye,centre,half)));
         let backdrop=if editing { egui::Color32::from_rgb(33,38,47) } else { egui::Color32::from_rgb(112,160,197) };
         ui.painter().rect_filled(rect,0.,backdrop);
-        let water=self.renderer.paint(ui.painter(),rect,self,view_eye,matrix,model,transform,visible,surface,false);
+        let shutter=change.and_then(|c|c.room_shutter(ctx,model,transform,view_eye,self.resident.centre()))
+            .filter(|_|visible);
+        self.renderer.paint(ui.painter(),rect,self,view_eye,matrix,model,transform,visible,surface,false,shutter);
         if visible { render::censor(ui.painter(),rect,model,matrix*transform); }
         if active && !editing { self.placement_hud(ui.painter(),rect,matrix); }
-        let player=!editing && !self.chess.viewing() && !(self.tv.visible && self.tv.lampa()) &&
-            (self.interactions.settled() || self.sitting>0. || self.motion.is_some() || self.hand.is_some() || self.carry.is_some()
-            || self.hammer.is_some() || self.task_lamp.reach>0. || self.busy_hand());
-        self.renderer.paint_player(ui.painter(),rect,player,water);
-        if let Some(change) = change.filter(|_|visible) {
-            change.paint_room(ui.painter(), rect, model, matrix, transform, self.resident.centre());
-        }
         if editing {
             self.decor.panel(ui,rect,panel);
         } else if self.tv.visible {
@@ -1481,10 +1572,11 @@ impl Room {
             if !overlay { self.chess.hud(ui,rect); }
         } else if self.speaker.visible {
             if let Some(a)=&self.audio { self.speaker.panel(ui,rect,&a.music, panel); }
+        } else if self.pointer.phone() {
+            self.phone_hud(ui,rect);
         } else if self.pointer.panel().is_some() && self.wheel.is_none() {
             self.monitor_hud(ui,rect,matrix);
         } else { self.hud(ui, rect, active); }
-        ctx.request_repaint_after(Duration::from_millis(if focused { 16 } else if self.pointer.native() { 32 } else { 150 }));
         if menu { self.menu_cursor } else { None }
     }
 }

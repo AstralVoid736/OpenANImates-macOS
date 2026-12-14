@@ -10,6 +10,9 @@ uniform mat4 chessBoard, chessLid;
 uniform vec4 men[32];
 uniform int pieceBase;
 uniform vec4 lounge, opponent, liquid, serving, smoking, props;
+uniform float roomSash; // signed displacement in metres, lounge.z remains the wind factor
+uniform vec3 eye;
+uniform vec4 smokeTrail[13];
 uniform vec4 home;
 uniform vec4 throwMotion; // hood yaw, pitch, loose-edge lag, signed shoulder pressure
 uniform vec4 guestRows[21]; // centre, half-width, arch. First w is the pull.
@@ -23,6 +26,8 @@ uniform vec4 splashes[2];
 uniform bool southStage;
 uniform float roomTime, packFold;
 uniform mat4 remoteModel;
+uniform mat4 phoneModel;
+uniform vec4 phoneState;
 uniform mat4 lampArm, deskLamp;
 uniform vec4 computer, buttons;
 uniform vec4 lights, joints, contact, freeContact, drawers, seated;
@@ -107,43 +112,51 @@ vec3 wrapThrow(vec2 st) {
     return p;
 }
 
-// One open shawl, from one free corner over the crown to the other.
-// Raise the back past eye height before drawing the loose edge forward.
+// Both lapels ride outside the torso sheet. Each one stays on its own
+// half of the ellipse, even under pressure or when the head turns.
 vec3 shawl(vec2 st){
     float u=2.*st.x-1., v=st.y, side=sign(u);
     float hips=.72+seated.y;
     float q=min(1.,2.*abs(u)), end=max(0.,2.*abs(u)-1.);
+    float rise=smoothstep(1.,2.,home.z);
+    float spread=smoothstep(.47,1.,rise);
     float hood=clamp(home.z-2.,0.,1.);
     float lift=smoothstep(.02,.81,hood);
     float over=mix(smoothstep(.62,1.,hood),1.,smoothstep(.48,1.,q));
     float a=1.5707963*q, x=sin(a);
     float bow=cos(a)*(1.+.38*x*x);
-    vec3 p=vec3(side*.183*(1.+.095*q)*x,
-        hips+.487+bow*mix(.042,.327-.050*v*v*v*v,lift),
-        mix(.160-.078*v-.067*q,.149-.407*v+.045*q,over));
-    // The two hems cross at different depths and end at unequal heights.
-    float crossOver=smoothstep(.01,1.,end), loose=sin(3.141593*end);
-    p.x+=side*(.050*loose-(.015+.333*v)*crossOver);
-    p.y-=(.270+.062*v+.022*side)*end-.040*loose*(1.-v);
-    p.z=mix(p.z,.016-.251*sin(1.5707963*v)-.014*side*v,crossOver)
-        -.029*loose*smoothstep(.31,.82,v);
+    float loose=sin(3.141593*end);
     float pressure=max(0.,side*throwMotion.w)*smoothstep(.54,1.,q)*(1.-end);
-    p.xy-=vec2(side*.018,.037)*pressure;
     float crease=.006*sin(23.*u+4.*v+throwMotion.z)+.003*cos(39.*u-6.*v);
+    float angle=mix(2.42,.95,v)-(.799+.021*side)*smoothstep(.01,1.,end);
+    vec2 arc=vec2(sin(angle),-cos(angle));
+    vec2 rim=vec2(.293-.013*pressure,.220)+crease+.008*loose;
+    rim*=arc;
+    rim.y-=.014;
+    float front=mix(.162-.077*v,.149-.407*v,over);
+    vec3 p=vec3(side*rim.x*x,hips+.508+bow*mix(.047,.306-.050*v*v*v*v,lift),
+        mix(front,rim.y,x*x));
+    p.y-=(.254+.068*v+.016*side)*end-.028*loose*(1.-v)+.037*pressure;
     p.y+=crease+.004*sin(3.141593*smoothstep(.90,1.,v));
-    p.z+=crease+.009*loose*sin(15.*v+4.*end)+.018*throwMotion.z*end;
-    float follow=lift*(1.-smoothstep(.58,1.,q));
-    vec3 pivot=vec3(0.,hips+.622,-.022);
-    p-=pivot;
-    p.yz=bend(throwMotion.y*follow)*p.yz;
-    p.xz=bend(-throwMotion.x*follow)*p.xz;
-    p+=pivot;
+    // Shear the free crown, not the anchored skirt of the hood. A rigid
+    // yaw with a fading angle turned the inner rows back through the hems.
+    float follow=lift*(1.-x*x);
+    p.x-=follow*clamp(throwMotion.x*(front+.022),-.074,.074);
+    p.y-=follow*throwMotion.y*(front+.022)*.67;
     if(home.z<2.){
         vec3 folded=wrapThrow(vec2(.02+.96*st.x,(.410+.131*v)/throwSpan()));
-        folded.y+=.011;
-        float rise=smoothstep(1.,2.,home.z);
-        p=mix(folded,p,rise);
-        p.x+=side*.069*sin(3.141593*rise)*q;
+        folded.y+=.014;
+        float liftFront=smoothstep(0.,.56,rise);
+        vec3 raised=vec3(.31*sin(1.54*u),hips+.526+.048*v,
+            -.235+.176*(1.-cos(1.54*u))-.04*v);
+        p=mix(mix(folded,raised,liftFront),p,spread);
+        // Keep the loose points outside the chest while passing the collar.
+        vec2 radius=vec2(.280,.204);
+        vec2 ring=(p.xz+vec2(0.,.014))/radius;
+        float d=length(ring);
+        float guard=smoothstep(.105,.157,p.y-hips)*(1.-smoothstep(.492,.513,p.y-hips))
+            *(1.-smoothstep(.82,1.,spread));
+        p.xz+=radius*ring*(max(0.,1.-d)*guard/max(d,.001));
     }
     return p;
 }
@@ -342,7 +355,22 @@ void main(){
                 N.yz=bend(angle+tip)*N.yz;
             }
         }
-        if(part==53 || thumb){
+        if((part==53 || thumb) && contact.z<0.){
+            // Same palm as the remote, wider and flatter around the phone.
+            // In landscape, keep the curled fingertips off the glass.
+            float closeup=clamp(-contact.z-1.,0.,1.);
+            p.x*=1.22;
+            p.y*=.71;
+            p.z+=.017;
+            if(thumb){
+                float tuck=1.-smoothstep(.012,.051,point.z);
+                p.x+=(.011+.021*closeup)*tuck;
+                p.z+=.011*tuck;
+            }else{
+                p.x-=(.003+.012*closeup)*smoothstep(.010,.022,-point.x);
+            }
+            N=normalize(N/vec3(1.22,.71,1.));
+        }else if(part==53 || thumb){
             // Pivot at the thumb base. Slide the whole grip along the remote
             // for the part of the button travel the thumb cannot reach.
             vec2 pivot=vec2(.042,.057);
@@ -401,12 +429,14 @@ void main(){
             N.xz-=pressure*.32*seat*offset;
         }
     }else if(part==26 || part==27 || part==28){
+        float side=(part==26 || (part==28 && point.z < -1.6))?1.:-1.;
         if(part==28){
-            vec2 pivot=vec2(1.59,-1.587);
-            p.yz=pivot+bend(lounge.w*1.50)*(p.yz-pivot);
-            N.yz=bend(lounge.w*1.50)*N.yz;
+            vec2 pivot=vec2(1.55,-1.6-side*.818);
+            mat2 turn=bend(side*max(0.,side*lounge.w)*1.5);
+            p.yz=pivot+turn*(p.yz-pivot);
+            N.yz=turn*N.yz;
         }
-        p.z+=.893*(part==26?max(lounge.z,0.):min(lounge.z,0.));
+        p.z+=side*max(0.,side*roomSash);
     }else if(part==29){
         if(liquid.w==0.){ gl_Position=vec4(0.,0.,2.,1.); world=vec3(0.); return; }
         // Keep the plane level in world space. Trim the dry side against
@@ -471,15 +501,18 @@ void main(){
         p=(item*vec4(p,1.)).xyz;
         N=mat3(item)*N;
     }else if(part>=36 && part<=38){
-        if(smoking.x<=0. || (part==38 && smoking.y<=0.)){
+        if(part!=38 && smoking.x<=0.){
             gl_Position=vec4(0.,0.,2.,1.); world=vec3(0.); return;
         }
         if(part==38){
-            float v=uv.y;
-            vec3 tip=(cigarette*vec4(0.,0.,-smoking.x,1.)).xyz;
-            p+=tip;
-            p.x+=v*(.036*sin(8.*v-roomTime*1.8)+.112*abs(lounge.z)*v);
-            p.z+=v*.049*cos(9.*v-roomTime*1.47);
+            float row=clamp(uv.y,0.,1.)*12.;
+            int i=min(int(row),11);
+            vec4 centre=mix(smokeTrail[i],smokeTrail[i+1],row-float(i));
+            vec3 tangent=smokeTrail[min(i+2,12)].xyz-smokeTrail[max(i-1,0)].xyz;
+            vec3 across=cross(tangent,eye-centre.xyz);
+            across=dot(across,across)>1e-9?normalize(across):vec3(1.,0.,0.);
+            p=centre.xyz+across*(uv.x-.5)*(.009+.065*uv.y);
+            visibility.x=centre.w;
         }else{
             if(part==36) p.z=-min(-p.z,.021)+min(0.,p.z+.021)*(smoking.x-.021)/.065;
             else p.z+=.086-smoking.x;
@@ -496,6 +529,10 @@ void main(){
         mat2 spin=bend(computer.z);
         p.xy=hub+spin*(p.xy-hub);
         N.xy=spin*N.xy;
+    }else if(part==94){
+        if(phoneState.x<0.){gl_Position=vec4(0.,0.,2.,1.);world=vec3(0.);return;}
+        p=(phoneModel*vec4(p,1.)).xyz;
+        N=mat3(phoneModel)*N;
     }else if(part==52){
         if(kind==9) kind=39;
         // Keep the coloured caps and printed symbols legible in a dark room.
@@ -720,6 +757,4 @@ void main(){
     }
     world=p;
     gl_Position=vp*vec4(p,1.);
-    // Keep the raised remote and its fingers together in front of nearby furniture.
-    if(part>=52 && part<=54 && contact.x==53.) gl_Position.z-=.54*gl_Position.w*contact.z;
 }

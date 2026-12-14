@@ -88,13 +88,14 @@ def box(pos, size, mat, bevel=0, rot=None, segments=3):
             wide,tall=(b-a).length,(d-a).length
             if min(wide,tall)>.046 and wide*tall>.018 and (a+c-b-d).length<.00005:
                 step=.085
-                if group in ("Shell","Rug","HallShell","HallFloor","Roof","BathShell","EntryShell"):
+                base=group.partition("@")[0]
+                if base in ("Shell","Rug","HallShell","BedroomFloor","HallFloor","Roof","BathShell","BathFloor","EntryShell","EntryFloor"):
                     step=.185 if mat.startswith("plaster.") else .115
-                    if group in ("HallFloor","Roof"): step=.165
-                if group=="Desk" and abs(a.y-.78)<.0001 and abs(c.y-.78)<.0001: step=.029
-                if group=="Desk" and mat.startswith("fabric."): step=.038
+                    if base in ("HallFloor","Roof"): step=.165
+                if base=="Desk" and abs(a.y-.78)<.0001 and abs(c.y-.78)<.0001: step=.029
+                if group=="DeskShared" and mat.startswith("fabric."): step=.038
                 mid=(a+c)*.5
-                if (group=="Shell" and (mid.y<-.01 or mid.y>3.001 or abs(mid.x)>2.98 or abs(mid.z)>2.98)):
+                if (group in ("Shell","BedroomFloor") and (mid.y<-.01 or mid.y>3.001 or abs(mid.x)>2.98 or abs(mid.z)>2.98)):
                     remaining.append(face)
                     continue
                 nu,nv=ceil(wide/step),ceil(tall/step)
@@ -249,7 +250,7 @@ stitch = "solid.efca8a"
 
 # The scripts share the same metre-space construction helpers, palettes and mesh accumulator.
 for script in ("workstation","tower","upholstery","architecture","theatre","hands","lounge","props","lighting","chess",
-               "hall","sofa","kitchen","bathroom"):
+               "hall","sofa","kitchen","bathroom","finishes"):
     source = HERE / (script+".py")
     exec(compile(source.read_text(),str(source),"exec"))
 

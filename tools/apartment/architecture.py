@@ -1,4 +1,4 @@
-part("Shell")
+part("BedroomFloor")
 # Floorboards cut to a staggered bond, cap rails, baseboards and an actual window opening.
 box((0,-.071,0),(6,.06,6),walnut)
 for i in range(27):
@@ -53,6 +53,7 @@ for face,a,b,tone in (("west",-.51,2.911,"solid.d5ded0"),
     n=len(xs)
     panels=[(j,j+1,j+1+n,j+n) for row in range(len(ys)-1) for j in range(row*n,(row+1)*n-1)]
     if face!="east": panels=[q[::-1] for q in panels]
+    part("DadoPanels")
     geometry([dado(x,y) for y in ys for x in xs],panels,tone)
     part("DadoTrim")
     trim_panel((a+b)*.5,.837,span,.057,.015,.029,ivory,.007)
@@ -71,8 +72,9 @@ for y,thickness in ((2.817,.007),(2.899,.014)):
 # Double track sliding window. Each leaf has a bead, gasket and a separate pane.
 for y in (.76,2.52):
     box((-2.936,y,-1.6),(.194,.079,2.16),ash,.012)
-    for x in (-2.966,-2.899):
+    for x,stop in ((-2.988,-.876),(-2.899,-2.324)):
         box((x,y+(.043 if y<1 else -.043),-1.6),(.014,.011,1.98),silver,.003)
+        box((x,y+(.067 if y<1 else -.067),stop),(.041,.045,.037),petrol,.005)
 box((-2.866,.71,-1.6),(.244,.061,2.19),ivory,.014)
 for z in (-2.611,-.589):
     box((-2.941,1.64,z),(.16,1.76,.061),ivory,.01)
@@ -83,7 +85,7 @@ for z in (-2.611,-.589):
 for z in (-2.34,-.86):
     arc([(-2.925,.57,z),(-2.92,.652,z),(-2.78,.626,z),(-2.78,.68,z)],.009,walnut,12,20)
 box((-2.744,.71,-1.6),(.01,.012,2.141),ash,.003)
-for i, (x,z) in enumerate(((-2.965,-2.084),(-2.899,-1.116))):
+for i, (x,z) in enumerate(((-2.988,-2.084),(-2.899,-1.116))):
     part(f"Sash{i}")
     for side in (-1,1):
         box((x,1.64,z+.471*side),(.052,1.672,.054),ivory,.005)
@@ -92,18 +94,19 @@ for i, (x,z) in enumerate(((-2.965,-2.084),(-2.899,-1.116))):
         box((x+.018,1.64+.784*side,z),(.012,.012,.887),walnut,.003)
     box((x,2.164,z),(.038,.03,.891),ivory,.005)
     quad([(x,2.43,z-.446),(x,2.43,z+.446),(x,.85,z+.446),(x,.85,z-.446)],"glass.b3e2ec")
-    pull=z+.471*(1 if i==0 else -1)
-    box((x+.028,1.405,pull),(.007,.184,.042),petrol,.003)
-    if i:
-        arc([(x+.03,1.34,pull),(x+.081,1.34,pull),(x+.081,1.47,pull),(x+.03,1.47,pull)],.008,gold)
-    else:
-        box((x+.032,1.405,pull),(.005,.145,.024),gold,.002)
+    # A trailing grip stays exposed on the outer leaf even at the stop.
+    side=1 if i==0 else -1
+    pull=z-.334*side
+    for h in (1.34,1.47,1.55):
+        box((x+.022,h,z-.398*side),(.018,.035,.16),ivory,.004)
+    box((x+.033,1.436,pull),(.01,.267,.042),petrol,.004)
+    arc([(x+.036,1.34,pull),(x+.073,1.34,pull),(x+.073,1.47,pull),(x+.036,1.47,pull)],.009,gold)
     for h in (1.326,1.484):
-        tube([(x+.031,h,pull),(x+.034,h,pull)],.005,silver,12)
-part("Latch")
-tube([(-2.875,1.59,-1.587),(-2.849,1.59,-1.587)],.026,petrol,22)
-box((-2.843,1.59,-1.618),(.014,.023,.086),gold,.006)
-bulb((-2.835,1.59,-1.587),(.008,.009,.009),silver,14,7)
+        tube([(x+.038,h,pull),(x+.042,h,pull)],.005,silver,12)
+    tube([(x+.038,1.55,pull),(x+.055,1.55,pull)],.019,petrol,22)
+    part("Latch")
+    box((x+.061,1.55,pull+.024*side),(.013,.018,.068),gold,.005)
+    bulb((x+.069,1.55,pull),(.006,.007,.007),silver,14,7)
 part("Shell")
 tube([(-2.725,2.683,-2.806),(-2.725,2.683,-.394)],.021,gold,16)
 for z in (-2.806,-.394):
@@ -225,6 +228,7 @@ for y in (.043,2.255):
     box((2.111,y,1.67),(.224,.086 if y<1 else .048,2.044),walnut,.004)
     for x in (2.066,2.167):
         box((x,.087 if y<1 else 2.229,1.67),(.045,.006,2.04),gold,.002)
+part("WardrobeShared")
 for y in (.136,.713,1.231):
     for k in range(3):
         y0=y+.056+k*.112

@@ -34,7 +34,7 @@ impl IdleKey {
 }
 
 pub(super) struct Prepared {
-    geometry: std::cell::RefCell<Option<(crate::profile::LightingSettings, Rect, Arc<super::surface_gl::Geometry>)>>,
+    geometry: std::cell::RefCell<Option<(crate::profile::LightingSettings, Rect, View, Arc<super::surface_gl::Geometry>)>>,
     pub input: std::cell::OnceCell<std::sync::Arc<[Rect]>>,
     pub model: Model,
     pub shadow: Arc<egui::Mesh>,
@@ -44,6 +44,30 @@ pub(super) struct Prepared {
     last_hit: (Option<Pos2>, Option<Option<Target>>),
 }
 impl Prepared {
+    pub fn geometry(
+        &self,
+        assets: &super::surface_gl::Assets,
+        view: View,
+        rect: Rect,
+        lighting: crate::profile::LightingSettings,
+        room: Option<super::surface_gl::RoomView>,
+    ) -> Arc<super::surface_gl::Geometry> {
+        let mut slot = self.geometry.borrow_mut();
+        if let Some((l, r, v, g)) = slot.as_ref() {
+            if *l == lighting && *r == rect && *v == view && g.room == room {
+                return g.clone();
+            }
+        }
+        let geometry = Arc::new(match room {
+            None => super::surface_gl::Geometry::new(&self.model, &self.faces, assets, view, rect, lighting),
+            Some(room) => super::surface_gl::Geometry::with_room(
+                &self.model, &[], assets, view, rect, lighting, Some(room),
+            ),
+        });
+        *slot = Some((lighting, rect, view, geometry.clone()));
+        geometry
+    }
+
     pub fn paint_gl(
         &self,
         painter: &egui::Painter,
@@ -55,23 +79,7 @@ impl Prepared {
         lighting: crate::profile::LightingSettings,
     ) {
         if !self.shadow.is_empty(){painter.add(egui::Shape::Mesh(self.shadow.clone()));}
-        let geometry = {
-            let mut slot = self.geometry.borrow_mut();
-            let reuse = slot
-                .as_ref()
-                .filter(|(l, r, _)| *l == lighting && *r == rect)
-                .map(|(_, _, g)| g.clone());
-            match reuse {
-                Some(g) => g,
-                None => {
-                    let g = Arc::new(super::surface_gl::Geometry::new(
-                        &self.model, &self.faces, assets, view, rect, lighting,
-                    ));
-                    *slot = Some((lighting, rect, g.clone()));
-                    g
-                }
-            }
-        };
+        let geometry = self.geometry(assets, view, rect, lighting, None);
         painter.add(egui::Shape::Callback(renderer.callback(rect,corner_radius,geometry,assets.clone())));
         for mask in &self.masks{super::scene::censor_bar(painter,*mask);}
     }
@@ -88,8 +96,23 @@ impl Prepared {
         }
     }
 }
+// egui subtracts predicted_dt from delays. Here the deadline already accounts for
+// time spent in the frame, so asking for 16 ms directly would wake immediately.
+pub(super) fn wake_after(ctx: &egui::Context, wait: Duration) {
+    let prediction = ctx.input(|i| Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default());
+    ctx.request_repaint_after(wait.saturating_add(prediction));
+}
+
 #[derive(Default)]
 pub(super) struct FrameCache {
+    deadline: Option<Instant>,
+    early: bool,
+    pub gpu_allowed: bool,
+    last_pose: Option<(Option<View>, Option<u64>, crate::Outfit, bool, usize)>,
+    #[cfg(feature = "desktop")]
+    last_pose_ms: u64,
+    #[cfg(feature = "desktop")]
+    hidden: bool,
     skirt: super::skirt::Simulation,
     grab: super::rig::grab::Grab,
     stir: super::skirt::Stir,
@@ -99,6 +122,36 @@ pub(super) struct FrameCache {
     prev: Option<Prepared>,
 }
 impl FrameCache {
+    pub fn begin_tick(&mut self, now: Instant, hz: u32) {
+        let period = Duration::from_secs_f64(1. / f64::from(hz));
+        self.early = self.deadline.is_some_and(|t| t > now + Duration::from_micros(500) && t <= now + period);
+        if !self.early {
+            // Maintain cadence across small wakeup delays, never catch up a backlog.
+            let base = self.deadline.filter(|&t| t <= now + Duration::from_micros(500)
+                && now.saturating_duration_since(t) < period / 2).unwrap_or(now);
+            self.deadline = Some(base + period);
+        }
+    }
+
+    pub fn due(&self) -> bool { !self.early }
+
+    #[cfg(feature = "desktop")]
+    pub fn room_budget(&mut self, hidden: bool, now: u64) {
+        // Keep cloth and anchors ticking out of view. Never show an old pose
+        // on the first frame back, even if a mouse event woke the window early.
+        if hidden {
+            self.early |= now.saturating_sub(self.last_pose_ms) < 100;
+        } else if self.hidden {
+            self.early = false;
+        }
+        self.hidden = hidden;
+    }
+
+    pub fn schedule(&self, ctx: &egui::Context) {
+        let wait = self.deadline.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+        wake_after(ctx, wait);
+    }
+
     pub fn last_model(&self) -> Option<&Model> { self.prev.as_ref().map(|frame| &frame.model) }
 
     pub fn skirt_active(&self) -> bool { self.skirt.enabled() && self.skirt.active() }
@@ -236,7 +289,19 @@ impl FrameCache {
                 || rig.speech != super::SpeechPose::default(),
         );
         let mut times = [Duration::ZERO; 4];
-        if key.is_none() || self.key != key || self.prev.is_none() {
+        // A room camera moves independently from the avatar. Desktop projections
+        // on the other hand must be refreshed when the view changes.
+        let stamp = (rig.room_pose.is_none().then_some(view), state.events().back().map(|e| e.seq),
+            state.outfit, state.censor(), rig as *const Rig as usize);
+        let direct = self.gpu_allowed && rig.fragments.is_some() && cursor.is_none();
+        let gpu = direct && rig.gpu_skin.is_some() && nylon.is_some();
+        let need_cpu = !gpu && self.prev.as_ref().is_some_and(|p| p.model.gpu_skin.is_some());
+        if self.prev.is_none() || need_cpu || self.key != key || self.last_pose != Some(stamp)
+            || (key.is_none() && self.due())
+        {
+            self.last_pose = Some(stamp);
+            #[cfg(feature = "desktop")]
+            { self.last_pose_ms = state.now(); }
             let batches = self.prev.take().map(|p| p.meshes).unwrap_or_default();
             let mut model = if let Some(nylon) = nylon {
                 self.grab.set(super::rig::grab::Input {
@@ -244,7 +309,7 @@ impl FrameCache {
                     pixels: rig.pixels(view.scale),
                     now_ms: state.now(),
                 });
-                rig.frame_interactive(clip, state, reach, sample, nylon, &mut self.skirt, &mut self.grab)
+                rig.frame_interactive(clip, state, reach, sample, nylon, &mut self.skirt, &mut self.grab, gpu)
             } else {
                 rig.frame_motion(clip, state, reach, sample)
             };
@@ -257,7 +322,7 @@ impl FrameCache {
             // The apartment builds camera geometry only for visible actors. Its
             // picking path reprojects the current model on the press itself.
             let room=rig.room_pose.is_some();
-            let faces = if room {
+            let faces = if room || direct {
                 Vec::new()
             } else if rig.fragments.is_some() {
                 view.project_gl(&model)
@@ -287,6 +352,11 @@ impl FrameCache {
             ];
         }
         let frame = self.prev.as_mut().unwrap();
+        if !direct && rig.room_pose.is_none() && rig.fragments.is_some()
+            && frame.faces.is_empty() && !frame.model.faces.is_empty()
+        {
+            frame.faces = view.project_gl(&frame.model);
+        }
         if frame.last_hit.0 != cursor {
             frame.last_hit = (
                 cursor,
