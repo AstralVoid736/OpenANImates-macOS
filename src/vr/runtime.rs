@@ -1,13 +1,12 @@
 use super::{
-    glow,
-    graphics::{self, Graphics},
-    xr, Duration, Instant, Phase, Result, Step,
+    graphics::Graphics,
+    lifecycle::{Backend, Event},
+    xr, Result,
 };
 
 const STEREO: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
 
 pub(super) struct Runtime {
-    pub(super) phase: Phase,
     blend: xr::EnvironmentBlendMode,
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<xr::OpenGL>,
@@ -18,7 +17,7 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn new(gl: &glow::Context) -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let entry = xr::Entry::linked(&())?;
         if !entry.enumerate_extensions()?.khr_opengl_enable {
             return Err("Runtime lacks XR_KHR_opengl_enable".into());
@@ -51,20 +50,11 @@ impl Runtime {
             .or_else(|| modes.first().copied())
             .ok_or("No stereo blend mode")?;
         let req = instance.graphics_requirements::<xr::OpenGL>(system)?;
-        let graphics = Graphics::new(gl, req.min_api_version_supported)?;
-        let (session, waiter, stream) = {
-            let _guard = graphics.bind()?;
-            let (h_dc, h_glrc) = graphics::current_handles()?;
-            // Both handles belong to the current WGL context retained by Graphics or eframe.
-            unsafe {
-                instance.create_session::<xr::OpenGL>(
-                    system,
-                    &xr::opengl::SessionCreateInfo::Windows { h_dc, h_glrc },
-                )?
-            }
-        };
+        let graphics = Graphics::new(req.min_api_version_supported)?;
+        // The session is dropped before its thread-local WGL binding.
+        let (session, waiter, stream) =
+            unsafe { instance.create_session::<xr::OpenGL>(system, &graphics.binding())? };
         Ok(Self {
-            phase: Phase::Waiting,
             blend,
             waiter,
             stream,
@@ -73,61 +63,43 @@ impl Runtime {
             graphics,
         })
     }
-
-    pub(super) fn tick(&mut self, toggle: bool) -> Result<bool> {
-        let _guard = self.graphics.bind()?;
+}
+impl Backend for Runtime {
+    type Error = xr::sys::Result;
+    fn poll(&mut self) -> std::result::Result<Option<Event>, Self::Error> {
+        self.graphics.pump();
         let mut buffer = xr::EventDataBuffer::new();
         while let Some(event) = self.instance.poll_event(&mut buffer)? {
-            let state = match event {
-                xr::Event::InstanceLossPending(_) => {
-                    self.phase = Phase::Waiting;
-                    return Ok(false);
-                }
-                xr::Event::SessionStateChanged(e) => e.state(),
-                _ => continue,
-            };
-            eprintln!("OpenXR: {state:?}");
-            match self.phase.event(state) {
-                Step::Start => {
-                    self.session.begin(STEREO)?;
-                    self.phase = Phase::Running;
-                }
-                Step::End => {
-                    self.phase = Phase::Waiting;
-                    self.session.end()?;
-                    return Ok(false);
-                }
-                Step::Close => {
-                    self.phase = Phase::Waiting;
-                    return Ok(false);
+            use xr::SessionState as S;
+            match event {
+                xr::Event::InstanceLossPending(_) => return Ok(Some(Event::Lost)),
+                xr::Event::SessionStateChanged(e) => {
+                    eprintln!("OpenXR: {:?}", e.state());
+                    match e.state() {
+                        S::READY => return Ok(Some(Event::Ready)),
+                        S::STOPPING => return Ok(Some(Event::Stopping)),
+                        S::EXITING | S::LOSS_PENDING => return Ok(Some(Event::Lost)),
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
         }
-        let now = Instant::now();
-        match self.phase.control(toggle, now) {
-            Step::RequestExit => {
-                self.session.request_exit()?;
-                self.phase = Phase::Exiting(now + Duration::from_secs(2));
-            }
-            Step::Close => return Ok(false),
-            _ => {}
-        }
-        if self.phase != Phase::Waiting {
-            // Complete each frame even when no projection layer is available yet.
-            let frame = self.waiter.wait()?;
-            self.stream.begin()?;
-            self.stream
-                .end(frame.predicted_display_time, self.blend, &[])?;
-        }
-        Ok(true)
+        Ok(None)
     }
-}
-
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        if self.phase == Phase::Running {
-            let _ = self.session.request_exit();
-        }
+    fn begin(&mut self) -> std::result::Result<(), Self::Error> {
+        self.session.begin(STEREO).map(|_| ())
+    }
+    fn end(&mut self) -> std::result::Result<(), Self::Error> {
+        self.session.end().map(|_| ())
+    }
+    fn request_exit(&mut self) -> std::result::Result<(), Self::Error> {
+        self.session.request_exit()
+    }
+    fn frame(&mut self) -> std::result::Result<(), Self::Error> {
+        let frame = self.waiter.wait()?;
+        self.stream.begin()?;
+        self.stream
+            .end(frame.predicted_display_time, self.blend, &[])
     }
 }

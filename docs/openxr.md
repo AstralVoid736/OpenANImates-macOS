@@ -23,11 +23,28 @@ In this Windows build, F9 is reserved for XR inside the apartment. The existing
 voice shortcut remains available outside the apartment and in normal desktop
 builds. Right Alt still follows the voice settings.
 
+## Session ownership
+
+One worker owns the OpenXR instance, session and a private hidden WGL window.
+It never borrows the desktop context. The first successful frame confirms
+startup. Before READY the worker sleeps up to 32 ms between polls and wakes
+on commands. F9 or leaving the room cancels startup or requests exit once.
+During shutdown the worker continues submitting frames until STOPPING, then
+ends the session. Closing the application requests immediate teardown.
+
+The connection budget is 30 seconds and the graceful exit budget is 2 seconds.
+These limits cannot interrupt a blocked native call. The desktop stays usable
+and prevents another worker from starting until the previous one finishes.
+If the runtime never returns, restart the application to retry XR.
+
 ## Regression checks
 
-- Run `cargo test --locked --profile room-dev --features desktop --lib` and
-  repeat with `--features vr` on Windows. The desktop dependency tree should
-  contain no OpenXR packages.
+- Run `cargo test --locked --profile room-dev --features vr --test openxr -- --include-ignored`
+  on Windows with an OpenGL driver. This includes a real WGL recreation test.
+  For portable protocol tests alone, run
+  `rustc --edition 2021 --test tests/openxr.rs -o target/xr-tests.exe`
+  and execute the resulting binary.
+- Check that `cargo tree --locked --features desktop` contains no OpenXR packages.
 - Start with VR off. Enter and leave the room without a headset. No OpenXR
   runtime should be contacted.
 - With an unavailable runtime, try startup and F9. Verify one error per attempt

@@ -1,0 +1,235 @@
+#[path = "../src/vr/driver.rs"]
+mod driver;
+#[path = "../src/vr/lifecycle.rs"]
+mod lifecycle;
+
+use driver::Driver;
+use lifecycle::{Backend, Event::*, Phase, SessionAction::*, EXIT_LIMIT, READY_LIMIT};
+use std::{
+    collections::VecDeque,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Mock {
+    events: VecDeque<lifecycle::Event>,
+    calls: Vec<&'static str>,
+    fail: Option<&'static str>,
+    gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+}
+impl Mock {
+    fn call(&mut self, name: &'static str) -> Result<(), &'static str> {
+        self.calls.push(name);
+        if self.fail == Some(name) {
+            Err(name)
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Backend for Mock {
+    type Error = &'static str;
+    fn poll(&mut self) -> Result<Option<lifecycle::Event>, Self::Error> {
+        self.call("poll")?;
+        Ok(self.events.pop_front())
+    }
+    fn begin(&mut self) -> Result<(), Self::Error> {
+        self.call("begin")
+    }
+    fn request_exit(&mut self) -> Result<(), Self::Error> {
+        self.call("exit")
+    }
+    fn end(&mut self) -> Result<(), Self::Error> {
+        self.call("end")
+    }
+    fn frame(&mut self) -> Result<(), Self::Error> {
+        if let Some((entered, release)) = self.gate.take() {
+            entered.send(()).unwrap();
+            release.recv_timeout(LIMIT).unwrap();
+            self.events.push_back(Stopping);
+        }
+        self.call("frame")
+    }
+}
+
+#[test]
+fn waiting_yields_and_cancel_beats_queued_ready() {
+    let now = Instant::now();
+    let mut m = Mock::default();
+    let mut phase = Phase::Waiting;
+    assert_eq!(phase.tick(&mut m, None, now), Ok(PollLater));
+    m.events.push_back(Ready);
+    assert_eq!(phase.tick(&mut m, Some(now + EXIT_LIMIT), now), Ok(Close));
+    assert_eq!(m.calls, ["poll"]);
+}
+
+#[test]
+fn graceful_stop_keeps_frames_until_stopping_even_at_deadline() {
+    let now = Instant::now();
+    let stop = Some(now + EXIT_LIMIT);
+    let mut phase = Phase::Waiting;
+    let mut m = Mock::default();
+    m.events.extend([Ready, Ready]);
+    assert_eq!(phase.tick(&mut m, None, now), Ok(NextFrame));
+    assert_eq!(phase.tick(&mut m, stop, now), Ok(PollAgain));
+    assert_eq!(phase.tick(&mut m, stop, now), Ok(NextFrame));
+    m.events.push_back(Stopping);
+    assert_eq!(phase.tick(&mut m, stop, now + EXIT_LIMIT), Ok(Close));
+    m.calls.retain(|c| *c != "poll");
+    assert_eq!(m.calls, ["begin", "exit", "end"]);
+}
+
+#[test]
+fn loss_and_timeout_do_not_end_without_stopping() {
+    let now = Instant::now();
+    for event in [Some(Lost), None] {
+        let mut m = Mock::default();
+        m.events.extend(event);
+        let mut phase = Phase::Exiting;
+        assert_eq!(phase.tick(&mut m, Some(now), now), Ok(Close));
+        assert_eq!(m.calls, ["poll"]);
+    }
+}
+
+#[test]
+fn native_errors_propagate_without_retry() {
+    let now = Instant::now();
+    for (name, event, mut phase) in [
+        ("poll", None, Phase::Waiting),
+        ("begin", Some(Ready), Phase::Waiting),
+        ("exit", None, Phase::Running),
+        ("end", Some(Stopping), Phase::Running),
+    ] {
+        let mut m = Mock {
+            fail: Some(name),
+            ..Default::default()
+        };
+        m.events.extend(event);
+        let stop = (name == "exit").then_some(now + EXIT_LIMIT);
+        assert_eq!(phase.tick(&mut m, stop, now), Err(name));
+        if name == "exit" {
+            assert_eq!(phase.tick(&mut m, stop, now), Ok(NextFrame));
+        }
+        assert_eq!(m.calls.iter().filter(|c| **c == name).count(), 1);
+    }
+}
+
+fn failed_start() -> Result<Mock, &'static str> {
+    Err("missing runtime")
+}
+fn await_error(d: &mut Driver) -> String {
+    let until = Instant::now() + LIMIT;
+    loop {
+        if let Err(e) = d.update(false, true, Instant::now(), failed_start) {
+            return e;
+        }
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn startup_once_then_manual_retry_propagates_frame_error() {
+    let mut d = Driver::default();
+    d.update(false, true, Instant::now(), failed_start).unwrap();
+    assert_eq!(await_error(&mut d), "missing runtime");
+    assert_eq!(
+        d.update(false, true, Instant::now(), failed_start),
+        Ok(None)
+    );
+    assert!(!d.active());
+    d.update(true, true, Instant::now(), || {
+        Ok::<_, String>(Mock {
+            events: [Ready].into(),
+            fail: Some("frame"),
+            ..Default::default()
+        })
+    })
+    .unwrap();
+    assert_eq!(await_error(&mut d), "frame");
+}
+
+fn blocked() -> (Driver, mpsc::Sender<()>) {
+    let (tx, entered) = mpsc::channel();
+    let (release, rx) = mpsc::channel();
+    let mut d = Driver::default();
+    d.update(true, false, Instant::now(), move || {
+        Ok::<_, String>(Mock {
+            events: [Ready].into(),
+            gate: Some((tx, rx)),
+            ..Default::default()
+        })
+    })
+    .unwrap();
+    entered.recv_timeout(LIMIT).unwrap();
+    (d, release)
+}
+
+#[test]
+fn blocked_first_frame_cannot_claim_readiness_or_spawn_second_session() {
+    let (mut d, release) = blocked();
+    let late = Instant::now() + READY_LIMIT;
+    assert_eq!(
+        d.update(false, false, late, failed_start),
+        Ok(Some("Headset connection timed out"))
+    );
+    assert!(d
+        .update(false, false, late + EXIT_LIMIT, failed_start)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        d.update(true, false, late + EXIT_LIMIT, failed_start),
+        Ok(Some("Waiting for the previous session to close"))
+    );
+    d.force_shutdown();
+    release.send(()).unwrap();
+    let until = Instant::now() + LIMIT;
+    while d.active() {
+        d.update(false, false, Instant::now(), failed_start)
+            .unwrap();
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn reentry_defers_autostart_until_previous_session_finishes() {
+    let (mut d, release) = blocked();
+    d.leave();
+    assert_eq!(
+        d.update(false, true, Instant::now(), failed_start),
+        Ok(None)
+    );
+    release.send(()).unwrap();
+    assert_eq!(await_error(&mut d), "missing runtime");
+}
+
+#[cfg(all(windows, feature = "vr"))]
+use openxr as xr;
+#[cfg(all(windows, feature = "vr"))]
+type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
+#[cfg(all(windows, feature = "vr"))]
+#[path = "../src/vr/graphics.rs"]
+mod graphics;
+
+#[cfg(all(windows, feature = "vr"))]
+#[test]
+#[ignore = "requires a Windows OpenGL driver"]
+fn wgl_reopens_on_worker_and_unbinds_on_drop() {
+    use windows_sys::Win32::Graphics::OpenGL::wglGetCurrentContext;
+    std::thread::spawn(|| {
+        for _ in 0..3 {
+            let g = graphics::Graphics::new(xr::Version::new(3, 3, 0)).unwrap();
+            let _ = g.binding();
+            g.pump();
+            assert!(!unsafe { wglGetCurrentContext() }.is_null());
+            drop(g);
+            assert!(unsafe { wglGetCurrentContext() }.is_null());
+        }
+    })
+    .join()
+    .unwrap();
+}

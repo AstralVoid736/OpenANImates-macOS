@@ -5643,7 +5643,7 @@ impl eframe::App for App {
         ));
         #[cfg(all(windows, feature = "vr"))]
         if self.window_mode == WindowMode::Game {
-            self.game.xr_update(ctx, _frame.gl().map(|gl| gl.as_ref()));
+            self.game.xr_update(ctx);
         }
         #[cfg(feature = "desktop")]
         let background_hz = if self.window_mode == WindowMode::Game {

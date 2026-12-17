@@ -1163,7 +1163,7 @@ impl Room {
 
     pub(super) fn leave(&mut self, ctx: &egui::Context) {
         #[cfg(all(windows, feature = "vr"))]
-        self.xr_shutdown();
+        self.xr.leave();
         self.stop_scene();
         self.chess.exit();
         self.apartment.suspend();
