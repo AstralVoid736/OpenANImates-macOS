@@ -1,5 +1,5 @@
-//! Color-only diagnostic on the worker's private, current WGL context.
-use super::{xr, Result};
+//! Stereo diagnostics on the worker's private, current WGL context.
+use super::{grid::Grid, xr, Result};
 use eframe::glow::{self, HasContext};
 use std::{io::Write, num::NonZeroU32, ptr};
 use windows_sys::{
@@ -12,12 +12,13 @@ use windows_sys::{
 
 pub(super) struct Diagnostic {
     gl: glow::Context,
+    grid: Option<Grid>,
     fbo: glow::NativeFramebuffer,
     failure: Option<(usize, u32, u32)>,
 }
 
 impl Diagnostic {
-    pub(super) fn new() -> Result<Self> {
+    pub(super) fn new(show_grid: bool) -> Result<Self> {
         // opengl32 is already linked. WGL only resolves extension / newer entry points.
         unsafe {
             let dll = GetModuleHandleW(w!("opengl32.dll"));
@@ -32,27 +33,48 @@ impl Diagnostic {
                     .map_or(ptr::null(), |f| f as *const _)
             });
             let fbo = gl.create_framebuffer()?;
-            Ok(Self {
+            let mut diagnostic = Self {
+                grid: None,
                 gl,
                 fbo,
                 failure: None,
-            })
+            };
+            if show_grid {
+                diagnostic.grid = Some(Grid::new(&diagnostic.gl)?);
+            }
+            Ok(diagnostic)
         }
     }
 
-    pub(super) fn clear(
+    pub(super) fn uses_camera(&self) -> bool {
+        self.grid.is_some()
+    }
+
+    pub(super) fn render(
         &mut self,
         eye: usize,
         texture: u32,
         extent: xr::Extent2Di,
         srgb: bool,
+        vp: glam::Mat4,
     ) -> xr::Result<()> {
         let error = xr::sys::Result::ERROR_RUNTIME_FAILURE;
         let texture = glow::NativeTexture(NonZeroU32::new(texture).ok_or(error)?);
         let gl = &self.gl;
         // Only the acquired image is attached. No references survive release_image.
         unsafe {
+            let depth = self
+                .grid
+                .as_mut()
+                .map(|grid| grid.depth(gl, eye, extent))
+                .transpose()?;
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::RENDERBUFFER,
+                depth,
+            );
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
                 glow::COLOR_ATTACHMENT0,
@@ -70,13 +92,23 @@ impl Diagnostic {
                 } else {
                     gl.disable(glow::FRAMEBUFFER_SRGB)
                 }
-                if eye == 0 {
-                    gl.clear_color(0.02, 0.12, 0.24, 1.0);
+                if let Some(grid) = &self.grid {
+                    grid.draw(gl, vp);
                 } else {
-                    gl.clear_color(0.24, 0.09, 0.02, 1.0);
+                    if eye == 0 {
+                        gl.clear_color(0.02, 0.12, 0.24, 1.0);
+                    } else {
+                        gl.clear_color(0.24, 0.09, 0.02, 1.0);
+                    }
+                    gl.clear(glow::COLOR_BUFFER_BIT);
                 }
-                gl.clear(glow::COLOR_BUFFER_BIT);
             }
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::RENDERBUFFER,
+                None,
+            );
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
                 glow::COLOR_ATTACHMENT0,
@@ -101,6 +133,9 @@ impl Drop for Diagnostic {
         // Wait for outstanding writes before destroying the runtime's swapchains.
         unsafe {
             self.gl.finish();
+            if let Some(grid) = self.grid.take() {
+                grid.destroy(&self.gl);
+            }
             self.gl.delete_framebuffer(self.fbo);
         }
         if let Some((eye, code, status)) = self.failure {

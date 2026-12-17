@@ -95,6 +95,11 @@ impl Graphics {
                 }
                 wglDeleteContext(gl.context);
                 gl.context = upgraded;
+                glGetIntegerv(0x821B, &mut major);
+                glGetIntegerv(0x821C, &mut minor);
+                if (major, minor) < (min.major() as i32, min.minor() as i32) {
+                    return Err(format!("OpenGL {major}.{minor} below required {min}").into());
+                }
             }
             Ok(gl)
         }

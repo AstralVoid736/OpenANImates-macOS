@@ -65,6 +65,10 @@ impl Tracking {
         })
     }
 
+    pub(super) fn origin(&self) -> Space {
+        self.origin
+    }
+
     pub(super) fn base(&self) -> &xr::Space {
         &self.base
     }

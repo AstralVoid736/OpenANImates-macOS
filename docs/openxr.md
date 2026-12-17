@@ -1,9 +1,8 @@
 # OpenXR session bring-up on Windows
 
 This stage exercises headset discovery, session lifetime and stereo presentation.
-The desktop draws the apartment. The headset receives a diagnostic projection
-with a muted blue left eye and an amber right eye. Use it briefly to verify eye
-order. Apartment rendering in the headset is a separate step.
+The desktop draws the apartment. The headset shows a stationary grid and
+three colored cubes. Apartment rendering in the headset is a separate step.
 
 ## Build and run
 
@@ -28,15 +27,31 @@ builds. Right Alt still follows the voice settings.
 
 After F9, check stderr for `OpenXR: first stereo projection submitted`. This
 indicates that the runtime accepted a frame with both eyes. The earlier
-session-running notice can also follow an empty frame. Briefly close each eye
-in turn to check the colors. Press F9 to stop, then repeat to check recreation.
+session-running notice can also follow an empty frame.
 
+Look roughly forward at startup. The first valid eye pair sets the horizontal
+origin and yaw. Looking straight up or down defers initial alignment. The
+grid has one-metre lines and half-metre subdivisions. From left to right,
+the orange, teal and blue cubes measure 0.5 m, 1 m and 1.5 m per side.
+Lean sideways to check parallax and turn your head to check that the scene
+stays fixed. Crouch to check the floor. STAGE uses the runtime floor. LOCAL
+assumes an initial eye height of 1.65 m for this diagnostic. Recentring the
+active reference space aligns the grid again at the announced change time.
+
+Set `OPENANIMATES_XR_COLORS=1` before launch to run the earlier flat-color
+test instead (blue left, amber right). Press F9 to stop and repeat to check
+resource recreation.
+
+- Camera matrices use the per-eye pose, including the runtime IPD, and an
+  asymmetric OpenGL projection with near/far planes at 0.025 and 80 metres.
+  Only rendering uses the tracking-to-world transform. The projection layer
+  retains the original OpenXR views and reference space.
 - Each eye uses a separate single-sample 2D color swapchain at its own
   recommended extent, with sRGB8 alpha preferred and RGBA8 as fallback.
 - Both views use the same predicted display time and reference space as head
   tracking. The projection preserves each eye's runtime pose and asymmetric FOV.
 - Each acquired image is waited on, attached to a worker-owned framebuffer,
-  cleared, detached, flushed and released. OpenXR owns the textures.
+  drawn, detached, flushed and released. OpenXR owns the textures.
   The acquired image index selects a texture. The array layer is always zero.
 - Skipped frames, invalid views and failed draws submit no layers. A draw error
   ends the session after frame cleanup. The worker waits indefinitely for an

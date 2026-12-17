@@ -1,4 +1,5 @@
 use super::{
+    camera::Camera,
     diagnostic::Diagnostic,
     frame::FrameTarget,
     graphics::Graphics,
@@ -15,6 +16,7 @@ pub(super) struct Runtime {
     submitted_stereo: bool,
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<xr::OpenGL>,
+    camera: Camera,
     diagnostic: Diagnostic,
     stereo: Stereo,
     tracking: Tracking,
@@ -58,19 +60,26 @@ impl Runtime {
             .or_else(|| modes.first().copied())
             .ok_or("No stereo blend mode")?;
         let req = instance.graphics_requirements::<xr::OpenGL>(system)?;
-        let graphics = Graphics::new(req.min_api_version_supported)?;
+        let grid = std::env::var("OPENANIMATES_XR_COLORS").as_deref() != Ok("1");
+        let min = req.min_api_version_supported;
+        let graphics = Graphics::new(if grid && (min.major(), min.minor()) < (3, 3) {
+            xr::Version::new(3, 3, 0)
+        } else {
+            min
+        })?;
         // The session is dropped before its thread-local WGL binding.
         let (session, waiter, stream) =
             unsafe { instance.create_session::<xr::OpenGL>(system, &graphics.binding())? };
         let config = instance.enumerate_view_configuration_views(system, STEREO)?;
         let stereo = Stereo::new(&session, &config)?;
         let tracking = Tracking::new(&session)?;
-        let diagnostic = Diagnostic::new()?;
+        let diagnostic = Diagnostic::new(grid)?;
         Ok(Self {
             blend,
             submitted_stereo: false,
             waiter,
             stream,
+            camera: Camera::default(),
             diagnostic,
             stereo,
             tracking,
@@ -88,6 +97,12 @@ impl Backend for Runtime {
         while let Some(event) = self.instance.poll_event(&mut buffer)? {
             use xr::SessionState as S;
             match event {
+                xr::Event::ReferenceSpaceChangePending(e)
+                    if self.diagnostic.uses_camera()
+                        && e.reference_space_type() == self.tracking.origin() =>
+                {
+                    self.camera.recenter(e.change_time())
+                }
                 xr::Event::InstanceLossPending(_) => return Ok(Some(Event::Lost)),
                 xr::Event::SessionStateChanged(e) => {
                     eprintln!("OpenXR: {:?}", e.state());
@@ -134,8 +149,18 @@ impl FrameTarget for Runtime {
         let Some(views) = super::swapchain::valid_views(flags, &views) else {
             return Ok(None);
         };
-        self.stereo
-            .draw(|eye, texture, extent, srgb| self.diagnostic.clear(eye, texture, extent, srgb))?;
+        let floor = self.tracking.origin() == xr::ReferenceSpaceType::STAGE;
+        let vp = if self.diagnostic.uses_camera() {
+            let Some(vp) = self.camera.matrices(&views, time, floor) else {
+                return Ok(None);
+            };
+            vp
+        } else {
+            [glam::Mat4::IDENTITY; 2]
+        };
+        self.stereo.draw(|eye, texture, extent, srgb| {
+            self.diagnostic.render(eye, texture, extent, srgb, vp[eye])
+        })?;
         Ok(Some(views))
     }
 

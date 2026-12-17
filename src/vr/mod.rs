@@ -4,10 +4,12 @@ use eframe::egui;
 use openxr as xr;
 use std::time::Instant;
 
+mod camera;
 mod diagnostic;
 mod driver;
 mod frame;
 mod graphics;
+mod grid;
 mod lifecycle;
 mod runtime;
 mod swapchain;

@@ -220,6 +220,14 @@ mod graphics;
 mod diagnostic;
 
 #[cfg(all(windows, feature = "vr"))]
+#[path = "../src/vr/camera.rs"]
+mod camera;
+
+#[cfg(all(windows, feature = "vr"))]
+#[path = "../src/vr/grid.rs"]
+mod grid;
+
+#[cfg(all(windows, feature = "vr"))]
 #[path = "../src/vr/swapchain.rs"]
 mod swapchain;
 
@@ -257,7 +265,7 @@ fn stereo_clear_writes_distinct_pixels_and_reuses_framebuffer() {
     use eframe::glow::SRGB8_ALPHA8;
     use windows_sys::Win32::Graphics::OpenGL::*;
     let _context = graphics::Graphics::new(xr::Version::new(3, 3, 0)).unwrap();
-    let mut renderer = diagnostic::Diagnostic::new().unwrap();
+    let mut renderer = diagnostic::Diagnostic::new(false).unwrap();
     // Only the test owns these textures. Read back both after drawing the pair.
     unsafe {
         let mut ids = [0; 2];
@@ -279,11 +287,12 @@ fn stereo_clear_writes_distinct_pixels_and_reuses_framebuffer() {
                 );
                 glBindTexture(GL_TEXTURE_2D, 0);
                 renderer
-                    .clear(
+                    .render(
                         eye,
                         id,
                         xr::Extent2Di { width, height: 1 },
                         format == SRGB8_ALPHA8,
+                        glam::Mat4::IDENTITY,
                     )
                     .unwrap();
             }
@@ -310,5 +319,95 @@ fn stereo_clear_writes_distinct_pixels_and_reuses_framebuffer() {
             }
         }
         glDeleteTextures(2, ids.as_ptr());
+    }
+}
+
+#[cfg(all(windows, feature = "vr"))]
+#[test]
+#[ignore = "requires a Windows OpenGL driver"]
+fn grid_draws_three_cubes_with_stereo_parallax() {
+    use windows_sys::Win32::Graphics::OpenGL::*;
+    let _context = graphics::Graphics::new(xr::Version::new(3, 3, 0)).unwrap();
+    let mut renderer = diagnostic::Diagnostic::new(true).unwrap();
+    let mut camera = camera::Camera::default();
+    let views = [-0.032, 0.032].map(|x| {
+        let mut pose = xr::Posef::IDENTITY;
+        pose.position = xr::Vector3f { x, y: 1.55, z: 0. };
+        xr::View {
+            pose,
+            fov: xr::Fovf {
+                angle_left: -0.9,
+                angle_right: 0.9,
+                angle_up: 0.9,
+                angle_down: -0.9,
+            },
+        }
+    });
+    let vp = camera
+        .matrices(&views, xr::Time::from_nanos(1), true)
+        .unwrap();
+    let mut centers = [0.; 2];
+    unsafe {
+        let mut id = 0;
+        glGenTextures(1, &mut id);
+        for size in [256, 320] {
+            glBindTexture(GL_TEXTURE_2D, id);
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8 as i32,
+                size,
+                size,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            for eye in 0..2 {
+                glBindTexture(GL_TEXTURE_2D, 0);
+                renderer
+                    .render(
+                        eye,
+                        id,
+                        xr::Extent2Di {
+                            width: size,
+                            height: size,
+                        },
+                        false,
+                        vp[eye],
+                    )
+                    .unwrap();
+                glBindTexture(GL_TEXTURE_2D, id);
+                let mut pixels = vec![[0u8; 4]; (size * size) as usize];
+                glGetTexImage(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    pixels.as_mut_ptr().cast(),
+                );
+                assert_eq!(glGetError(), GL_NO_ERROR);
+                let (mut amber, mut teal, mut blue, mut sum) = (0, 0, 0, 0);
+                for (i, &[r, g, b, _]) in pixels.iter().enumerate() {
+                    if r > 100 && g < 100 {
+                        amber += 1;
+                    }
+                    if g > 60 && r < 15 && g > b {
+                        teal += 1;
+                        sum += i % size as usize;
+                    }
+                    if b > 100 && r > 15 && b as u16 > 2 * g as u16 {
+                        blue += 1;
+                    }
+                }
+                assert!(
+                    amber > 20 && teal > 20 && blue > 20,
+                    "{amber} {teal} {blue}"
+                );
+                centers[eye] = sum as f32 / teal as f32;
+            }
+            assert!(centers[0] > centers[1], "{centers:?}");
+        }
+        glDeleteTextures(1, &id);
     }
 }
