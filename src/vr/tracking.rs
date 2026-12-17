@@ -1,6 +1,7 @@
 //! Frame-local head tracking. No XR handles or stale poses cross into desktop input.
 use super::xr;
 use glam::{Quat, Vec3};
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 use xr::{ReferenceSpaceType as Space, SpaceLocationFlags as Flags};
 
@@ -12,7 +13,7 @@ pub(super) struct Tracking {
 }
 
 #[derive(Debug, PartialEq)]
-struct HeadPose {
+pub(super) struct HeadPose {
     position: Vec3,
     orientation: Quat,
     tracked: bool,
@@ -53,7 +54,7 @@ impl Tracking {
         let create = |space| session.create_reference_space(space, xr::Posef::IDENTITY);
         let view = create(Space::VIEW)?;
         let (origin, base) = create_base(create)?;
-        eprintln!("OpenXR: head reference space {origin:?}");
+        let _ = writeln!(io::stderr(), "OpenXR: head reference space {origin:?}");
         let next_trace =
             (std::env::var("OPENANIMATES_XR_TRACE_HEAD").as_deref() == Ok("1")).then(Instant::now);
         Ok(Self {
@@ -64,20 +65,23 @@ impl Tracking {
         })
     }
 
-    pub(super) fn sample(&mut self, time: xr::Time) -> xr::Result<()> {
-        let pose = head_pose(self.view.locate(&self.base, time)?);
+    pub(super) fn sample(&self, time: xr::Time) -> xr::Result<Option<HeadPose>> {
+        self.view.locate(&self.base, time).map(head_pose)
+    }
+
+    pub(super) fn trace(&mut self, time: xr::Time, pose: Option<HeadPose>) {
         if let Some(next) = &mut self.next_trace {
             let now = Instant::now();
             if now >= *next {
                 *next = now + Duration::from_secs(1);
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "OpenXR: head {:?} at {} ns: {pose:?}",
                     self.origin,
                     time.as_nanos()
                 );
             }
         }
-        Ok(())
     }
 }
 
@@ -132,8 +136,27 @@ mod tests {
         assert_eq!(pose.position, Vec3::new(0.25, 1.75, -0.5));
         assert_eq!(pose.orientation * Vec3::NEG_Z, Vec3::Z);
         assert!(!pose.tracked);
+        for flag in [Flags::POSITION_TRACKED, Flags::ORIENTATION_TRACKED] {
+            let mut partial = sample;
+            partial.location_flags |= flag;
+            assert!(!head_pose(partial).unwrap().tracked);
+        }
         sample.location_flags |= Flags::POSITION_TRACKED | Flags::ORIENTATION_TRACKED;
         assert!(head_pose(sample).unwrap().tracked);
+    }
+
+    #[test]
+    fn positive_quarter_turn_about_y_maps_forward_to_left() {
+        let mut sample = location();
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        sample.pose.orientation = xr::Quaternionf {
+            x: 0.,
+            y: s,
+            z: 0.,
+            w: s,
+        };
+        let forward = head_pose(sample).unwrap().orientation * Vec3::NEG_Z;
+        assert!(forward.abs_diff_eq(Vec3::NEG_X, 1e-6));
     }
 
     #[test]

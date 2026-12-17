@@ -1,7 +1,8 @@
 use super::{
+    frame::FrameTarget,
     graphics::Graphics,
     lifecycle::{Backend, Event},
-    tracking::Tracking,
+    tracking::{HeadPose, Tracking},
     xr, Result,
 };
 
@@ -101,15 +102,24 @@ impl Backend for Runtime {
     }
     fn frame(&mut self) -> std::result::Result<(), Self::Error> {
         let frame = self.waiter.wait()?;
-        self.stream.begin()?;
-        let time = frame.predicted_display_time;
-        // Pair each successful begin with end even if locating VIEW fails.
-        let result = if frame.should_render {
-            self.tracking.sample(time)
-        } else {
-            Ok(())
-        };
-        self.stream.end(time, self.blend, &[])?;
-        result
+        self.submit_frame(frame.predicted_display_time, frame.should_render)
+    }
+}
+
+impl FrameTarget for Runtime {
+    fn begin_frame(&mut self) -> xr::Result<()> {
+        self.stream.begin()
+    }
+
+    fn sample_head(&mut self, time: xr::Time) -> xr::Result<Option<HeadPose>> {
+        self.tracking.sample(time)
+    }
+
+    fn end_frame(&mut self, time: xr::Time) -> xr::Result<()> {
+        self.stream.end(time, self.blend, &[])
+    }
+
+    fn trace_head(&mut self, time: xr::Time, pose: Option<HeadPose>) {
+        self.tracking.trace(time, pose);
     }
 }

@@ -5,6 +5,7 @@ use openxr as xr;
 use std::time::Instant;
 
 mod driver;
+mod frame;
 mod graphics;
 mod lifecycle;
 mod runtime;
