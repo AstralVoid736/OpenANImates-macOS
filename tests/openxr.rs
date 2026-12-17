@@ -2,6 +2,8 @@
 mod driver;
 #[path = "../src/vr/lifecycle.rs"]
 mod lifecycle;
+#[path = "../src/vr/snapshot.rs"]
+mod snapshot;
 
 use driver::Driver;
 use lifecycle::{Backend, Event::*, Phase, SessionAction::*, EXIT_LIMIT, READY_LIMIT};
@@ -216,8 +218,8 @@ type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 mod graphics;
 
 #[cfg(all(windows, feature = "vr"))]
-#[path = "../src/vr/diagnostic.rs"]
-mod diagnostic;
+#[path = "../src/vr/target.rs"]
+mod target;
 
 #[cfg(all(windows, feature = "vr"))]
 #[path = "../src/vr/camera.rs"]
@@ -265,7 +267,8 @@ fn stereo_clear_writes_distinct_pixels_and_reuses_framebuffer() {
     use eframe::glow::SRGB8_ALPHA8;
     use windows_sys::Win32::Graphics::OpenGL::*;
     let _context = graphics::Graphics::new(xr::Version::new(3, 3, 0)).unwrap();
-    let mut renderer = diagnostic::Diagnostic::new(false).unwrap();
+    let mut renderer = target::Target::new().unwrap();
+    let diagnostic = target::Diagnostic::new(&renderer, false).unwrap();
     // Only the test owns these textures. Read back both after drawing the pair.
     unsafe {
         let mut ids = [0; 2];
@@ -292,7 +295,10 @@ fn stereo_clear_writes_distinct_pixels_and_reuses_framebuffer() {
                         id,
                         xr::Extent2Di { width, height: 1 },
                         format == SRGB8_ALPHA8,
-                        glam::Mat4::IDENTITY,
+                        |gl| {
+                            diagnostic.draw(gl, eye, glam::Mat4::IDENTITY);
+                            Ok(())
+                        },
                     )
                     .unwrap();
             }
@@ -318,7 +324,42 @@ fn stereo_clear_writes_distinct_pixels_and_reuses_framebuffer() {
                 }
             }
         }
+        // A nested room pass may rebind the framebuffer and return an error.
+        // The XR attachment must be cleaned up on the original framebuffer.
+        use eframe::glow::{self, HasContext};
+        let failure = xr::sys::Result::ERROR_SESSION_LOST;
+        let result = renderer.render(
+            0,
+            ids[0],
+            xr::Extent2Di {
+                width: 2,
+                height: 1,
+            },
+            true,
+            |gl| {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                Err(failure)
+            },
+        );
+        assert_eq!(result, Err(failure));
+        assert_eq!(
+            renderer.gl().get_parameter_i32(glow::FRAMEBUFFER_BINDING),
+            0
+        );
+        renderer
+            .render(
+                0,
+                ids[0],
+                xr::Extent2Di {
+                    width: 2,
+                    height: 1,
+                },
+                true,
+                |_| Ok(()),
+            )
+            .unwrap();
         glDeleteTextures(2, ids.as_ptr());
+        diagnostic.destroy(renderer.gl());
     }
 }
 
@@ -328,7 +369,8 @@ fn stereo_clear_writes_distinct_pixels_and_reuses_framebuffer() {
 fn grid_draws_three_cubes_with_stereo_parallax() {
     use windows_sys::Win32::Graphics::OpenGL::*;
     let _context = graphics::Graphics::new(xr::Version::new(3, 3, 0)).unwrap();
-    let mut renderer = diagnostic::Diagnostic::new(true).unwrap();
+    let mut renderer = target::Target::new().unwrap();
+    let diagnostic = target::Diagnostic::new(&renderer, true).unwrap();
     let mut camera = camera::Camera::default();
     let views = [-0.032, 0.032].map(|x| {
         let mut pose = xr::Posef::IDENTITY;
@@ -374,7 +416,10 @@ fn grid_draws_three_cubes_with_stereo_parallax() {
                             height: size,
                         },
                         false,
-                        vp[eye],
+                        |gl| {
+                            diagnostic.draw(gl, eye, vp[eye]);
+                            Ok(())
+                        },
                     )
                     .unwrap();
                 glBindTexture(GL_TEXTURE_2D, id);
@@ -409,5 +454,6 @@ fn grid_draws_three_cubes_with_stereo_parallax() {
             assert!(centers[0] > centers[1], "{centers:?}");
         }
         glDeleteTextures(1, &id);
+        diagnostic.destroy(renderer.gl());
     }
 }

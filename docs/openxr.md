@@ -1,8 +1,9 @@
 # OpenXR session bring-up on Windows
 
 This stage exercises headset discovery, session lifetime and stereo presentation.
-The desktop draws the apartment. The headset shows a stationary grid and
-three colored cubes. Apartment rendering in the headset is a separate step.
+The headset draws the same apartment and companion as the desktop. The
+desktop camera and controls remain independent. This stage supports physical
+head motion. It does not provide controller input or in-headset menus.
 
 ## Build and run
 
@@ -23,19 +24,43 @@ In this Windows build, F9 is reserved for XR inside the apartment. The existing
 voice shortcut remains available outside the apartment and in normal desktop
 builds. Right Alt still follows the voice settings.
 
-## Stereo diagnostic
+## Apartment rendering
 
 After F9, check stderr for `OpenXR: first stereo projection submitted`. This
 indicates that the runtime accepted a frame with both eyes. The earlier
 session-running notice can also follow an empty frame.
 
-Look roughly forward at startup. The first valid eye pair sets the horizontal
-origin and yaw. Looking straight up or down defers initial alignment. The
+Look forward when starting XR. The first available apartment snapshot fixes
+the player's horizontal position and yaw. The first usable pair of views
+aligns the tracking space to that starting point. Desktop camera motion
+does not drag the headset around. Press F9 to stop, move the player on the
+desktop, then start again to choose a different location.
+
+The desktop runs the simulation once. Its renderer publishes immutable CPU
+snapshots to a single replaceable slot. The worker takes one snapshot per
+pair, reusing the last one if necessary. It uses fresh OpenXR views for each
+rendered pair. Meshes, shaders, avatar buffers and textures have separate
+GL instances on the worker. Per-eye framebuffers use separate depth buffers.
+Both eyes share room uploads and the shadow atlas within a pair. The desktop
+keeps its own camera visibility rules. The headset considers all room wings
+so that turning away from the monitor view does not hide the scene.
+
+The VR feature retains decoded avatar textures and skin data in CPU memory
+for session restarts. GPU memory use increases while the worker is active.
+The worker uses compiled room assets even with the room-dev feature.
+Desktop live asset reloads require rebuilding to appear in the headset.
+The PC HUD, desktop player body and hands are excluded. Configured avatar
+masks are rendered as solid bars projected separately for each eye.
+
+## Diagnostics
+
+Set `OPENANIMATES_XR_GRID=1` before launch to replace the apartment with the
+calibration scene. Looking straight up or down defers initial alignment. The
 grid has one-metre lines and half-metre subdivisions. From left to right,
 the orange, teal and blue cubes measure 0.5 m, 1 m and 1.5 m per side.
 Lean sideways to check parallax and turn your head to check that the scene
 stays fixed. Crouch to check the floor. STAGE uses the runtime floor. LOCAL
-assumes an initial eye height of 1.65 m for this diagnostic. Recentring the
+assumes an initial eye height of 1.65 m in both scenes. Recentring the
 active reference space aligns the grid again at the announced change time.
 
 Set `OPENANIMATES_XR_COLORS=1` before launch to run the earlier flat-color
@@ -88,6 +113,10 @@ and prevents another worker from starting until the previous one finishes.
 If the runtime never returns, restart the application to retry XR.
 
 ## Regression checks
+
+- Enter the apartment with a loaded avatar and verify stereo depth, lighting,
+  animation, and turning to look at objects outside the desktop view. Check
+  F9 off/on, changing the model, and leaving the room while XR is active.
 
 - Run `cargo test --locked --profile room-dev --features vr --test openxr -- --include-ignored`
   on Windows with an OpenGL driver. This includes real WGL recreation and

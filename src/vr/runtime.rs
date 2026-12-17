@@ -1,12 +1,12 @@
 use super::{
-    camera::Camera,
-    diagnostic::Diagnostic,
+    camera::{Camera, EyeCamera},
     frame::FrameTarget,
     graphics::Graphics,
     lifecycle::{Backend, Event},
+    scene::Scene,
     swapchain::Stereo,
     tracking::{HeadPose, Tracking},
-    xr, Result,
+    xr, FrameReader, Result,
 };
 
 const STEREO: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -17,7 +17,7 @@ pub(super) struct Runtime {
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<xr::OpenGL>,
     camera: Camera,
-    diagnostic: Diagnostic,
+    scene: Scene,
     stereo: Stereo,
     tracking: Tracking,
     session: xr::Session<xr::OpenGL>,
@@ -27,7 +27,7 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn new() -> Result<Self> {
+    pub(super) fn new(frames: FrameReader) -> Result<Self> {
         let entry = xr::Entry::linked(&())?;
         if !entry.enumerate_extensions()?.khr_opengl_enable {
             return Err("Runtime lacks XR_KHR_opengl_enable".into());
@@ -60,9 +60,9 @@ impl Runtime {
             .or_else(|| modes.first().copied())
             .ok_or("No stereo blend mode")?;
         let req = instance.graphics_requirements::<xr::OpenGL>(system)?;
-        let grid = std::env::var("OPENANIMATES_XR_COLORS").as_deref() != Ok("1");
+        let colors = std::env::var("OPENANIMATES_XR_COLORS").as_deref() == Ok("1");
         let min = req.min_api_version_supported;
-        let graphics = Graphics::new(if grid && (min.major(), min.minor()) < (3, 3) {
+        let graphics = Graphics::new(if !colors && (min.major(), min.minor()) < (3, 3) {
             xr::Version::new(3, 3, 0)
         } else {
             min
@@ -73,14 +73,14 @@ impl Runtime {
         let config = instance.enumerate_view_configuration_views(system, STEREO)?;
         let stereo = Stereo::new(&session, &config)?;
         let tracking = Tracking::new(&session)?;
-        let diagnostic = Diagnostic::new(grid)?;
+        let scene = Scene::new(frames, colors)?;
         Ok(Self {
             blend,
             submitted_stereo: false,
             waiter,
             stream,
             camera: Camera::default(),
-            diagnostic,
+            scene,
             stereo,
             tracking,
             session,
@@ -98,7 +98,7 @@ impl Backend for Runtime {
             use xr::SessionState as S;
             match event {
                 xr::Event::ReferenceSpaceChangePending(e)
-                    if self.diagnostic.uses_camera()
+                    if self.scene.uses_camera()
                         && e.reference_space_type() == self.tracking.origin() =>
                 {
                     self.camera.recenter(e.change_time())
@@ -143,6 +143,9 @@ impl FrameTarget for Runtime {
     }
 
     fn draw_views(&mut self, time: xr::Time) -> xr::Result<Option<[xr::View; 2]>> {
+        let Some(spawn) = self.scene.prepare() else {
+            return Ok(None);
+        };
         let (flags, views) = self
             .session
             .locate_views(STEREO, time, self.tracking.base())?;
@@ -150,16 +153,19 @@ impl FrameTarget for Runtime {
             return Ok(None);
         };
         let floor = self.tracking.origin() == xr::ReferenceSpaceType::STAGE;
-        let vp = if self.diagnostic.uses_camera() {
-            let Some(vp) = self.camera.matrices(&views, time, floor) else {
+        let pair = if self.scene.uses_camera() {
+            let Some(vp) = self.camera.eyes(&views, time, floor, spawn) else {
                 return Ok(None);
             };
             vp
         } else {
-            [glam::Mat4::IDENTITY; 2]
+            [EyeCamera {
+                vp: glam::Mat4::IDENTITY,
+                position: glam::Vec3::ZERO,
+            }; 2]
         };
         self.stereo.draw(|eye, texture, extent, srgb| {
-            self.diagnostic.render(eye, texture, extent, srgb, vp[eye])
+            self.scene.draw(eye, texture, extent, srgb, pair[eye])
         })?;
         Ok(Some(views))
     }

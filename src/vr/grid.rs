@@ -1,5 +1,5 @@
 //! Worker-local calibration scene. No apartment assets or desktop GL handles.
-use super::{xr, Result};
+use super::Result;
 use eframe::glow::{self, HasContext};
 use glam::Mat4;
 
@@ -7,7 +7,6 @@ pub(super) struct Grid {
     program: glow::Program,
     vp: glow::UniformLocation,
     vao: glow::VertexArray,
-    depth: [Option<(glow::Renderbuffer, xr::Extent2Di)>; 2],
 }
 
 impl Grid {
@@ -42,7 +41,6 @@ impl Grid {
                 program,
                 vp,
                 vao: gl.create_vertex_array()?,
-                depth: [None; 2],
             })
         };
         let result = build();
@@ -50,40 +48,6 @@ impl Grid {
             gl.delete_program(program);
         }
         result
-    }
-
-    // Allocate before attaching the borrowed color texture. Eye sizes can differ.
-    pub(super) unsafe fn depth(
-        &mut self,
-        gl: &glow::Context,
-        eye: usize,
-        size: xr::Extent2Di,
-    ) -> xr::Result<glow::Renderbuffer> {
-        let slot = &mut self.depth[eye];
-        if let Some((id, old)) = *slot {
-            if old == size {
-                return Ok(id);
-            }
-            gl.delete_renderbuffer(id);
-            *slot = None;
-        }
-        let id = gl
-            .create_renderbuffer()
-            .map_err(|_| xr::sys::Result::ERROR_RUNTIME_FAILURE)?;
-        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(id));
-        gl.renderbuffer_storage(
-            glow::RENDERBUFFER,
-            glow::DEPTH_COMPONENT24,
-            size.width,
-            size.height,
-        );
-        gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-        if gl.get_error() != glow::NO_ERROR {
-            gl.delete_renderbuffer(id);
-            return Err(xr::sys::Result::ERROR_RUNTIME_FAILURE);
-        }
-        *slot = Some((id, size));
-        Ok(id)
     }
 
     pub(super) unsafe fn draw(&self, gl: &glow::Context, vp: Mat4) {
@@ -105,9 +69,6 @@ impl Grid {
     }
 
     pub(super) unsafe fn destroy(self, gl: &glow::Context) {
-        for (depth, _) in self.depth.into_iter().flatten() {
-            gl.delete_renderbuffer(depth);
-        }
         gl.delete_vertex_array(self.vao);
         gl.delete_program(self.program);
     }

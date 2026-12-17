@@ -1,4 +1,4 @@
-//! Stereo diagnostics on the worker's private, current WGL context.
+//! Stereo render target on the worker's private, current WGL context.
 use super::{grid::Grid, xr, Result};
 use eframe::glow::{self, HasContext};
 use std::{io::Write, num::NonZeroU32, ptr};
@@ -10,15 +10,15 @@ use windows_sys::{
     },
 };
 
-pub(super) struct Diagnostic {
+pub(super) struct Target {
     gl: glow::Context,
-    grid: Option<Grid>,
+    depth: [Option<(glow::Renderbuffer, xr::Extent2Di)>; 2],
     fbo: glow::NativeFramebuffer,
     failure: Option<(usize, u32, u32)>,
 }
 
-impl Diagnostic {
-    pub(super) fn new(show_grid: bool) -> Result<Self> {
+impl Target {
+    pub(super) fn new() -> Result<Self> {
         // opengl32 is already linked. WGL only resolves extension / newer entry points.
         unsafe {
             let dll = GetModuleHandleW(w!("opengl32.dll"));
@@ -33,21 +33,47 @@ impl Diagnostic {
                     .map_or(ptr::null(), |f| f as *const _)
             });
             let fbo = gl.create_framebuffer()?;
-            let mut diagnostic = Self {
-                grid: None,
+            Ok(Self {
                 gl,
                 fbo,
+                depth: [None; 2],
                 failure: None,
-            };
-            if show_grid {
-                diagnostic.grid = Some(Grid::new(&diagnostic.gl)?);
-            }
-            Ok(diagnostic)
+            })
         }
     }
 
-    pub(super) fn uses_camera(&self) -> bool {
-        self.grid.is_some()
+    pub(super) fn gl(&self) -> &glow::Context {
+        &self.gl
+    }
+
+    // Allocate before attaching the borrowed color texture. Eye sizes can differ.
+    unsafe fn depth(&mut self, eye: usize, size: xr::Extent2Di) -> xr::Result<glow::Renderbuffer> {
+        let gl = &self.gl;
+        let slot = &mut self.depth[eye];
+        if let Some((id, old)) = *slot {
+            if old == size {
+                return Ok(id);
+            }
+            gl.delete_renderbuffer(id);
+            *slot = None;
+        }
+        let id = gl
+            .create_renderbuffer()
+            .map_err(|_| xr::sys::Result::ERROR_RUNTIME_FAILURE)?;
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(id));
+        gl.renderbuffer_storage(
+            glow::RENDERBUFFER,
+            glow::DEPTH_COMPONENT24,
+            size.width,
+            size.height,
+        );
+        gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+        if gl.get_error() != glow::NO_ERROR {
+            gl.delete_renderbuffer(id);
+            return Err(xr::sys::Result::ERROR_RUNTIME_FAILURE);
+        }
+        *slot = Some((id, size));
+        Ok(id)
     }
 
     pub(super) fn render(
@@ -56,18 +82,15 @@ impl Diagnostic {
         texture: u32,
         extent: xr::Extent2Di,
         srgb: bool,
-        vp: glam::Mat4,
+        draw: impl FnOnce(&glow::Context) -> xr::Result<()>,
     ) -> xr::Result<()> {
         let error = xr::sys::Result::ERROR_RUNTIME_FAILURE;
         let texture = glow::NativeTexture(NonZeroU32::new(texture).ok_or(error)?);
-        let gl = &self.gl;
+        let mut result = Ok(());
         // Only the acquired image is attached. No references survive release_image.
         unsafe {
-            let depth = self
-                .grid
-                .as_mut()
-                .map(|grid| grid.depth(gl, eye, extent))
-                .transpose()?;
+            let depth = Some(self.depth(eye, extent)?);
+            let gl = &self.gl;
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
             gl.framebuffer_renderbuffer(
                 glow::FRAMEBUFFER,
@@ -92,16 +115,10 @@ impl Diagnostic {
                 } else {
                     gl.disable(glow::FRAMEBUFFER_SRGB)
                 }
-                if let Some(grid) = &self.grid {
-                    grid.draw(gl, vp);
-                } else {
-                    if eye == 0 {
-                        gl.clear_color(0.02, 0.12, 0.24, 1.0);
-                    } else {
-                        gl.clear_color(0.24, 0.09, 0.02, 1.0);
-                    }
-                    gl.clear(glow::COLOR_BUFFER_BIT);
-                }
+                gl.depth_mask(true);
+                result = draw(gl);
+                // Shadow and postprocessing passes may have rebound both targets.
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
             }
             gl.framebuffer_renderbuffer(
                 glow::FRAMEBUFFER,
@@ -124,17 +141,17 @@ impl Diagnostic {
                 return Err(error);
             }
         }
-        Ok(())
+        result
     }
 }
 
-impl Drop for Diagnostic {
+impl Drop for Target {
     fn drop(&mut self) {
         // Wait for outstanding writes before destroying the runtime's swapchains.
         unsafe {
             self.gl.finish();
-            if let Some(grid) = self.grid.take() {
-                grid.destroy(&self.gl);
+            for (depth, _) in self.depth.into_iter().flatten() {
+                self.gl.delete_renderbuffer(depth);
             }
             self.gl.delete_framebuffer(self.fbo);
         }
@@ -143,6 +160,40 @@ impl Drop for Diagnostic {
                 std::io::stderr(),
                 "OpenXR: eye {eye}, GL error {code:#x}, framebuffer status {status:#x}"
             );
+        }
+    }
+}
+
+pub(super) enum Diagnostic {
+    Grid(Grid),
+    Colors,
+}
+impl Diagnostic {
+    pub(super) fn new(target: &Target, grid: bool) -> Result<Self> {
+        if grid {
+            Ok(Self::Grid(unsafe { Grid::new(target.gl())? }))
+        } else {
+            Ok(Self::Colors)
+        }
+    }
+    pub(super) fn draw(&self, gl: &glow::Context, eye: usize, vp: glam::Mat4) {
+        unsafe {
+            match self {
+                Self::Grid(grid) => grid.draw(gl, vp),
+                Self::Colors => {
+                    if eye == 0 {
+                        gl.clear_color(0.02, 0.12, 0.24, 1.0)
+                    } else {
+                        gl.clear_color(0.24, 0.09, 0.02, 1.0)
+                    }
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+            }
+        }
+    }
+    pub(super) fn destroy(self, gl: &glow::Context) {
+        if let Self::Grid(grid) = self {
+            unsafe { grid.destroy(gl) }
         }
     }
 }

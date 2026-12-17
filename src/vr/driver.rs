@@ -1,4 +1,6 @@
 use super::lifecycle::{Backend, Phase, SessionAction, EXIT_LIMIT, POLL, READY_LIMIT};
+use super::snapshot;
+use std::sync::Arc;
 use std::{
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread::{self, JoinHandle},
@@ -9,7 +11,8 @@ enum Command {
     Stop(Instant),
     Abort,
 }
-struct Worker {
+struct Worker<T> {
+    frames: Option<snapshot::Writer<T>>,
     handle: JoinHandle<Result<(), String>>,
     commands: Sender<Command>,
     started: Receiver<()>,
@@ -18,13 +21,35 @@ struct Worker {
     ready_by: Option<Instant>,
 }
 
-#[derive(Default)]
-pub(crate) struct Driver {
-    worker: Option<Worker>,
+pub(crate) struct Driver<T = ()> {
+    worker: Option<Worker<T>>,
     startup_checked: bool,
 }
 
-impl Driver {
+impl<T> Default for Driver<T> {
+    fn default() -> Self {
+        Self {
+            worker: None,
+            startup_checked: false,
+        }
+    }
+}
+
+impl<T> Driver<T> {
+    fn writer(&self) -> Option<&snapshot::Writer<T>> {
+        self.worker.as_ref()?.frames.as_ref()
+    }
+
+    pub(super) fn accepts_frames(&self) -> bool {
+        self.writer().is_some_and(snapshot::Writer::connected)
+    }
+
+    pub(super) fn publish(&self, frame: Arc<T>) {
+        if let Some(writer) = self.writer() {
+            writer.publish(frame);
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         self.worker.is_some()
     }
@@ -33,6 +58,7 @@ impl Driver {
         if let Some(worker) = &mut self.worker {
             if worker.stopping.is_none() {
                 let deadline = now + EXIT_LIMIT;
+                worker.frames = None;
                 worker.stopping = Some(deadline);
                 let _ = worker.commands.send(Command::Stop(deadline));
             }
@@ -45,23 +71,26 @@ impl Driver {
     }
 
     pub(super) fn force_shutdown(&mut self) {
-        if let Some(worker) = &self.worker {
+        if let Some(worker) = &mut self.worker {
+            worker.frames = None;
             let _ = worker.commands.send(Command::Abort);
         }
     }
 
-    pub(super) fn update<B, F, E>(
+    pub(super) fn update_with_frames<B, F, E>(
         &mut self,
         toggle: bool,
         auto: bool,
         now: Instant,
+        frames_enabled: fn() -> bool,
         create: F,
     ) -> Result<Option<&'static str>, String>
     where
         B: Backend,
         B::Error: std::fmt::Display,
         E: std::fmt::Display,
-        F: FnOnce() -> Result<B, E> + Send + 'static,
+        T: Send + Sync + 'static,
+        F: FnOnce(snapshot::Reader<T>) -> Result<B, E> + Send + 'static,
     {
         let start = toggle || (!self.startup_checked && auto);
         // A quick re-entry may still be waiting for the old session to close.
@@ -89,16 +118,18 @@ impl Driver {
             let (commands, rx) = mpsc::channel();
             let (tx, started) = mpsc::channel();
             let limit = now + READY_LIMIT;
-            // Only the factory crosses threads. WGL handles stay on their owner thread.
+            let (writer, frames) = snapshot::channel(frames_enabled());
+            // WGL handles stay on their owner thread.
             let handle = thread::Builder::new()
                 .name("openxr".into())
                 .spawn(move || {
-                    let backend = create().map_err(|e| e.to_string())?;
+                    let backend = create(frames).map_err(|e| e.to_string())?;
                     run(backend, rx, tx, limit)
                 })
                 .map_err(|e| e.to_string())?;
             self.startup_checked = true;
             self.worker = Some(Worker {
+                frames: writer,
                 handle,
                 commands,
                 started,
@@ -133,7 +164,26 @@ impl Driver {
     }
 }
 
-impl Drop for Driver {
+#[cfg(test)]
+impl Driver<()> {
+    pub(super) fn update<B, F, E>(
+        &mut self,
+        toggle: bool,
+        auto: bool,
+        now: Instant,
+        create: F,
+    ) -> Result<Option<&'static str>, String>
+    where
+        B: Backend,
+        B::Error: std::fmt::Display,
+        E: std::fmt::Display,
+        F: FnOnce() -> Result<B, E> + Send + 'static,
+    {
+        self.update_with_frames(toggle, auto, now, || false, move |_| create())
+    }
+}
+
+impl<T> Drop for Driver<T> {
     fn drop(&mut self) {
         self.force_shutdown();
     }
@@ -178,4 +228,41 @@ where
             }
         };
     }
+}
+
+#[test]
+fn shutdown_disconnects_frames_before_worker_exits() {
+    let (frames, mut reader) = snapshot::channel(true);
+    let (commands, rx) = mpsc::channel();
+    let (_tx, started) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(())
+    });
+    let mut driver = Driver {
+        worker: Some(Worker {
+            frames,
+            handle,
+            commands,
+            started,
+            stopping: None,
+            warned: false,
+            ready_by: None,
+        }),
+        startup_checked: true,
+    };
+    assert!(driver.accepts_frames());
+    driver.publish(Arc::new(1));
+    assert_eq!(reader.latest().as_deref(), Some(&1));
+    driver.leave();
+    assert!(!driver.accepts_frames());
+    assert!(reader.latest().is_none());
+    driver
+        .worker
+        .take()
+        .unwrap()
+        .handle
+        .join()
+        .unwrap()
+        .unwrap();
 }

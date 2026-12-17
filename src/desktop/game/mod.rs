@@ -1296,6 +1296,9 @@ impl Room {
     }
 
     pub(super) fn background_hz(&self) -> u32 {
+        // The headset still needs current animation snapshots when the PC loses focus.
+        #[cfg(all(windows, feature = "vr"))]
+        if self.xr_accepts_frames() { return 60; }
         if self.pointer.native() { 30 } else { 20 }
     }
 
@@ -1529,6 +1532,8 @@ impl Room {
         // Hands, held props and staged actions can still depend on off-camera anchors.
         let animate = visible || self.hand.is_some() || self.carry.is_some() || self.drink.service.is_some()
             || self.interactions.reserved() || self.busy_hand() || self.hammer.is_some();
+        #[cfg(all(windows, feature = "vr"))]
+        let animate = animate || self.xr_accepts_frames();
         // Picking uses the previous pose. Include the reach of an outstretched
         // arm and a sprint step before switching to the exact CPU surface.
         let distance = ((self.eye - centre).abs() - half).max(Vec3::ZERO);

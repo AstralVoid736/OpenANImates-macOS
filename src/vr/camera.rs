@@ -32,6 +32,12 @@ fn projection(f: xr::Fovf) -> Mat4 {
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EyeCamera {
+    pub(super) vp: Mat4,
+    pub(super) position: glam::Vec3,
+}
+
 #[derive(Default)]
 pub(super) struct Camera {
     world: Option<Mat4>,
@@ -43,12 +49,24 @@ impl Camera {
         self.resets.push(time.as_nanos());
     }
 
+    #[cfg(test)]
     pub(super) fn matrices(
         &mut self,
         views: &[xr::View; 2],
         time: xr::Time,
         floor: bool,
     ) -> Option<[Mat4; 2]> {
+        self.eyes(views, time, floor, Mat4::IDENTITY)
+            .map(|pair| pair.map(|eye| eye.vp))
+    }
+
+    pub(super) fn eyes(
+        &mut self,
+        views: &[xr::View; 2],
+        time: xr::Time,
+        floor: bool,
+        spawn: Mat4,
+    ) -> Option<[EyeCamera; 2]> {
         let pending = self.resets.len();
         self.resets.retain(|&t| t > time.as_nanos());
         if self.resets.len() != pending {
@@ -77,12 +95,21 @@ impl Camera {
                 Mat4::from_rotation_y(forward.x.atan2(-forward.z)) * Mat4::from_translation(-center)
             }
         };
-        let vp = std::array::from_fn(|i| projections[i] * (world * eyes[i]).inverse());
-        if !vp.iter().all(Mat4::is_finite) {
+        let pair = std::array::from_fn(|i| {
+            let camera = spawn * world * eyes[i];
+            EyeCamera {
+                vp: projections[i] * camera.inverse(),
+                position: camera.w_axis.truncate(),
+            }
+        });
+        if !pair
+            .iter()
+            .all(|eye| eye.vp.is_finite() && eye.position.is_finite())
+        {
             return None;
         }
         self.world = Some(world);
-        Some(vp)
+        Some(pair)
     }
 }
 
@@ -215,6 +242,33 @@ mod tests {
                 .project_point3(point)
                 .truncate()
                 .abs_diff_eq(glam::Vec2::ONE, 1e-5));
+        }
+    }
+
+    #[test]
+    fn spawn_rotates_both_eyes_and_preserves_floor_after_recenter() {
+        let mut c = Camera::default();
+        let start = vec3(3., 0., 5.);
+        let yaw = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let spawn = Mat4::from_rotation_translation(yaw, start);
+        for n in 1..=2 {
+            let time = xr::Time::from_nanos(n);
+            c.recenter(time);
+            let eyes = c
+                .eyes(&pair(n as f32, 1.52, 0.), time, true, spawn)
+                .unwrap();
+            let middle = (eyes[0].position + eyes[1].position) * 0.5;
+            assert!(middle.abs_diff_eq(vec3(3., 1.52, 5.), 1e-5));
+            assert!((eyes[1].position - eyes[0].position).abs_diff_eq(vec3(0., 0., -0.064), 1e-5));
+            for eye in eyes {
+                assert!(
+                    eye.vp
+                        .project_point3(eye.position + yaw * glam::Vec3::NEG_Z)
+                        .truncate()
+                        .length()
+                        < 1e-5
+                );
+            }
         }
     }
 
