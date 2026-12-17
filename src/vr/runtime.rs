@@ -1,7 +1,9 @@
 use super::{
+    diagnostic::Diagnostic,
     frame::FrameTarget,
     graphics::Graphics,
     lifecycle::{Backend, Event},
+    swapchain::Stereo,
     tracking::{HeadPose, Tracking},
     xr, Result,
 };
@@ -10,8 +12,11 @@ const STEREO: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STE
 
 pub(super) struct Runtime {
     blend: xr::EnvironmentBlendMode,
+    submitted_stereo: bool,
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<xr::OpenGL>,
+    diagnostic: Diagnostic,
+    stereo: Stereo,
     tracking: Tracking,
     session: xr::Session<xr::OpenGL>,
     instance: xr::Instance,
@@ -57,11 +62,18 @@ impl Runtime {
         // The session is dropped before its thread-local WGL binding.
         let (session, waiter, stream) =
             unsafe { instance.create_session::<xr::OpenGL>(system, &graphics.binding())? };
+        let config = instance.enumerate_view_configuration_views(system, STEREO)?;
+        let stereo = Stereo::new(&session, &config)?;
+        let tracking = Tracking::new(&session)?;
+        let diagnostic = Diagnostic::new()?;
         Ok(Self {
             blend,
+            submitted_stereo: false,
             waiter,
             stream,
-            tracking: Tracking::new(&session)?,
+            diagnostic,
+            stereo,
+            tracking,
             session,
             instance,
             graphics,
@@ -115,8 +127,36 @@ impl FrameTarget for Runtime {
         self.tracking.sample(time)
     }
 
-    fn end_frame(&mut self, time: xr::Time) -> xr::Result<()> {
-        self.stream.end(time, self.blend, &[])
+    fn draw_views(&mut self, time: xr::Time) -> xr::Result<Option<[xr::View; 2]>> {
+        let (flags, views) = self
+            .session
+            .locate_views(STEREO, time, self.tracking.base())?;
+        let Some(views) = super::swapchain::valid_views(flags, &views) else {
+            return Ok(None);
+        };
+        self.stereo
+            .draw(|eye, texture, extent, srgb| self.diagnostic.clear(eye, texture, extent, srgb))?;
+        Ok(Some(views))
+    }
+
+    fn end_frame(&mut self, time: xr::Time, views: Option<[xr::View; 2]>) -> xr::Result<()> {
+        let Some(views) = views else {
+            return self.stream.end(time, self.blend, &[]);
+        };
+        let eyes = self.stereo.layers(&views);
+        let layer = xr::CompositionLayerProjection::new()
+            .space(self.tracking.base())
+            .views(&eyes);
+        self.stream.end(time, self.blend, &[&layer])?;
+        if !self.submitted_stereo {
+            use std::io::Write;
+            self.submitted_stereo = true;
+            let _ = writeln!(
+                std::io::stderr(),
+                "OpenXR: first stereo projection submitted"
+            );
+        }
+        Ok(())
     }
 
     fn trace_head(&mut self, time: xr::Time, pose: Option<HeadPose>) {

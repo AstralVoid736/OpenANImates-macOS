@@ -4,11 +4,13 @@ use eframe::egui;
 use openxr as xr;
 use std::time::Instant;
 
+mod diagnostic;
 mod driver;
 mod frame;
 mod graphics;
 mod lifecycle;
 mod runtime;
+mod swapchain;
 mod tracking;
 pub(super) use driver::Driver;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

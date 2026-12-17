@@ -65,6 +65,10 @@ impl Tracking {
         })
     }
 
+    pub(super) fn base(&self) -> &xr::Space {
+        &self.base
+    }
+
     pub(super) fn sample(&self, time: xr::Time) -> xr::Result<Option<HeadPose>> {
         self.view.locate(&self.base, time).map(head_pose)
     }

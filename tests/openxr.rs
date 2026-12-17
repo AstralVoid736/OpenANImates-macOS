@@ -216,6 +216,14 @@ type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 mod graphics;
 
 #[cfg(all(windows, feature = "vr"))]
+#[path = "../src/vr/diagnostic.rs"]
+mod diagnostic;
+
+#[cfg(all(windows, feature = "vr"))]
+#[path = "../src/vr/swapchain.rs"]
+mod swapchain;
+
+#[cfg(all(windows, feature = "vr"))]
 #[path = "../src/vr/tracking.rs"]
 mod tracking;
 
@@ -240,4 +248,67 @@ fn wgl_reopens_on_worker_and_unbinds_on_drop() {
     })
     .join()
     .unwrap();
+}
+
+#[cfg(all(windows, feature = "vr"))]
+#[test]
+#[ignore = "requires a Windows OpenGL driver"]
+fn stereo_clear_writes_distinct_pixels_and_reuses_framebuffer() {
+    use eframe::glow::SRGB8_ALPHA8;
+    use windows_sys::Win32::Graphics::OpenGL::*;
+    let _context = graphics::Graphics::new(xr::Version::new(3, 3, 0)).unwrap();
+    let mut renderer = diagnostic::Diagnostic::new().unwrap();
+    // Only the test owns these textures. Read back both after drawing the pair.
+    unsafe {
+        let mut ids = [0; 2];
+        glGenTextures(2, ids.as_mut_ptr());
+        for format in [GL_RGBA8, SRGB8_ALPHA8] {
+            for (eye, id) in ids.into_iter().enumerate() {
+                let width = 2 + eye as i32;
+                glBindTexture(GL_TEXTURE_2D, id);
+                glTexImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    format as i32,
+                    width,
+                    1,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    std::ptr::null(),
+                );
+                glBindTexture(GL_TEXTURE_2D, 0);
+                renderer
+                    .clear(
+                        eye,
+                        id,
+                        xr::Extent2Di { width, height: 1 },
+                        format == SRGB8_ALPHA8,
+                    )
+                    .unwrap();
+            }
+            for (eye, id) in ids.into_iter().enumerate() {
+                glBindTexture(GL_TEXTURE_2D, id);
+                let mut pixels = [[0u8; 4]; 3];
+                glGetTexImage(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    pixels.as_mut_ptr().cast(),
+                );
+                assert_eq!(glGetError(), GL_NO_ERROR);
+                for &[r, g, b, a] in &pixels[..2 + eye] {
+                    assert_eq!(a, 255);
+                    assert!(if eye == 0 {
+                        b > g && g > r
+                    } else {
+                        r > g && g > b
+                    });
+                    assert_eq!(r.max(b) > 100, format == SRGB8_ALPHA8);
+                }
+            }
+        }
+        glDeleteTextures(2, ids.as_ptr());
+    }
 }

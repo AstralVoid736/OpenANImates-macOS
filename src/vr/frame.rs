@@ -4,14 +4,20 @@ use super::{tracking::HeadPose, xr};
 pub(super) trait FrameTarget {
     fn begin_frame(&mut self) -> xr::Result<()>;
     fn sample_head(&mut self, time: xr::Time) -> xr::Result<Option<HeadPose>>;
-    fn end_frame(&mut self, time: xr::Time) -> xr::Result<()>;
+    fn draw_views(&mut self, time: xr::Time) -> xr::Result<Option<[xr::View; 2]>>;
+    fn end_frame(&mut self, time: xr::Time, views: Option<[xr::View; 2]>) -> xr::Result<()>;
     fn trace_head(&mut self, time: xr::Time, pose: Option<HeadPose>);
 
     fn submit_frame(&mut self, time: xr::Time, should_render: bool) -> xr::Result<()> {
         self.begin_frame()?;
         // A locate error must not skip end_frame. Keep stderr outside the frame.
-        let sample = should_render.then(|| self.sample_head(time));
-        self.end_frame(time)?;
+        let mut views = None;
+        let sample = should_render.then(|| {
+            let pose = self.sample_head(time)?;
+            views = self.draw_views(time)?;
+            Ok(pose)
+        });
+        self.end_frame(time, views)?;
         if let Some(result) = sample {
             self.trace_head(time, result?);
         }
@@ -28,7 +34,8 @@ mod tests {
     enum Call {
         Begin,
         Sample(xr::Time),
-        End(xr::Time),
+        Draw(xr::Time),
+        End(xr::Time, bool),
         Trace(xr::Time),
     }
     use Call::*;
@@ -37,6 +44,7 @@ mod tests {
     struct Target {
         calls: Vec<Call>,
         fail: Option<Call>,
+        invalid_views: bool,
     }
 
     impl Target {
@@ -57,8 +65,12 @@ mod tests {
             self.record(Sample(time))?;
             Ok(None)
         }
-        fn end_frame(&mut self, time: xr::Time) -> xr::Result<()> {
-            self.record(End(time))
+        fn draw_views(&mut self, time: xr::Time) -> xr::Result<Option<[xr::View; 2]>> {
+            self.record(Draw(time))?;
+            Ok((!self.invalid_views).then_some([xr::View::default(); 2]))
+        }
+        fn end_frame(&mut self, time: xr::Time, views: Option<[xr::View; 2]>) -> xr::Result<()> {
+            self.record(End(time, views.is_some()))
         }
         fn trace_head(&mut self, time: xr::Time, _: Option<HeadPose>) {
             self.calls.push(Trace(time));
@@ -70,7 +82,10 @@ mod tests {
         let t = xr::Time::from_nanos(123456);
         let mut target = Target::default();
         target.submit_frame(t, true).unwrap();
-        assert_eq!(target.calls, [Begin, Sample(t), End(t), Trace(t)]);
+        assert_eq!(
+            target.calls,
+            [Begin, Sample(t), Draw(t), End(t, true), Trace(t)]
+        );
     }
 
     #[test]
@@ -78,13 +93,27 @@ mod tests {
         let t = xr::Time::from_nanos(123456);
         let mut target = Target::default();
         target.submit_frame(t, false).unwrap();
-        assert_eq!(target.calls, [Begin, End(t)]);
+        assert_eq!(target.calls, [Begin, End(t, false)]);
+    }
+
+    #[test]
+    fn invalid_views_end_without_a_projection() {
+        let t = xr::Time::from_nanos(71);
+        let mut target = Target {
+            invalid_views: true,
+            ..Default::default()
+        };
+        target.submit_frame(t, true).unwrap();
+        assert_eq!(
+            target.calls,
+            [Begin, Sample(t), Draw(t), End(t, false), Trace(t)]
+        );
     }
 
     #[test]
     fn each_successful_begin_has_one_end_even_when_locate_fails() {
         let t = xr::Time::from_nanos(123456);
-        for fail in [Begin, Sample(t), End(t)] {
+        for fail in [Begin, Sample(t), Draw(t), End(t, true)] {
             let mut target = Target {
                 fail: Some(fail),
                 ..Default::default()
@@ -95,8 +124,13 @@ mod tests {
             );
             if fail == Begin {
                 assert_eq!(target.calls, [Begin]);
+            } else if fail == Sample(t) {
+                assert_eq!(target.calls, [Begin, Sample(t), End(t, false)]);
             } else {
-                assert_eq!(target.calls, [Begin, Sample(t), End(t)]);
+                assert_eq!(
+                    target.calls,
+                    [Begin, Sample(t), Draw(t), End(t, fail == End(t, true))]
+                );
             }
         }
     }

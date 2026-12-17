@@ -1,8 +1,9 @@
 # OpenXR session bring-up on Windows
 
-This stage exercises headset discovery and session lifetime. The desktop continues
-to draw the apartment. The headset receives frames with zero composition layers
-until the stereo renderer is added. A blank headset at this stage is expected.
+This stage exercises headset discovery, session lifetime and stereo presentation.
+The desktop draws the apartment. The headset receives a diagnostic projection
+with a muted blue left eye and an amber right eye. Use it briefly to verify eye
+order. Apartment rendering in the headset is a separate step.
 
 ## Build and run
 
@@ -22,6 +23,25 @@ leaves desktop controls available. Press F9 to retry after connecting a headset.
 In this Windows build, F9 is reserved for XR inside the apartment. The existing
 voice shortcut remains available outside the apartment and in normal desktop
 builds. Right Alt still follows the voice settings.
+
+## Stereo diagnostic
+
+After F9, check stderr for `OpenXR: first stereo projection submitted`. This
+indicates that the runtime accepted a frame with both eyes. The earlier
+session-running notice can also follow an empty frame. Briefly close each eye
+in turn to check the colors. Press F9 to stop, then repeat to check recreation.
+
+- Each eye uses a separate single-sample 2D color swapchain at its own
+  recommended extent, with sRGB8 alpha preferred and RGBA8 as fallback.
+- Both views use the same predicted display time and reference space as head
+  tracking. The projection preserves each eye's runtime pose and asymmetric FOV.
+- Each acquired image is waited on, attached to a worker-owned framebuffer,
+  cleared, detached, flushed and released. OpenXR owns the textures.
+  The acquired image index selects a texture. The array layer is always zero.
+- Skipped frames, invalid views and failed draws submit no layers. A draw error
+  ends the session after frame cleanup. The worker waits indefinitely for an
+  acquired image because openxr 0.23 cannot distinguish timeout from success
+  through its safe wait_image wrapper.
 
 ## Head tracking
 
@@ -55,7 +75,8 @@ If the runtime never returns, restart the application to retry XR.
 ## Regression checks
 
 - Run `cargo test --locked --profile room-dev --features vr --test openxr -- --include-ignored`
-  on Windows with an OpenGL driver. This includes a real WGL recreation test.
+  on Windows with an OpenGL driver. This includes real WGL recreation and
+  texture readback tests. They do not require a headset or a running XR runtime.
   For portable protocol tests alone, run
   `rustc --edition 2021 --test tests/openxr.rs -o target/xr-tests.exe`
   and execute the resulting binary.
