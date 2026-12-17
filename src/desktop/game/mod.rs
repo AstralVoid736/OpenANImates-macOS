@@ -15,6 +15,9 @@ mod kit;
 mod lighting;
 mod music;
 mod render;
+#[cfg(all(windows, feature = "vr"))]
+#[path = "../../vr/mod.rs"]
+mod vr;
 mod interior;
 mod wheel;
 mod screens;
@@ -252,6 +255,8 @@ pub(super) struct Room {
     pointer: control::Mode,
     audio: Option<audio::Audio>,
     foley: touch::Foley,
+    #[cfg(all(windows, feature = "vr"))]
+    xr: vr::Driver,
     renderer: render::Renderer,
     #[cfg(feature = "room-dev")]
     reload: reload::Watcher,
@@ -291,6 +296,8 @@ impl Default for Room {
             #[cfg(feature = "room-dev")]
             reload: Default::default(),
             displays: Default::default(), audio: None, foley:Default::default(),
+            #[cfg(all(windows, feature = "vr"))]
+            xr: Default::default(),
             renderer: Default::default(), menu_cursor: None, previous_pointer: None,
         }
     }
@@ -1155,6 +1162,8 @@ impl Room {
     }
 
     pub(super) fn leave(&mut self, ctx: &egui::Context) {
+        #[cfg(all(windows, feature = "vr"))]
+        self.xr_shutdown();
         self.stop_scene();
         self.chess.exit();
         self.apartment.suspend();
