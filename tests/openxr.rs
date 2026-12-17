@@ -216,6 +216,10 @@ type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 mod graphics;
 
 #[cfg(all(windows, feature = "vr"))]
+#[path = "../src/vr/tracking.rs"]
+mod tracking;
+
+#[cfg(all(windows, feature = "vr"))]
 #[test]
 #[ignore = "requires a Windows OpenGL driver"]
 fn wgl_reopens_on_worker_and_unbinds_on_drop() {

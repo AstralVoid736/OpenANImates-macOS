@@ -1,6 +1,7 @@
 use super::{
     graphics::Graphics,
     lifecycle::{Backend, Event},
+    tracking::Tracking,
     xr, Result,
 };
 
@@ -10,6 +11,7 @@ pub(super) struct Runtime {
     blend: xr::EnvironmentBlendMode,
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<xr::OpenGL>,
+    tracking: Tracking,
     session: xr::Session<xr::OpenGL>,
     instance: xr::Instance,
     // Rust drops fields in declaration order. Keep WGL alive through xrDestroySession.
@@ -58,6 +60,7 @@ impl Runtime {
             blend,
             waiter,
             stream,
+            tracking: Tracking::new(&session)?,
             session,
             instance,
             graphics,
@@ -99,7 +102,14 @@ impl Backend for Runtime {
     fn frame(&mut self) -> std::result::Result<(), Self::Error> {
         let frame = self.waiter.wait()?;
         self.stream.begin()?;
-        self.stream
-            .end(frame.predicted_display_time, self.blend, &[])
+        let time = frame.predicted_display_time;
+        // Pair each successful begin with end even if locating VIEW fails.
+        let result = if frame.should_render {
+            self.tracking.sample(time)
+        } else {
+            Ok(())
+        };
+        self.stream.end(time, self.blend, &[])?;
+        result
     }
 }

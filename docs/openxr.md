@@ -23,6 +23,21 @@ In this Windows build, F9 is reserved for XR inside the apartment. The existing
 voice shortcut remains available outside the apartment and in normal desktop
 builds. Right Alt still follows the voice settings.
 
+## Head tracking
+
+The session worker locates VIEW at the frame's predicted display time when
+the runtime requests rendering. STAGE reports metres relative to the floor.
+LOCAL is the fallback when STAGE is unsupported. Its Y coordinate is relative
+to the local origin and cannot be used directly as player height.
+
+For a headset check, set `$env:OPENANIMATES_XR_TRACE_HEAD = "1"` before
+launch. Enter the room, press F9 and watch stderr while turning, leaning
+and crouching. Samples appear at most once per second on renderable frames.
+Position uses metres (+Y up, -Z forward). Orientation is a quaternion (xyzw).
+A valid inferred pose has `tracked: false`. Incomplete or invalid poses print
+`None`. No pose is retained between frames or applied to the desktop camera.
+Remove the setting with `Remove-Item Env:OPENANIMATES_XR_TRACE_HEAD`.
+
 ## Session ownership
 
 One worker owns the OpenXR instance, session and a private hidden WGL window.
