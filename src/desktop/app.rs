@@ -3217,7 +3217,6 @@ impl App {
                                             #[cfg(all(target_os = "windows", feature = "desktop"))]
                                             if windows_renderer::settings(ui, &mut this.lighting) {
                                                 this.frame.invalidate();
-                                                changed = true;
                                             }
                                             theme::card_title(ui, "Окно и масштаб");
                                             theme::card(ui, |ui| {
