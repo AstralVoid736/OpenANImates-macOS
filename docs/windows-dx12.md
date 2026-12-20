@@ -18,7 +18,7 @@ eframe. The original OpenGL build has no D3D12 DLL dependency.
 
 ## Choosing the renderer
 
-In the engine settings, open Rendering and select the Windows renderer.
+Open Settings → Window and scene → General and choose the Windows renderer below the theme.
 Close the app and reopen openanimates-desktop.exe. The launcher waits for
 the DX12 sibling and starts the OpenGL app if the files are missing or
 the child exits unsuccessfully. For recovery set OPENANIMATES_RENDERER

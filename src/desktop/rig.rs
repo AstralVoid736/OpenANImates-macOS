@@ -7084,7 +7084,8 @@ impl Rig {
                 });
                 part.cloth.append_anchors(points, state, &mut model.anchors);
                 &*points
-            } else if cloth && cloth_enabled && remaining[part.vertex_group] == 1 {
+            } else if cloth && cloth_enabled && remaining[part.vertex_group] == 1 && !cfg!(ani_dx12) {
+                // DX12 needs the unchanged base for the GPU displacement below.
                 part.cloth.animate(base, state, reach, &mut model.anchors, &leg_colliders);
                 &*base
             } else if cloth && cloth_enabled {
@@ -7683,9 +7684,9 @@ impl Rig {
         }
         if motion.is_none() {
             model.animate_props(state);
+        }
         #[cfg(ani_dx12)]
         { model.gpu_skin = gpu_frame.map(Arc::new); }
-        }
         model
     }
     #[cfg(all(feature = "desktop", not(target_os = "android")))]

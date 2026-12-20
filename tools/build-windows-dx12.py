@@ -27,6 +27,11 @@ def prepare():
     frame = next(Path(p["manifest_path"]).parent for p in metadata["packages"]
                  if p["name"] == "eframe" and p["version"] == "0.31.1")
     OUT.mkdir(parents=True, exist_ok=True)
+    # Removed or renamed sources must not survive a second build.
+    for name in ("src", "tests", "eframe"):
+        staged = OUT / name
+        if staged.exists():
+            shutil.rmtree(staged)
     for name in ("src", "tests"):
         shutil.copytree(ROOT / name, OUT / name, dirs_exist_ok=True)
     # Only the Windows sibling uses the direct eframe event loop.

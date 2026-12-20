@@ -793,11 +793,16 @@ struct DX {
         vector<b> next(nw * nh * 4);
         for (u y = 0; y < nh; y++)
           for (u x = 0; x < nw; x++) {
-            const b *p = in + 4 * (y * 2 * w + x * 2);
-            u dx = w == 1 ? 0 : 4, dy = h == 1 ? 0 : 4 * w;
-            for (u j = 0; j < 4; j++)
-              next[4 * (y * nw + x) + j] =
-                  b((p[j] + p[j + dx] + p[j + dy] + p[j + dx + dy] + 2) / 4);
+            const u xEnd = x + 1 == nw ? w : x * 2 + 2;
+            const u yEnd = y + 1 == nh ? h : y * 2 + 2;
+            const u samples = (xEnd - x * 2) * (yEnd - y * 2);
+            for (u j = 0; j < 4; j++) {
+              u sum = 0;
+              for (u yy = y * 2; yy < yEnd; ++yy)
+                for (u xx = x * 2; xx < xEnd; ++xx)
+                  sum += in[4 * (yy * w + xx) + j];
+              next[4 * (y * nw + x) + j] = b((sum + samples / 2) / samples);
+            }
           }
         prior.swap(next);
         in = prior.data();
@@ -830,7 +835,7 @@ struct DX {
                                            D3D12_TEXTURE_ADDRESS_MODE_MIRROR};
       D3D12_SAMPLER_DESC samp{};
       samp.Filter = im.sampler >= 9
-                        ? D3D12_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR
+                        ? D3D12_FILTER_MIN_MAG_MIP_POINT
                         : D3D12_FILTER_ANISOTROPIC;
       samp.MaxAnisotropy = 8;
       samp.AddressU = wrap[im.sampler % 3];
@@ -1349,14 +1354,14 @@ extern "C" __declspec(dllexport) void ani_close() {
 extern "C" __declspec(dllexport) int ani_setup_fx(const Image *images,
                                                   u count) {
   try {
-    ani_close();
     note("--- ANI DX12 start ---");
-    renderer = new DX(count);
-    renderer->install(images, count);
+    auto next = std::make_unique<DX>(count);
+    next->install(images, count);
+    ani_close();
+    renderer = next.release();
     return 1;
   } catch (const exception &e) {
     note("setup failure %s", e.what());
-    ani_close();
     return 0;
   }
 }

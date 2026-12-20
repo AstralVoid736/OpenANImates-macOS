@@ -16,6 +16,17 @@ jobs:
       - run: rustup toolchain install 1.95.0 --profile minimal
       - run: cargo +1.95.0 build --locked --features desktop
       - run: cargo +1.95.0 test --locked --features desktop
+  windows-dx12:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - shell: cmd
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          python tools\build-windows-dx12.py --test
   android-core:
     runs-on: ubuntu-latest
     steps:

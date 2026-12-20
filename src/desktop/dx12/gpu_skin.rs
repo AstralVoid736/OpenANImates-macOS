@@ -90,7 +90,10 @@ impl Static {
             };
             weight_base += count;
             if let Some(base) = s.bone_base.filter(|_| {
-                s.normals.len() == s.positions.len() && s.influences.len() == s.positions.len()
+                // Shader offsets encoded in f32 must remain exact. Larger parts stay on the CPU.
+                let rows = s.positions.len().saturating_mul(7usize.saturating_add(count.saturating_mul(2)));
+                out.texels.len().saturating_add(rows) <= (1 << 24)
+                    && s.normals.len() == s.positions.len() && s.influences.len() == s.positions.len()
             }) {
                 for (i, &p) in s.positions.iter().enumerate() {
                     let at = out.texels.len();

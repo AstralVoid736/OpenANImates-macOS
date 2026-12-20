@@ -375,8 +375,6 @@ enum EngineSubtab {
     #[default]
     Physics,
     Body,
-    #[cfg(all(target_os = "windows", feature = "desktop"))]
-    Rendering,
     Lighting,
     Openani,
     Misc,
@@ -525,11 +523,11 @@ const SETTINGS_SEARCH: &[SettingsSearchEntry] = &[
     #[cfg(all(target_os = "windows", feature = "desktop"))]
     SettingsSearchEntry {
         title: "Рендеринг",
-        section: "Опции движка",
+        section: "Окно и сцена",
         keywords: "renderer graphics quality dx12 d3d12 directx 12 opengl msaa ssaa рендерер графика качество сглаживание",
-        page: SettingsPage::Engine,
-        scene: None,
-        engine: Some(EngineSubtab::Rendering),
+        page: SettingsPage::Scene,
+        scene: Some(SceneSubtab::General),
+        engine: None,
         harness: None,
     },
     SettingsSearchEntry {
@@ -3161,8 +3159,6 @@ impl App {
                             let items = [
                                 (EngineSubtab::Physics, "Физика"),
                                 (EngineSubtab::Body, "Настройка тела"),
-                                #[cfg(all(target_os = "windows", feature = "desktop"))]
-                                (EngineSubtab::Rendering, "Рендеринг"),
                                 (EngineSubtab::Lighting, "Освещение"),
                                 (EngineSubtab::Openani, "OpenANI-1"),
                                 (EngineSubtab::Misc, "Прочее"),
@@ -3218,6 +3214,11 @@ impl App {
                                                     ctx.request_repaint();
                                                 }
                                             });
+                                            #[cfg(all(target_os = "windows", feature = "desktop"))]
+                                            if windows_renderer::settings(ui, &mut this.lighting) {
+                                                this.frame.invalidate();
+                                                changed = true;
+                                            }
                                             theme::card_title(ui, "Окно и масштаб");
                                             theme::card(ui, |ui| {
                                                 if !cfg!(target_os = "android") {
@@ -3747,13 +3748,6 @@ impl App {
                                                     });
                                                 }
                                             });
-                                        }
-                                        #[cfg(all(target_os = "windows", feature = "desktop"))]
-                                        EngineSubtab::Rendering => {
-                                            if windows_renderer::settings(ui, &mut this.lighting) {
-                                                this.frame.invalidate();
-                                                changed = true;
-                                            }
                                         }
                                         EngineSubtab::Lighting => {
                                             let mut light_changed = false;
