@@ -5281,18 +5281,17 @@ impl App {
             }
         }
         if let Some(result) = completed {
+            // A background interaction can finish while the draft still has a submission error.
             let harness_fp = self.harness_fingerprint();
             match result {
                 Ok(text) => {
                     eprintln!("[chat] reply received ({} chars)", text.chars().count());
                     self.harness_reply_status = Some((harness_fp, Ok(())));
-                    self.chat_status.clear();
                 }
                 Err(e) => {
                     eprintln!("[chat] turn error: {e}");
                     self.harness_reply_status = Some((harness_fp, Err(e.clone())));
                     self.notice = e;
-                    self.chat_status.clear();
                 }
             }
         }
